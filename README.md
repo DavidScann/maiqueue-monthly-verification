@@ -1,4 +1,4 @@
-# MaiQueue monthly verification
+# maiqueue monthly verification
 
 Self-hosted TLSNotary verification of maimai DX NET and CHUNITHM-NET monthly
 challenge scores. The browser runs TLS and MPC-TLS locally in WebAssembly;
