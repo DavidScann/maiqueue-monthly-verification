@@ -7,7 +7,8 @@
    implicitly downloaded optimizer cannot change the output.
 3. `npm run build:deps && npm test && npm run typecheck && npm run test:verifier`.
 4. `bash scripts/reproduce-web.sh` produces two complete web builds and compares
-   sorted per-file SHA-256 hashes under gitignored `artifacts/`.
+   sorted per-file SHA-256 hashes under gitignored `artifacts/`. The final WASM
+   crate is cleaned between builds so the comparison recompiles and links it.
 5. `node scripts/checksums.mjs` prints the final browser artifact manifest. Compare
    it with a separately built, reviewed commit and with the exact served files.
 
@@ -15,6 +16,12 @@ The Dockerfile builds WASM and verifier from source, then packages the page in a
 non-root container. Every base image is pinned by digest. npm dependencies use
 integrity hashes; Cargo Git dependencies resolve to full revisions in lockfiles.
 No generated WASM/native binary from the prototype is checked in.
+
+The WASM build remaps checkout, Cargo and Rustup paths to canonical prefixes;
+otherwise compiler location/panic strings embed machine-specific directories.
+The canonical container supplies Debian Clang; a native host using another
+Clang version can still produce different compiled C code. Use the pinned
+container when comparing across machines.
 
 This is source/build reproducibility, not a promise that every container layer or
 native APK is bit-identical across every host. Debian package installation,
