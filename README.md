@@ -1,52 +1,44 @@
 # maiqueue monthly verification
 
-Self-hosted TLSNotary verification of maimai DX NET and CHUNITHM-NET monthly
-challenge scores. The browser runs TLS and MPC-TLS locally in WebAssembly;
-Android has a native companion. No extension is required for the browser flow.
+The score verifier for [maiqueue](https://maiqueue.saltcute.moe). It uses
+[TLSNotary](https://tlsnotary.org) to check monthly challenge scores against
+maimai DX NET and CHUNITHM-NET.
 
-After SEGA sign-in, the client finds the highest eligible **currently available
-recent play** for the exact chart and month. The player approves sharing that
-result. Two proofs bind the account and score to the same private login cookie.
-A signed callback reaches the challenge service, which accepts only a strict
-improvement over the saved best. Equal/lower scores report `score_not_improved`.
+After you sign in to SEGA, it finds your highest eligible score in the available
+recent plays. You approve the result, then your browser proves the account and
+score came from the game site. maiqueue saves the score if it beats your previous
+best. Equal or lower scores return `score_not_improved` and leave your best alone.
 
-## What the privacy claim means
+The browser version runs in WebAssembly and needs no extension. There is also an
+[Android ARM64 preview](https://github.com/DavidScann/maiqueue-monthly-verification/releases/tag/v0.1.0-android-preview.1).
+The iOS companion and App Clip are not released. The feature is not enabled on
+production maiqueue yet.
 
-**The relay and verifier do not receive your plaintext SEGA password or login
-cookies in the intended protocol.** SEGA receives your sign-in over TLS. The
-verifier receives the Friend Code and game fields you approve; the challenge
-service receives these in a signed callback and stores a hash for account linking.
-The verifier persists disclosed fields and pending/delivered callbacks for
-recovery. This is not a system that stores no personal data.
+## Privacy
 
-A hosted web page can read what you type. Open source and reproducible builds
-help people inspect/build the client; they do not prove that an operator serves
-that code, nor protect against a malicious publisher, browser, extension or OS.
-For that trust boundary, build and run your own client. Read
-[the threat model](docs/PRIVACY.md) and [audit map](docs/AUDIT.md).
+Your browser sends your login to SEGA over TLS. The relay forwards encrypted
+traffic and does not receive your password or session cookies in plaintext.
+The two proofs use a blinded commitment to the same Cookie header to link the
+account and score.
 
-## Source map
+The verifier receives your Friend Code and the approved song, chart, score and
+play time. It keeps those fields and callback records on disk so delivery can
+resume after a restart. maiqueue hashes the Friend Code when it saves the account
+link. The browser keeps its game session in memory; the native app uses the
+platform's WebView cookie store.
 
-| Path | Purpose |
-| --- | --- |
-| `packages/browser` | Browser page, private worker, cookie jar and WASM transport |
-| `packages/plugins/src/auto-record.ts` | Shared automatic best-play selection |
-| `servers/verifier` | MPC verifier, restricted ciphertext relay, ticket and callback policy |
-| `packages/tlsn-mobile` | Native Rust prover with Swift/Kotlin bindings |
-| `app/mobile` | Expo companion and WebView login/automatic record scanner |
-| `vendor/tlsn` | Exact patched TLSNotary source; upstream commit, hashes and diff included |
-| `demo` | Independent local ticket issuer/callback consumer, without Saltqueue or a database |
+You still have to trust the page you load with what you type. You can inspect
+this code and host your own build, but a public repository doesn't establish
+which code another server is serving. [Privacy details](docs/PRIVACY.md) and
+[the code audit guide](docs/AUDIT.md) explain where the data goes.
 
-Our code is [MIT licensed](LICENSE). Upstream rights and licenses are preserved
-in [NOTICE.md](NOTICE.md), [UPSTREAM.json](UPSTREAM.json) and source headers.
-This fork is not an official TLSNotary release. Game names belong to their owners.
+## Build from source
 
-## Build from source (Linux)
+On Linux, use Node 26.13.1 and npm 12.2.3. Rustup reads the native Rust version
+(1.100.1) from `rust-toolchain.toml`. The WASM build uses nightly-2026-11-26 and
+wasm-pack 0.15.1.
 
-Pinned tools: Node **26.13.1**, npm **12.2.3**, Rust **1.100.1**, WASM Rust
-**nightly-2026-11-26**, wasm-pack **0.15.1**. Rustup reads the native toolchain
-file automatically. Install a C toolchain, pkg-config and OpenSSL development
-headers (`build-essential pkg-config libssl-dev clang lld` on Debian).
+On Debian, install `build-essential pkg-config libssl-dev clang lld`, then run:
 
 ```sh
 git clone https://github.com/DavidScann/maiqueue-monthly-verification.git
@@ -62,26 +54,31 @@ npm run build:browser
 cargo build --locked --release --manifest-path servers/Cargo.toml --bin tlsn-verifier-server
 ```
 
-All browser code, TLSNotary patches and lockfiles live here; no sibling Saltqueue
-checkout, private package, downloaded WASM bundle or private key is needed to
-build or run the synthetic tests. The vendored test certificate keys are public
-upstream fixtures and are never deployment keys.
+The repository includes the patched TLSNotary source and dependency lockfiles.
+Builds and tests don't need a Saltqueue checkout or real account credentials.
+The certificate keys in the vendored tests are public upstream fixtures.
 
-`bash scripts/reproduce-web.sh` builds twice and compares SHA-256 manifests.
-See [reproduction details](docs/REPRODUCIBILITY.md) for the exact scope and limits.
-A root [Dockerfile](Dockerfile) builds WASM, page and verifier from source; its base
-images are pinned by digest. It needs no generated files from the host:
+To build the browser page and verifier in Docker:
 
 ```sh
 docker build -t maiqueue-monthly-verification:local .
 ```
 
+The Dockerfile builds everything from source and pins its base images by digest.
+`bash scripts/reproduce-web.sh` builds the browser twice, recompiles the final
+WASM crate between runs, and compares the file hashes. Different host compilers
+can still produce different WASM binaries. Use the container for a consistent
+build environment; see [build reproduction](docs/REPRODUCIBILITY.md).
+
 ## Run the local demo
 
-1. Edit `demo/challenges.json` to an exact song, difficulty, chart type and current
-   month you have played. The examples are December 2026 fixtures. Month boundaries
-   use Vietnam time; game page times are interpreted as Japan time.
-2. Generate a secret locally. Keep the same value in both terminals:
+The demo issues challenge tickets and accepts verifier callbacks without a
+maiqueue backend or database. Scores stay in memory and disappear when it stops.
+
+1. Edit `demo/challenges.json` to a song, difficulty, chart type and month you
+   have played. The examples use December 2026. Challenge months use Vietnam
+   time; times shown on the game sites are interpreted as Japan time.
+2. From the repository root, set these variables and start the demo:
 
    ```sh
    export TLSN_SHARED_SECRET="$(openssl rand -hex 32)"
@@ -90,7 +87,8 @@ docker build -t maiqueue-monthly-verification:local .
    npm run demo
    ```
 
-3. In another terminal, use those same environment values and start the verifier:
+3. In a second terminal at the repository root, set the same three variables,
+   including the same generated secret. Then start the verifier:
 
    ```sh
    export TLSN_REQUIRE_CHALLENGE=true TLSN_BROWSER_ENABLED=true PORT=7048
@@ -100,24 +98,31 @@ docker build -t maiqueue-monthly-verification:local .
    ../target/release/tlsn-verifier-server
    ```
 
-4. Open `http://127.0.0.1:8880`, choose the game, open verification, and sign in.
-   The client automatically finds the highest eligible available play. Approve
-   the disclosure and check the accepted result back in the demo. A second
-   submission of the same best must say it is not higher than your saved best.
+4. Open `http://127.0.0.1:8880`, choose a game, and follow the verification link.
+   Sign in and approve the result it finds. Return to the demo to check your saved
+   score. Submitting the same score again should report that it doesn't beat your
+   best.
 
-The demo binds loopback, keeps scores in memory and never contacts a production
-queue/database. Native non-container startup works on other platforms with the
-appropriate toolchain. `docker compose up --build` is a **Linux host-network**
-alternative after setting `.env`; its callback reaches the host's loopback demo.
-Do not expose the demo issuer publicly. Production needs HTTPS/WSS, exact origins,
-server-side user authentication, durable score/account storage, quotas, and private
-persistent verifier state. See [integration](docs/INTEGRATION.md).
+The demo listens on loopback. For a Linux container setup, set the variables in
+`.env` and run `docker compose up --build`; the container uses host networking
+to reach the demo callback.
 
-## Mobile companion
+For production, the ticket issuer needs user authentication and durable score
+storage. The verifier needs HTTPS/WSS and a private persistent state directory.
+The remaining configuration and limits are in [integration](docs/INTEGRATION.md).
+Keep the local demo issuer off the public internet.
+
+## Android companion
+
+You can install the signed APK from the
+[preview release](https://github.com/DavidScann/maiqueue-monthly-verification/releases/tag/v0.1.0-android-preview.1).
+The release includes its checksum and signing certificate fingerprint. After
+installing, return to the verification tab and open the companion from there.
+
+To build it yourself, install JDK 17, Android SDK 36 and NDK 27.1.12297006:
 
 ```sh
 npm run build:deps
-# Android prerequisites: JDK 17, SDK 36, NDK 27.1.12297006, cargo-ndk 4.1.2
 export ANDROID_HOME=/path/to/Android/Sdk
 export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.1.12297006"
 cargo install cargo-ndk --version 4.1.2 --locked
@@ -127,26 +132,53 @@ cd app/mobile/android
 ./gradlew assembleRelease
 ```
 
-The build regenerates native bindings/libraries from the vendored source. Expo
-prebuild creates an unsigned/development-signing project; production signing is
-your responsibility and keys must remain outside Git. The `tlsn-mobile://challenge`
-launch scheme is retained for protocol compatibility. iOS source is included;
-building needs macOS/Xcode. iPhone/Safari has not been runtime validated.
+The build generates the native library and Kotlin bindings from source. Expo's
+release build uses a development signing key by default. Use
+`scripts/sign-android.sh` with your own private keystore for distribution; keep
+the key outside Git. [Distribution notes](docs/DISTRIBUTION.md) cover signing,
+the install page and the proposed Apple version. Building the included iOS
+source requires macOS and Xcode.
 
-## Validation and limits
+## Tested so far
 
-The original local implementation completed real account/score proofs for both
-games. Automatic selection found OV3RCLOCK MASTER/DX **99.7376%** and Tachy∅n
-MASTER/STD **1,007,428**, and a repeated maimai callback was rejected with the best
-unchanged. Private account evidence is deliberately excluded from this repository.
-These observations are not an independent security audit.
+The browser flow completed real account and score proofs for both games.
+Automatic selection found OV3RCLOCK MASTER/DX at 99.7376% and Tachy∅n MASTER/STD
+at 1,007,428. A repeated maimai submission was rejected without changing the
+saved best. The private account evidence is excluded from this repository.
 
-Browser login supports the SEGA ID/password form. Social login, interactive
-CAPTCHA/MFA need the companion. Keep the tab foreground while proving. The
-scanner considers up to 50 matching available recent entries; inaccessible or
-older records are outside that claim. It proves one selected result, not a
-cryptographic claim that the site has no higher hidden/historical result.
+The Android preview installed and launched on a Xiaomi running Android 16.
+Earlier native builds completed proofs for both games; this preview APK has not
+completed a fresh on-device proof run. Safari and physical iPhones are untested.
 
-See [SECURITY.md](SECURITY.md) for disclosure and dependency audit details.
-Installation, release signing and the proposed Apple route are described in
-[distribution](docs/DISTRIBUTION.md).
+Browser sign-in currently supports the SEGA ID/password form. Social login and
+interactive CAPTCHA/MFA are not supported there. The companion has a WebView for
+interactive sign-in, but social provider compatibility still needs testing.
+Keep the browser tab in the foreground while proving.
+
+The scanner checks up to 50 matching entries in the available recent-play list.
+It can't account for records the game site no longer makes available. TLSNotary
+proves the chosen result came from the site; it doesn't prove that the account
+has no higher score elsewhere in its history.
+
+The project has not had an independent security audit. See
+[security](SECURITY.md) and [dependency advisories](docs/DEPENDENCIES.md) before
+deploying it.
+
+## Repository layout
+
+| Path | Contents |
+| --- | --- |
+| `packages/browser` | Verification page and WASM worker |
+| `packages/plugins/src/auto-record.ts` | Best-play selection shared by both clients |
+| `servers/verifier` | Verifier, relay and callback delivery |
+| `packages/tlsn-mobile` | Rust prover and Swift/Kotlin bindings |
+| `app/mobile` | Expo companion |
+| `vendor/tlsn` | Patched TLSNotary source, upstream hashes and diff |
+| `demo` | Local ticket issuer and callback consumer |
+
+## License
+
+Our code is [MIT licensed](LICENSE). Upstream code keeps its original licenses;
+see [NOTICE.md](NOTICE.md), [UPSTREAM.json](UPSTREAM.json) and the source headers.
+This is a fork of TLSNotary's application code, maintained separately from the
+upstream project.
