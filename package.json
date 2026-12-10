@@ -25,7 +25,7 @@
     "build:plugins": "npm run build --workspace=@tlsn/plugins",
     "build:browser": "npm run build --workspace=@saltqueue/browser-prover",
     "build:web": "node packages/browser/copy-wasm.mjs && npm run typecheck --workspace=@saltqueue/browser-prover && vite build packages/browser",
-    "test": "npm run test --workspace=@saltqueue/browser-prover && npm run test --workspace=@tlsn/mobile -- lib/autoRecordScript.test.ts lib/gameProof.test.ts && node --test demo/protocol.test.mjs",
+    "test": "npm run test --workspace=@saltqueue/browser-prover && npm run test --workspace=@tlsn/mobile -- lib/autoRecordScript.test.ts lib/gameProof.test.ts && node --test demo/*.test.mjs",
     "test:verifier": "cargo test --locked --manifest-path servers/Cargo.toml -p tlsn-verifier-server --bin tlsn-verifier-server challenge::policy_tests",
     "typecheck": "npm run typecheck --workspace=@saltqueue/browser-prover && tsc --noEmit -p app/mobile/tsconfig.json",
     "demo": "node demo/server.mjs",
