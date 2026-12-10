@@ -17,7 +17,7 @@ COPY packages/plugin-sdk/package.json packages/plugin-sdk/package.json
 COPY packages/plugins/package.json packages/plugins/package.json
 COPY app/mobile/package.json app/mobile/package.json
 COPY app/mobile/modules app/mobile/modules
-RUN npm ci --ignore-scripts
+RUN npm install --global npm@12.2.3 && npm ci --ignore-scripts
 COPY packages/browser packages/browser
 COPY packages/plugins packages/plugins
 COPY LICENSE NOTICE.md ./
