@@ -1,0 +1,3 @@
+# Preserve upstream bytes, including public fixture certificates and CRLF sources.
+vendor/** -text -whitespace
+app/mobile/modules/quickjs-native/vendor/** -text -whitespace

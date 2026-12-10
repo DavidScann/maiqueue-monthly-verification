@@ -1,0 +1,55 @@
+{
+  "name": "maiqueue-monthly-verification",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "description": "Auditable browser and mobile TLSNotary score verification for maimai and CHUNITHM",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/DavidScann/maiqueue-monthly-verification.git"
+  },
+  "engines": {
+    "node": "26.13.1"
+  },
+  "packageManager": "npm@12.2.3",
+  "workspaces": [
+    "packages/browser",
+    "packages/common",
+    "packages/plugin-sdk",
+    "packages/plugins",
+    "app/mobile"
+  ],
+  "scripts": {
+    "build": "npm run build:browser",
+    "build:deps": "npm run build --workspace=@tlsn/common && npm run build --workspace=@tlsn/plugin-sdk && npm run build --workspace=@tlsn/plugins",
+    "build:plugins": "npm run build --workspace=@tlsn/plugins",
+    "build:browser": "npm run build --workspace=@saltqueue/browser-prover",
+    "build:web": "node packages/browser/copy-wasm.mjs && npm run typecheck --workspace=@saltqueue/browser-prover && vite build packages/browser",
+    "test": "npm run test --workspace=@saltqueue/browser-prover && npm run test --workspace=@tlsn/mobile -- lib/autoRecordScript.test.ts lib/gameProof.test.ts && node --test demo/protocol.test.mjs",
+    "test:verifier": "cargo test --locked --manifest-path servers/Cargo.toml -p tlsn-verifier-server --bin tlsn-verifier-server challenge::policy_tests",
+    "typecheck": "npm run typecheck --workspace=@saltqueue/browser-prover && tsc --noEmit -p app/mobile/tsconfig.json",
+    "demo": "node demo/server.mjs",
+    "audit:source": "node scripts/audit-source.mjs",
+    "checksums": "node scripts/checksums.mjs"
+  },
+  "devDependencies": {
+    "typescript": "6.0.2",
+    "vite": "8.3.8",
+    "vitest": "4.1.12",
+    "happy-dom": "21.0.4",
+    "esbuild": "0.27.7"
+  },
+  "overrides": {
+    "typescript": "6.0.2",
+    "lodash": "4.18.1",
+    "decode-uri-component": "0.5.1",
+    "postcss": "8.5.34",
+    "tar": "8.1.7",
+    "happy-dom": "21.0.4"
+  },
+  "dependencies": {
+    "expo": "54.0.33",
+    "react": "19.1.0",
+    "react-native": "0.81.5"
+  }
+}

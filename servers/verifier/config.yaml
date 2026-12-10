@@ -1,0 +1,3 @@
+# Challenge results use the authenticated durable callback outbox.
+# No generic third-party webhooks are enabled in the production image.
+webhooks: {}

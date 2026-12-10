@@ -1,0 +1,67 @@
+{
+  "repository": "https://github.com/tlsnotary/tlsn",
+  "commit": "47aee45b53e06648c1b2ad3689b367b8c923fdec",
+  "license": "MIT OR Apache-2.0",
+  "modifiedFiles": [
+    {
+      "path": "Cargo.lock",
+      "upstreamSha256": "eab3a6230d1d8792782bf5fbb3b2613af48748d9f61d5bb30bbf809bdcb3cd88",
+      "sha256": "b0eeb54bbbdcced2c5670f637b2ec136974bbb6e9860135da076b3510f5e3241"
+    },
+    {
+      "path": "crates/core/src/config/prove.rs",
+      "upstreamSha256": "6da0d33df2a80533ef393cf721b16dafce570fc3929bf8a0a605d84ee151540b",
+      "sha256": "55c3ce2de75ea69f4666a9f9e85206e1594b10bd438afc9d7b4243b661db7a7a"
+    },
+    {
+      "path": "crates/core/src/hash.rs",
+      "upstreamSha256": "26bc1fdeee93d44ccc7d2aed1446ae9e80112e33c0915912375b658eb0267390",
+      "sha256": "bda83c2b8c74ada6fb7021c2f2930feb8550ea421b3ec9d2a26876e27ab477d1"
+    },
+    {
+      "path": "crates/mpc-tls/src/error.rs",
+      "upstreamSha256": "603b26b23d8b7513edde6fa9ada65a38664b6e015aa6daf64de8c8ff313ec45c",
+      "sha256": "08eb902a676cd1aa991ae9cc4c6e38693a34bcb913d96eb13c3bab8da57c7a8a"
+    },
+    {
+      "path": "crates/sdk-core/src/prover.rs",
+      "upstreamSha256": "58657e1298b2c840a776fb6f5fbc182494733fb35ec39e74c6f561d786789e61",
+      "sha256": "2e7e8e9c820c56b33df2bcdfc6388b301df3b99af56b521c2db5950a2c946c78"
+    },
+    {
+      "path": "crates/tlsn/src/prover/prove.rs",
+      "upstreamSha256": "42d269ce79bf25ad0ce97549c017501ccbec738f2eff3aee6f223941957b293c",
+      "sha256": "7c14667d2082fa5f8409ba285df0be0d081118d208da3cda1a4f9f8fdff5d2de"
+    },
+    {
+      "path": "crates/tlsn/src/session.rs",
+      "upstreamSha256": "31eb0694180427ea5226109f058411fdc4a39aa30ded9e90513721acbefea620",
+      "sha256": "bf0c2e4b51f3d06c01d6130b7c3bd2995ff4369b8d78e5700e14ab618c72e190"
+    },
+    {
+      "path": "crates/tlsn/src/transcript_internal/commit/hash.rs",
+      "upstreamSha256": "efc67754ca6bf7ca1feb9573f26baf07c7d4e2a3d948c62d721af59457e15769",
+      "sha256": "92d26a50fec1465cdea422181952b5d4715ac400c17590ec62ced511b378910a"
+    },
+    {
+      "path": "crates/wasm/Cargo.toml",
+      "upstreamSha256": "86c4f69614c0dd0d1242d2584a54ebb6a193f5a9e5bc63def8a4988588df85db",
+      "sha256": "7213b6bdcd1ca703c77bb9ed37697563d244bb3b6463d9961a349032900a8525"
+    },
+    {
+      "path": "crates/wasm/src/lib.rs",
+      "upstreamSha256": "8369283b0d4497b7c001e0d9a680b14b76b3f854c11d8ffcfb0d2c66cd5863d5",
+      "sha256": "4014c29873508ee76a2774d23ab93a1519ec73211a6af70ac0cb576bbf194947"
+    },
+    {
+      "path": "crates/wasm/src/private_http.rs",
+      "upstreamSha256": null,
+      "sha256": "a883ab6a42564373250fd47bacbb4c5bd4ff25529b70ae752f2b7f3cb4c6cc01"
+    },
+    {
+      "path": "crates/wasm/src/prover/mod.rs",
+      "upstreamSha256": "50b11cbb08d1ef1bf7c94ffcb74796fd57d6ec9a9160064719fee485cdfd7826",
+      "sha256": "153e9f5fe645ef998ac36f00b4ede7fb78f11aed9d26871867f3a813d72291f0"
+    }
+  ]
+}

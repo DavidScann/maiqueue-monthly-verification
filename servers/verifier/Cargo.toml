@@ -1,0 +1,62 @@
+[package]
+name = "tlsn-verifier-server"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+# TLSNotary dependency
+tlsn = { path = "../../vendor/tlsn/crates/tlsn", features = ["mozilla-certs"] }
+
+# HTTP server framework
+axum = { version = "0.8" }
+http = "1.0"
+hyper = "1.0"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "sync", "time", "fs"] }
+tower-http = { version = "0.6", features = ["cors", "fs", "set-header"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+
+# WebSocket utilities
+ws_stream_tungstenite = "0.15"
+async-tungstenite = { version = "0.29", features = ["tokio-runtime"] }
+futures-util = "0.3"
+
+# Cryptography
+sha1 = "0.10"
+base64 = "0.22"
+hmac = "0.12"
+sha2 = "0.10"
+hex = "0.4"
+url = "2"
+html-escape = "0.2"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+
+# Serialization
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+serde_yaml_ng = "0.10"
+
+# HTTP client (for webhooks)
+reqwest = { version = "0.12", features = ["json"] }
+
+# Logging
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Error handling
+eyre = "0.6"
+
+# Utilities
+tokio-util = { version = "0.7", features = ["compat"] }
+uuid = { version = "1.0", features = ["v4", "serde"] }
+regex = "1.12.2"
+rangeset = "0.4.0"
+bytes = "1"
+
+[dev-dependencies]
+tokio-tungstenite = { version = "0.26", features = ["native-tls"] }
+http-body-util = "0.1"
+hyper-util = { version = "0.1", features = ["tokio", "http1"] }
+native-tls = "0.2"
+tokio-native-tls = "0.3"
+either = "1.13"

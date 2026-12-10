@@ -1,0 +1,323 @@
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -2704,6 +2704,17 @@
+ ]
+ 
+ [[package]]
++name = "futures-rustls"
++version = "0.26.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "a8f2f12607f92c69b12ed746fabf9ca4f5c482cba46679c1a75b874ed7c26adb"
++dependencies = [
++ "futures-io",
++ "rustls 0.23.40",
++ "rustls-pki-types",
++]
++
++[[package]]
+ name = "futures-sink"
+ version = "0.3.32"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+@@ -5937,7 +5948,7 @@
+ dependencies = [
+  "bytes",
+  "futures",
+- "futures-rustls",
++ "futures-rustls 0.25.1",
+  "http-body-util",
+  "hyper",
+  "hyper-util",
+@@ -6375,7 +6386,7 @@
+  "axum 0.8.9",
+  "axum-test",
+  "futures",
+- "futures-rustls",
++ "futures-rustls 0.25.1",
+  "http-body-util",
+  "hyper",
+  "hyper-util",
+@@ -6447,13 +6458,18 @@
+ name = "tlsn-wasm"
+ version = "0.1.0-alpha.15"
+ dependencies = [
++ "bytes",
+  "console_error_panic_hook",
+  "futures",
++ "futures-rustls 0.26.0",
+  "getrandom 0.2.17",
+  "getrandom 0.3.4",
++ "http-body-util",
++ "hyper",
+  "js-sys",
+  "parking_lot",
+  "rayon",
++ "rustls 0.23.40",
+  "rustls-pki-types",
+  "serde",
+  "serde-wasm-bindgen",
+@@ -6462,11 +6478,13 @@
+  "tracing",
+  "tracing-subscriber",
+  "tsify-next",
++ "url",
+  "wasm-bindgen",
+  "wasm-bindgen-futures",
+  "wasm-tracing",
+  "web-spawn",
+  "web-sys",
++ "webpki-roots",
+ ]
+ 
+ [[package]]
+--- a/crates/core/src/config/prove.rs
++++ b/crates/core/src/config/prove.rs
+@@ -11,12 +11,16 @@
+ /// Configuration to prove information to the verifier.
+ #[derive(Debug, Clone, Serialize, Deserialize)]
+ pub struct ProveConfig {
++    #[serde(skip)]
++    hash_blinder: Option<crate::hash::Blinder>,
+     server_identity: bool,
+     reveal: Option<(RangeSet<usize>, RangeSet<usize>)>,
+     transcript_commit: Option<TranscriptCommitConfig>,
+ }
+ 
+ impl ProveConfig {
++    /// Returns the private optional blinder used for related transcript commitments.
++    pub fn hash_blinder(&self) -> Option<&crate::hash::Blinder> { self.hash_blinder.as_ref() }
+     /// Creates a new builder.
+     pub fn builder(transcript: &Transcript) -> ProveConfigBuilder<'_> {
+         ProveConfigBuilder::new(transcript)
+@@ -54,6 +58,7 @@
+ /// Builder for [`ProveConfig`].
+ #[derive(Debug)]
+ pub struct ProveConfigBuilder<'a> {
++    hash_blinder: Option<crate::hash::Blinder>,
+     transcript: &'a Transcript,
+     server_identity: bool,
+     reveal: Option<(RangeSet<usize>, RangeSet<usize>)>,
+@@ -64,11 +69,18 @@
+     /// Creates a new builder.
+     pub fn new(transcript: &'a Transcript) -> Self {
+         Self {
++            hash_blinder: None,
+             transcript,
+             server_identity: false,
+             reveal: None,
+             transcript_commit: None,
+         }
++    }
++
++    /// Proves the server identity.
++    pub fn hash_blinder(&mut self, blinder: crate::hash::Blinder) -> &mut Self {
++        self.hash_blinder = Some(blinder);
++        self
+     }
+ 
+     /// Proves the server identity.
+@@ -149,6 +161,7 @@
+     /// Builds the configuration.
+     pub fn build(self) -> Result<ProveConfig, ProveConfigError> {
+         Ok(ProveConfig {
++            hash_blinder: self.hash_blinder,
+             server_identity: self.server_identity,
+             reveal: self.reveal,
+             transcript_commit: self.transcript_commit,
+--- a/crates/core/src/hash.rs
++++ b/crates/core/src/hash.rs
+@@ -245,6 +245,8 @@
+ opaque_debug::implement!(Blinder);
+ 
+ impl Blinder {
++    /// Supplies a private blinder shared by related commitments. Never sent to the verifier.
++    pub fn from_bytes(bytes: [u8; 16]) -> Self { Self(bytes) }
+     /// Returns the blinder as a byte slice.
+     pub fn as_bytes(&self) -> &[u8] {
+         &self.0
+--- a/crates/mpc-tls/src/error.rs
++++ b/crates/mpc-tls/src/error.rs
+@@ -61,7 +61,7 @@
+ #[derive(Debug, thiserror::Error)]
+ #[error("mpc-tls error: {0}")]
+ enum ErrorRepr {
+-    #[error("peer misbehaved")]
++    #[error("peer misbehaved: {0}")]
+     Peer(Box<dyn std::error::Error + Send + Sync>),
+     #[error("I/O error: {0}")]
+     Io(std::io::Error),
+--- a/crates/sdk-core/src/prover.rs
++++ b/crates/sdk-core/src/prover.rs
+@@ -356,6 +356,12 @@
+     /// sent ranges first, then recv). When `commit` is `None`, the
+     /// `commitments` vector is empty.
+     pub async fn reveal(&mut self, reveal: Reveal, commit: Option<Commit>) -> Result<RevealOutput> {
++        self.reveal_with_blinder(reveal, commit, None).await
++    }
++
++    /// Reuses a private blinder across related authenticated transcript hashes.
++    /// This proves equality without disclosing either the input or the blinder.
++    pub async fn reveal_with_blinder(&mut self, reveal: Reveal, commit: Option<Commit>, blinder: Option<[u8; 16]>) -> Result<RevealOutput> {
+         let State::Committed { mut prover, handle } = self.state.take() else {
+             return Err(SdkError::invalid_state("prover is not in committed state"));
+         };
+@@ -363,6 +369,7 @@
+         info!("reveal() called - about to send prove request to verifier");
+ 
+         let mut builder = ProveConfig::builder(prover.transcript());
++        if let Some(bytes) = blinder { builder.hash_blinder(tlsn_core::hash::Blinder::from_bytes(bytes)); }
+ 
+         for range in reveal.sent {
+             builder.reveal_sent(&range)?;
+@@ -412,7 +419,9 @@
+             .await
+             .map_err(|e| SdkError::protocol(e.to_string()))?;
+ 
+-        handle.close();
++        // The verifier may still be authenticating plaintext after our local
++        // proof work finishes. Keep the mux open until the verifier closes it.
++        drop(handle);
+ 
+         info!("finalized");
+ 
+--- a/crates/tlsn/src/prover/prove.rs
++++ b/crates/tlsn/src/prover/prove.rs
+@@ -87,6 +87,7 @@
+                 commit_config
+                     .iter_hash()
+                     .map(|((dir, idx), alg)| (*dir, idx.clone(), *alg)),
++                config.hash_blinder(),
+             )
+             .map_err(|e| {
+                 Error::internal()
+--- a/crates/tlsn/src/session.rs
++++ b/crates/tlsn/src/session.rs
+@@ -48,6 +48,9 @@
+     /// Creates a new session.
+     pub fn new(io: Io) -> Self {
+         let mut mux_config = tlsn_mux::Config::default();
++        // alpha.15 preprocessing opens more than the upstream default 512 streams.
++        // Keep a finite budget for authenticated game pages up to 64 KiB.
++        mux_config.set_max_num_streams(4096);
+ 
+         mux_config.set_keep_alive(true);
+         mux_config.set_close_sync(true);
+--- a/crates/tlsn/src/transcript_internal/commit/hash.rs
++++ b/crates/tlsn/src/transcript_internal/commit/hash.rs
+@@ -65,13 +65,14 @@
+     vm: &mut dyn Vm<Binary>,
+     refs: &TranscriptRefs,
+     idxs: impl IntoIterator<Item = (Direction, RangeSet<usize>, HashAlgId)>,
++    shared_blinder: Option<&Blinder>,
+ ) -> Result<(HashCommitFuture, Vec<PlaintextHashSecret>), HashCommitError> {
+     let mut futs = Vec::new();
+     let mut secrets = Vec::new();
+     for (direction, idx, alg, hash_ref, blinder_ref) in
+         hash_commit_inner(vm, Role::Prover, refs, idxs)?
+     {
+-        let blinder: Blinder = rand::random();
++        let blinder: Blinder = shared_blinder.cloned().unwrap_or_else(rand::random);
+ 
+         vm.assign(blinder_ref, blinder.as_bytes().to_vec())?;
+         vm.commit(blinder_ref)?;
+--- a/crates/wasm/Cargo.toml
++++ b/crates/wasm/Cargo.toml
+@@ -19,6 +19,13 @@
+ no-bundler = ["web-spawn/no-bundler"]
+ 
+ [dependencies]
++futures-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
++rustls = { workspace = true, features = ["ring", "std", "tls12"] }
++webpki-roots = { workspace = true }
++url = "2"
++http-body-util = "0.1"
++hyper = { workspace = true, features = ["client", "http1"] }
++bytes = { workspace = true }
+ tlsn-sdk-core = { workspace = true, features = ["wasm", "mozilla-certs"] }
+ 
+ console_error_panic_hook = { version = "0.1" }
+--- a/crates/wasm/src/lib.rs
++++ b/crates/wasm/src/lib.rs
+@@ -5,6 +5,8 @@
+ #![allow(non_snake_case)]
+ 
+ pub mod handler;
++mod private_http;
++pub use private_http::private_https_request;
+ pub(crate) mod io;
+ mod log;
+ pub mod prover;
+--- /dev/null
++++ b/crates/wasm/src/private_http.rs
+@@ -0,0 +1,54 @@
++//! Browser-owned TLS for the SEGA login. The websocket relay sees ciphertext.
++use std::{collections::HashMap, sync::Arc};
++use bytes::Bytes;
++use http_body_util::{BodyExt, Full, Limited};
++use serde::{Deserialize, Serialize};
++use tlsn_sdk_core::io::HyperIo;
++use wasm_bindgen::prelude::*;
++use crate::io::{JsIo, JsIoAdapter};
++
++#[derive(Deserialize)]
++struct Request { url: String, method: String, headers: HashMap<String,String>, body: Option<String> }
++#[derive(Serialize)]
++struct Response { status: u16, headers: Vec<(String,String)>, body: String }
++
++/// Runs certificate-validated HTTPS entirely in the browser WASM worker.
++/// Login data is not sent to the notary and is never included in a proof.
++#[wasm_bindgen]
++pub async fn private_https_request(server_io: JsIo, request: JsValue) -> Result<JsValue, JsError> {
++    let input: Request = serde_wasm_bindgen::from_value(request).map_err(|_| JsError::new("Invalid private request"))?;
++    let url = url::Url::parse(&input.url).map_err(|_| JsError::new("Invalid private origin"))?;
++    let host = url.host_str().ok_or_else(|| JsError::new("Missing private origin"))?.to_owned();
++    if url.scheme() != "https" || url.port().is_some() || !url.username().is_empty() || url.password().is_some() ||
++       !["maimaidx-eng.com", "chunithm-net-eng.com", "lng-tgk-aime-gw.am-all.net"].contains(&host.as_str()) ||
++       !["GET","POST"].contains(&input.method.as_str()) || input.body.as_ref().is_some_and(|s|s.len()>16384) {
++        return Err(JsError::new("Private request is not permitted"));
++    }
++    let mut roots = rustls::RootCertStore::empty();
++    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
++    let config = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
++        .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
++        .map_err(|_| JsError::new("TLS configuration failed"))?
++        .with_root_certificates(roots).with_no_client_auth();
++    let name = rustls::pki_types::ServerName::try_from(host.clone()).map_err(|_| JsError::new("Invalid TLS name"))?;
++    let tls = futures_rustls::TlsConnector::from(Arc::new(config)).connect(name, JsIoAdapter::new(server_io)).await
++        .map_err(|_| JsError::new("Could not establish private TLS to SEGA"))?;
++    let (mut sender, connection) = hyper::client::conn::http1::handshake(HyperIo::new(tls)).await
++        .map_err(|_| JsError::new("Private HTTP setup failed"))?;
++    wasm_bindgen_futures::spawn_local(async move { let _ = connection.await; });
++    let mut request = hyper::Request::builder().method(input.method.as_str()).uri(input.url);
++    for (name,value) in input.headers {
++        if !["cookie","user-agent","accept","content-type","origin","referer"].contains(&name.to_ascii_lowercase().as_str()) {
++            return Err(JsError::new("Unexpected private header"));
++        }
++        request = request.header(name,value);
++    }
++    let request = request.header("Host",host).header("Connection","close").header("Accept-Encoding","identity")
++        .body(Full::new(Bytes::from(input.body.unwrap_or_default()))).map_err(|_| JsError::new("Invalid private HTTP headers"))?;
++    let response = sender.send_request(request).await.map_err(|_| JsError::new("SEGA private request failed"))?;
++    let (parts,body) = response.into_parts();
++    let body = Limited::new(body, 2*1024*1024).collect().await.map_err(|_|JsError::new("Private response exceeds limit"))?.to_bytes();
++    let output=Response { status:parts.status.as_u16(), headers:parts.headers.iter().map(|(k,v)|(k.to_string(),String::from_utf8_lossy(v.as_bytes()).into_owned())).collect(), body:String::from_utf8_lossy(&body).into_owned() };
++    let serializer=serde_wasm_bindgen::Serializer::json_compatible();
++    output.serialize(&serializer).map_err(|_|JsError::new("Private response conversion failed"))
++}
+--- a/crates/wasm/src/prover/mod.rs
++++ b/crates/wasm/src/prover/mod.rs
+@@ -117,6 +117,15 @@
+         Ok(convert_http_response(core_response))
+     }
+ 
++    /// Reveals with a caller-held private blinder for cross-proof equality.
++    /// The blinder is never sent to the verifier.
++    pub async fn reveal_with_blinder(&mut self, reveal: Reveal, commit: Option<Commit>, blinder: Vec<u8>) -> Result<RevealOutput> {
++        let blinder: [u8; 16] = blinder.try_into().map_err(|_| JsError::new("private blinder must be 16 bytes"))?;
++        let output = self.inner.reveal_with_blinder(convert_reveal(reveal), commit.map(convert_commit), Some(blinder))
++            .await.map_err(|_| JsError::new("Challenge reveal failed"))?;
++        Ok(convert_reveal_output(output))
++    }
++
+     /// Returns the transcript of the TLS session.
+     pub fn transcript(&self) -> Result<Transcript> {
+         let core_transcript = self

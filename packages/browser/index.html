@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="referrer" content="no-referrer" />
+    <link rel="icon" href="data:," />
+    <title>MaiQueue · verify your play</title>
+  </head>
+  <body>
+    <main class="verification-app" data-step="login">
+      <header class="verification-header">
+        <a id="return" class="back-link" href="#">← back to challenge</a
+        ><span class="brand-mark"><span aria-hidden="true">✦</span> maiqueue</span>
+      </header>
+      <div class="challenge-heading">
+        <div class="eyebrow">monthly challenge / verify your play</div>
+        <h1 id="title">Preparing your challenge…</h1>
+        <p id="chart"></p>
+      </div>
+      <ol class="verification-steps" aria-label="Verification progress">
+        <li data-number="01" data-for="login">sign in</li>
+        <li data-number="02" data-for="select">find best</li>
+        <li data-number="03" data-for="verify">verify</li>
+      </ol>
+      <div id="notice" role="status" aria-live="polite">loading the private verifier…</div>
+      <section id="login" hidden>
+        <h2>sign in to your game</h2>
+        <p>
+          Use your SEGA ID for this play. Your sign-in is encrypted in this browser; our relay
+          forwards the ciphertext.
+        </p>
+        <form id="credentials">
+          <label>SEGA ID<input id="sega-id" name="sid" autocomplete="username" required /></label
+          ><label
+            >Password<input
+              id="password"
+              name="password"
+              type="password"
+              autocomplete="current-password"
+              required /></label
+          ><label class="consent"
+            ><input id="consent" type="checkbox" required /><span
+              >I agree to the game’s
+              <a id="game-terms" target="_blank" rel="noopener noreferrer">terms</a> and
+              <a href="https://my-aime.net/en/terms" target="_blank" rel="noopener noreferrer"
+                >Aime service terms</a
+              >.</span
+            ></label
+          ><button type="submit">sign in securely <span aria-hidden="true">↗</span></button>
+        </form>
+        <p class="subtle">
+          SEGA ID login only. For social login or an interactive sign-in challenge, use the
+          companion app.
+        </p>
+      </section>
+      <section id="approval" hidden>
+        <h2>your highest available play</h2>
+        <p id="selected"></p>
+        <p>
+          The proofs share your Friend Code, the selected chart, score and play time. Saltqueue
+          stores a hash of your Friend Code. Your password and login cookies stay private.
+        </p>
+        <button id="prove">verify and submit <span aria-hidden="true">↗</span></button
+        ><button id="choose-again" class="secondary">check recent plays again</button>
+      </section>
+      <section id="done" hidden>
+        <div class="success-mark" aria-hidden="true">✓</div>
+        <div class="eyebrow">score submitted</div>
+        <strong id="score"></strong>
+        <p>Saltqueue accepted your play. Your best score is saved.</p>
+        <a id="done-return" class="button">back to the challenge ↗</a>
+      </section>
+      <p id="error" role="alert"></p>
+      <button id="cancel" class="secondary" hidden>clear login and leave</button>
+      <details class="privacy-note">
+        <summary>what stays private?</summary>
+        <p>
+          Your password and session cookies stay in this tab. SEGA receives your sign-in; the
+          verifier receives the Friend Code, chart, score and play time you approve. MaiQueue stores
+          a hash of your Friend Code.
+        </p>
+      </details>
+      <footer>keep this tab open while verifying.<br />closing it clears this tab’s login.</footer>
+    </main>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

@@ -1,0 +1,46 @@
+{
+  "expo": {
+    "name": "MaiQueue Verification",
+    "slug": "maiqueue-monthly-verification",
+    "version": "0.1.0",
+    "orientation": "portrait",
+    "scheme": "tlsn-mobile",
+    "userInterfaceStyle": "automatic",
+    "newArchEnabled": true,
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "moe.saltcute.maiqueue.verification",
+      "infoPlist": {
+        "ITSAppUsesNonExemptEncryption": false
+      }
+    },
+    "android": {
+      "edgeToEdgeEnabled": true,
+      "package": "moe.saltcute.maiqueue.verification",
+      "permissions": [],
+      "blockedPermissions": [
+        "android.permission.READ_EXTERNAL_STORAGE",
+        "android.permission.WRITE_EXTERNAL_STORAGE",
+        "android.permission.SYSTEM_ALERT_WINDOW",
+        "android.permission.VIBRATE"
+      ]
+    },
+    "web": {
+      "bundler": "metro",
+      "output": "static"
+    },
+    "plugins": [
+      "expo-router",
+      "./plugins/exclude-x86_64",
+      "./plugins/adi-registration",
+      "./plugins/fmt-consteval-fix",
+      "./plugins/with-local-development-network.cjs"
+    ],
+    "experiments": {
+      "typedRoutes": true
+    },
+    "assetBundlePatterns": [
+      "assets/**/*"
+    ]
+  }
+}

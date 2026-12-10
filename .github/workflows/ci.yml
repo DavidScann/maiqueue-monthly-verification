@@ -1,0 +1,57 @@
+name: source and browser verification
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version-file: .node-version
+          cache: npm
+      - name: Exact npm version and dependencies
+        run: |
+          npm install --global npm@12.2.3
+          npm ci --ignore-scripts
+      - name: Public-source audit
+        run: npm run audit:source
+      - name: JS and reference callback tests
+        run: |
+          npm run build:deps
+          npm test
+          npm run typecheck
+      - name: Rust toolchains
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          rustup toolchain install nightly-2026-11-26 --profile minimal --component rust-src --target wasm32-unknown-unknown
+          cargo install wasm-pack --version 0.15.1 --locked
+      - name: Verifier policy and native binding tests
+        run: |
+          npm run test:verifier
+          cargo test --locked --manifest-path servers/Cargo.toml --bin tlsn-verifier-server browser::tests
+          cargo test --locked --manifest-path packages/tlsn-mobile/Cargo.toml binding::tests
+      - name: Repeat browser source builds
+        env:
+          CARGO_BUILD_JOBS: '4'
+        run: bash scripts/reproduce-web.sh
+      - name: Record source and artifact manifest
+        run: |
+          git rev-parse HEAD > artifacts/SOURCE_COMMIT
+          node --version > artifacts/NODE_VERSION
+          npm --version > artifacts/NPM_VERSION
+          rustc --version > artifacts/RUST_VERSION
+          wasm-pack --version > artifacts/WASM_PACK_VERSION
+          cp artifacts/browser-second.sha256 artifacts/SHA256SUMS
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: reviewed-browser-build
+          path: |
+            packages/browser/dist
+            artifacts
+          retention-days: 14

@@ -1,0 +1,22 @@
+{
+  "application": {
+    "repository": "https://github.com/tlsnotary/tlsn-extension",
+    "commit": "661a7334338ac43701aca74afab2e72490d8bde5",
+    "licenseDeclarations": [
+      "README.md: MIT OR Apache-2.0",
+      "packages/plugin-sdk/package.json: MIT"
+    ],
+    "paths": [
+      "servers/verifier",
+      "packages/plugin-sdk",
+      "packages/common",
+      "packages/tlsn-mobile",
+      "packages/plugins",
+      "app/mobile"
+    ]
+  },
+  "tlsnotary": {
+    "manifest": "vendor/tlsn/UPSTREAM.json"
+  },
+  "extraction": "Allowlisted source snapshot; no prototype history, personal evidence, credentials, signing keys or build artifacts."
+}

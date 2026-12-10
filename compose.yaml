@@ -1,0 +1,13 @@
+services:
+  verifier:
+    build: .
+    # Linux local demo only: the ticket issuer binds host loopback :8880.
+    network_mode: host
+    environment:
+      TLSN_SHARED_SECRET: ${TLSN_SHARED_SECRET:?Set TLSN_SHARED_SECRET}
+      SALTQUEUE_ORIGIN: http://127.0.0.1:8880
+      TLSN_PUBLIC_URL: http://127.0.0.1:7048
+    volumes:
+      - verifier-state:/state
+volumes:
+  verifier-state:
