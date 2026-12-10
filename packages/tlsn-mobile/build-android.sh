@@ -8,20 +8,22 @@ unset DYLD_LIBRARY_PATH
 unset NIX_LDFLAGS
 unset NIX_CFLAGS_COMPILE
 
+TLSN_ANDROID_TARGET_DIR="${CARGO_TARGET_DIR:-target}"
+
 echo "Building for Android arm64-v8a (aarch64-linux-android)..."
 cargo ndk -t arm64-v8a build --locked --release
 
 echo "Generating Kotlin bindings..."
 cargo run --locked --bin uniffi-bindgen -- generate \
-    --library target/aarch64-linux-android/release/libtlsn_mobile.so \
+    --library "$TLSN_ANDROID_TARGET_DIR/aarch64-linux-android/release/libtlsn_mobile.so" \
     --language kotlin \
-    --out-dir target/kotlin
+    --out-dir "$TLSN_ANDROID_TARGET_DIR/kotlin"
 
 echo "Stripping debug symbols..."
 STRIP_TOOL=$(find "${ANDROID_NDK_HOME:-${ANDROID_HOME}/ndk/"$(ls "${ANDROID_HOME}/ndk/" 2>/dev/null | sort -V | tail -1)"}" \
     -name "llvm-strip" -path "*/aarch64-linux-android/*" 2>/dev/null | head -1)
 if [ -n "$STRIP_TOOL" ]; then
-    "$STRIP_TOOL" target/aarch64-linux-android/release/libtlsn_mobile.so
+    "$STRIP_TOOL" "$TLSN_ANDROID_TARGET_DIR/aarch64-linux-android/release/libtlsn_mobile.so"
     echo "  Stripped with $STRIP_TOOL"
 else
     echo "  Warning: llvm-strip not found, skipping strip"
@@ -32,15 +34,15 @@ EXPO_MODULE_DIR="../../app/mobile/modules/tlsn-native"
 
 # Copy .so library
 mkdir -p "$EXPO_MODULE_DIR/android/src/main/jniLibs/arm64-v8a"
-cp target/aarch64-linux-android/release/libtlsn_mobile.so \
+cp "$TLSN_ANDROID_TARGET_DIR/aarch64-linux-android/release/libtlsn_mobile.so" \
     "$EXPO_MODULE_DIR/android/src/main/jniLibs/arm64-v8a/"
 
 # Copy Kotlin bindings
 mkdir -p "$EXPO_MODULE_DIR/android/src/main/java/uniffi/tlsn_mobile"
-cp target/kotlin/uniffi/tlsn_mobile/tlsn_mobile.kt \
+cp "$TLSN_ANDROID_TARGET_DIR/kotlin/uniffi/tlsn_mobile/tlsn_mobile.kt" \
     "$EXPO_MODULE_DIR/android/src/main/java/uniffi/tlsn_mobile/"
 
 echo "Done! Output:"
-echo "  - .so: target/aarch64-linux-android/release/libtlsn_mobile.so"
-echo "  - Kotlin bindings: target/kotlin/uniffi/tlsn_mobile/tlsn_mobile.kt"
+echo "  - .so: $TLSN_ANDROID_TARGET_DIR/aarch64-linux-android/release/libtlsn_mobile.so"
+echo "  - Kotlin bindings: $TLSN_ANDROID_TARGET_DIR/kotlin/uniffi/tlsn_mobile/tlsn_mobile.kt"
 echo "  - Copied to: $EXPO_MODULE_DIR/android/"

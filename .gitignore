@@ -30,3 +30,5 @@ artifacts/
 *.log
 .DS_Store
 packages/browser/public/THIRD_PARTY_NOTICES.txt
+*.p12
+*.pfx

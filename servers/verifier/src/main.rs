@@ -90,6 +90,7 @@ async fn main() {
     let mut app = Router::new()
         .route("/browser-relay", get(browser::relay))
         .route("/challenge", get(challenge::landing_handler))
+        .route("/companion", get(challenge::companion_handler))
         .route("/challenge/style.css", get(|| async { ([("Content-Type", "text/css; charset=utf-8")], include_str!("../../../packages/browser/src/style.css")) }))
         .route("/challenge/ticket", post(challenge::ticket_handler))
         .route("/challenge/status", post(challenge::status_handler))

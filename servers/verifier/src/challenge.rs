@@ -53,6 +53,20 @@ pub fn validate_configuration() -> Result<()> {
     }
     Ok(())
 }
+/// Only configured release destinations are shown; no ticket is added to downloads.
+fn companion_distribution() -> serde_json::Value {
+    let android = std::env::var("TLSN_ANDROID_DOWNLOAD_URL").ok().zip(std::env::var("TLSN_ANDROID_SHA256").ok()).filter(|(value, digest)| {
+        url::Url::parse(value).is_ok_and(|url| url.scheme() == "https" && url.username().is_empty() && url.password().is_none() && url.fragment().is_none() && url.query().is_none())
+            && digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit())
+    }).map(|(url, sha256)| serde_json::json!({"url":url,"sha256":sha256.to_ascii_lowercase()}));
+    let ios = std::env::var("TLSN_IOS_INSTALL_URL").ok().filter(|value| {
+        url::Url::parse(value).is_ok_and(|url| url.scheme() == "https" && matches!(url.host_str(), Some("apps.apple.com" | "testflight.apple.com")) && url.username().is_empty() && url.password().is_none() && url.fragment().is_none())
+    }).map(|url| serde_json::json!({"url":url}));
+    serde_json::json!({"android":android,"ios":ios})
+}
+pub async fn companion_handler() -> axum::response::Html<&'static str> {
+    axum::response::Html(include_str!("companion.html"))
+}
 pub async fn reserve_attempt(
     ticket: &Ticket,
     role: &str,
@@ -88,7 +102,7 @@ pub async fn ticket_handler(
         Ok(ticket) => (
             [("Cache-Control", "no-store")],
             axum::Json(
-                serde_json::json!({"challenge":ticket.challenge,"expiresAt":ticket.expires_at,"browserAvailable":std::env::var("TLSN_BROWSER_ENABLED").as_deref()==Ok("true"),"returnUrl":format!("{}?challenge=return",url::Url::parse(&ticket.callback_url).unwrap().origin().ascii_serialization())}),
+                serde_json::json!({"challenge":ticket.challenge,"expiresAt":ticket.expires_at,"browserAvailable":std::env::var("TLSN_BROWSER_ENABLED").as_deref()==Ok("true"),"companion":companion_distribution(),"returnUrl":format!("{}?challenge=return",url::Url::parse(&ticket.callback_url).unwrap().origin().ascii_serialization())}),
             ),
         )
             .into_response(),

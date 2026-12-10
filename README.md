@@ -148,3 +148,5 @@ older records are outside that claim. It proves one selected result, not a
 cryptographic claim that the site has no higher hidden/historical result.
 
 See [SECURITY.md](SECURITY.md) for disclosure and dependency audit details.
+Installation, release signing and the proposed Apple route are described in
+[distribution](docs/DISTRIBUTION.md).

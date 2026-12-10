@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="no-referrer"><title>maiqueue · companion app</title><link rel="icon" href="data:,"><link rel="stylesheet" href="/challenge/style.css"></head>
+<body><main class="verification-app">
+<header class="verification-header"><a id="return" class="back-link" href="#">← back to challenge</a></header>
+<div class="challenge-heading"><p class="eyebrow">play verification</p><h1>companion app</h1></div>
+<section><h2>already installed?</h2><a id="open" class="button" hidden>open companion app ↗</a><p class="subtle">if nothing opens, install the app below, then return to this tab and tap again. your challenge link expires after 30 minutes.</p></section>
+<section class="install-options"><h2>install the companion</h2>
+<div id="android-install"><h3>android</h3><a id="android-download" class="button secondary" hidden>download signed APK ↗</a><p id="android-pending" class="subtle">the signed download is not available on this server yet.</p><p id="checksum" class="subtle" hidden></p><p class="subtle">open the APK and allow installation from your browser if Android asks. after installing, return here to open your challenge.</p></div>
+<div id="ios-install"><h3>iPhone / iPad</h3><a id="ios-download" class="button secondary" hidden>install for iPhone ↗</a><p id="ios-pending" class="subtle">the iPhone companion and App Clip are not released yet.</p></div>
+</section>
+<p id="error" role="alert"></p><a id="browser" class="button secondary" hidden>continue in this browser ↗</a>
+</main><script>
+(async()=>{try{
+const ticket=new URLSearchParams(location.hash.slice(1)).get('ticket');if(!ticket)throw Error('Open this page from your challenge link.');
+const response=await fetch('/challenge/ticket',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ticket})});if(!response.ok)throw Error('This challenge link expired. Start again from maiqueue.');
+const data=await response.json();const link=new URL('tlsn-mobile://challenge');link.searchParams.set('ticket',ticket);link.searchParams.set('verifier',location.origin);const open=document.getElementById('open');open.href=link.href;open.hidden=false;
+if(data.returnUrl)document.getElementById('return').href=data.returnUrl;
+if(data.browserAvailable){const browser=document.getElementById('browser');browser.href='/browser/#ticket='+encodeURIComponent(ticket);browser.hidden=false;}
+if(data.companion?.android){const download=document.getElementById('android-download');download.href=data.companion.android.url;download.hidden=false;document.getElementById('android-pending').hidden=true;const checksum=document.getElementById('checksum');checksum.textContent='SHA-256: '+data.companion.android.sha256;checksum.hidden=false;}
+if(data.companion?.ios){const download=document.getElementById('ios-download');download.href=data.companion.ios.url;download.hidden=false;document.getElementById('ios-pending').hidden=true;}
+}catch(error){document.getElementById('error').textContent=error.message;}})();
+</script></body></html>

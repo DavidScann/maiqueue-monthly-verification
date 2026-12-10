@@ -1,5 +1,5 @@
 /** Private selection only. The verifier independently authenticates the chosen result. */
-export type Game = 'maimai' | 'chunithm';
+export type Game = "maimai" | "chunithm";
 export interface AutoChallenge {
   game: Game;
   song: string;
@@ -15,7 +15,7 @@ export interface PrivatePage {
 }
 export interface RecordCandidate {
   url: string;
-  method: 'GET' | 'POST';
+  method: "GET" | "POST";
   fields: Record<string, string>;
 }
 export interface BestPlay {
@@ -26,28 +26,46 @@ export interface BestPlay {
   checked: number;
   unavailable: number;
 }
-const hosts = { maimai: 'maimaidx-eng.com', chunithm: 'chunithm-net-eng.com' };
+export type ScanReason =
+  | "unavailable"
+  | "unexpected_record"
+  | "ambiguous_song"
+  | "wrong_song"
+  | "ambiguous_difficulty"
+  | "wrong_chart"
+  | "invalid_score"
+  | "outside_window";
+export interface ScanEvent {
+  kind: "checking" | "skipped" | "eligible" | "restoring" | "selected";
+  index: number;
+  total: number;
+  summary?: string;
+  reason?: ScanReason;
+}
+const hosts = { maimai: "maimaidx-eng.com", chunithm: "chunithm-net-eng.com" };
 export function privateDocument(html: string): DocumentFragment {
-  if (html.length > 2 * 1024 * 1024) throw Error('Game page is too large');
-  const template = document.createElement('template');
+  if (html.length > 2 * 1024 * 1024) throw Error("Game page is too large");
+  const template = document.createElement("template");
   template.innerHTML = html;
   // Never adopt game nodes into the rendered document. Images remain inert metadata.
   template.content
-    .querySelectorAll('script,style,iframe,object,embed,link,base,meta,video,audio')
+    .querySelectorAll(
+      "script,style,iframe,object,embed,link,base,meta,video,audio",
+    )
     .forEach((n) => n.remove());
   return template.content;
 }
 function allowedRecord(value: string, game: Game, selection = false): URL {
   const url = new URL(value);
   const paths =
-    game === 'maimai'
-      ? ['/maimai-mobile/record/playlogDetail/']
+    game === "maimai"
+      ? ["/maimai-mobile/record/playlogDetail/"]
       : [
-          '/mobile/record/playlogDetail/',
-          ...(selection ? ['/mobile/record/playlog/sendPlaylogDetail/'] : []),
+          "/mobile/record/playlogDetail/",
+          ...(selection ? ["/mobile/record/playlog/sendPlaylogDetail/"] : []),
         ];
   if (
-    url.protocol !== 'https:' ||
+    url.protocol !== "https:" ||
     url.hostname !== hosts[game] ||
     url.port ||
     url.username ||
@@ -55,40 +73,48 @@ function allowedRecord(value: string, game: Game, selection = false): URL {
     url.hash ||
     !paths.includes(url.pathname)
   )
-    throw Error('Unsupported play URL');
+    throw Error("Unsupported play URL");
   return url;
 }
-const clean = (text: string) => text.replace(/\s+/g, ' ').trim();
-export function recordCandidates(page: PrivatePage, challenge: AutoChallenge): RecordCandidate[] {
+const clean = (text: string) => text.replace(/\s+/g, " ").trim();
+export function recordCandidates(
+  page: PrivatePage,
+  challenge: AutoChallenge,
+): RecordCandidate[] {
   const doc = privateDocument(page.html),
     seen = new Set<string>(),
     candidates: RecordCandidate[] = [];
-  for (const form of doc.querySelectorAll<HTMLFormElement>('form')) {
+  for (const form of doc.querySelectorAll<HTMLFormElement>("form")) {
     let url: URL;
     try {
       url = allowedRecord(
-        new URL(form.getAttribute('action') || '', page.url).href,
+        new URL(form.getAttribute("action") || "", page.url).href,
         challenge.game,
         true,
       );
     } catch {
       continue;
     }
-    const method = (form.getAttribute('method') || 'GET').toUpperCase();
-    if (method !== 'GET' && method !== 'POST') continue;
+    const method = (form.getAttribute("method") || "GET").toUpperCase();
+    if (method !== "GET" && method !== "POST") continue;
     let block: Element = form;
     for (let n = 0; n < 5 && block.parentElement; n++) {
-      if (/\d{4}\/\d{2}\/\d{2}/.test(block.textContent || '')) break;
+      if (/\d{4}\/\d{2}\/\d{2}/.test(block.textContent || "")) break;
       block = block.parentElement;
     }
-    if (!clean(block.textContent || '').includes(clean(challenge.song))) continue;
+    if (!clean(block.textContent || "").includes(clean(challenge.song)))
+      continue;
     const fields: Record<string, string> = {};
-    for (const input of form.querySelectorAll<HTMLInputElement>('input[name]')) {
-      if (Object.hasOwn(fields, input.name)) throw Error('Ambiguous play selection');
+    for (const input of form.querySelectorAll<HTMLInputElement>(
+      "input[name]",
+    )) {
+      if (Object.hasOwn(fields, input.name))
+        throw Error("Ambiguous play selection");
       fields[input.name] = input.value;
     }
-    if (method === 'GET')
-      for (const [key, value] of Object.entries(fields)) url.searchParams.set(key, value);
+    if (method === "GET")
+      for (const [key, value] of Object.entries(fields))
+        url.searchParams.set(key, value);
     const key = `${method}:${url.href}:${JSON.stringify(Object.entries(fields).sort())}`;
     if (seen.has(key)) continue;
     seen.add(key);
@@ -96,7 +122,9 @@ export function recordCandidates(page: PrivatePage, challenge: AutoChallenge): R
   }
   // Fail visibly if the portal changes pagination; never silently sample a prefix.
   if (candidates.length > 50)
-    throw Error('Too many recent plays. The game portal format needs an update.');
+    throw Error(
+      "Too many recent plays. The game portal format needs an update.",
+    );
   return candidates;
 }
 function only(doc: DocumentFragment, selector: string): Element | null {
@@ -104,7 +132,9 @@ function only(doc: DocumentFragment, selector: string): Element | null {
   return matches.length === 1 ? matches[0] : null;
 }
 function sourceTime(text: string): number | null {
-  const matches = [...text.matchAll(/\b(\d{4})\/(\d{2})\/(\d{2}) (\d{2}):(\d{2})\b/g)];
+  const matches = [
+    ...text.matchAll(/\b(\d{4})\/(\d{2})\/(\d{2}) (\d{2}):(\d{2})\b/g),
+  ];
   if (new Set(matches.map((m) => m[0])).size !== 1) return null;
   const [, y, m, d, h, min] = matches[0].map(Number);
   const local = Date.UTC(y, m - 1, d, h, min);
@@ -123,31 +153,40 @@ export function eligiblePlay(
   page: PrivatePage,
   challenge: AutoChallenge,
   now: number,
-): Omit<BestPlay, 'checked' | 'unavailable'> | null {
-  if (page.status !== 200) return null;
+  onReject?: (reason: ScanReason) => void,
+): Omit<BestPlay, "checked" | "unavailable"> | null {
+  const reject = (reason: ScanReason) => {
+    onReject?.(reason);
+    return null;
+  };
+  if (page.status !== 200) return reject("unavailable");
   let url: URL;
   try {
     url = allowedRecord(page.url, challenge.game);
   } catch {
-    return null;
+    return reject("unexpected_record");
   }
   const doc = privateDocument(page.html),
-    mai = challenge.game === 'maimai';
+    mai = challenge.game === "maimai";
   const title = only(
     doc,
-    mai ? '.basic_block.m_5.m_t_17.m_r_60.p_5.p_l_10.f_13.break' : '.play_musicdata_title',
+    mai
+      ? ".basic_block.m_5.m_t_17.m_r_60.p_5.p_l_10.f_13.break"
+      : ".play_musicdata_title",
   );
-  if (!title) return null;
+  if (!title) return reject("ambiguous_song");
   const song = mai
     ? clean(
         [...title.childNodes]
           .filter((n) => n.nodeType === 3)
           .map((n) => n.textContent)
-          .join(' '),
+          .join(" "),
       )
-    : clean(title.textContent || '');
-  if (song !== clean(challenge.song)) return null;
-  const images = [...doc.querySelectorAll('img')].map((img) => img.getAttribute('src') || '');
+    : clean(title.textContent || "");
+  if (song !== clean(challenge.song)) return reject("wrong_song");
+  const images = [...doc.querySelectorAll("img")].map(
+    (img) => img.getAttribute("src") || "",
+  );
   const difficulties = new Set(
     images
       .map(
@@ -160,9 +199,9 @@ export function eligiblePlay(
       )
       .filter(Boolean),
   );
-  if (difficulties.size !== 1) return null;
+  if (difficulties.size !== 1) return reject("ambiguous_difficulty");
   const value = [...difficulties][0]!;
-  const difficulty = value === 'remaster' ? 'Re:MASTER' : value.toUpperCase();
+  const difficulty = value === "remaster" ? "Re:MASTER" : value.toUpperCase();
   const types = mai
     ? new Set(
         images
@@ -174,34 +213,43 @@ export function eligiblePlay(
           )
           .filter(Boolean),
       )
-    : new Set(['standard']);
+    : new Set(["standard"]);
   if (
     types.size !== 1 ||
     difficulty !== challenge.difficulty ||
-    ([...types][0] === 'dx' ? 'DX' : 'STD') !== challenge.chartType
+    ([...types][0] === "dx" ? "DX" : "STD") !== challenge.chartType
   )
-    return null;
-  const score = only(doc, mai ? '.playlog_achievement_txt' : '.play_musicdata_score_text');
-  const text = (score?.textContent || '').replace(/\s/g, '');
-  if (!(mai ? /^\d{1,3}\.\d{4}%$/ : /^\d{1,3}(?:,\d{3}){2}$|^\d{1,7}$/).test(text)) return null;
-  const raw = mai ? Number(text.slice(0, -1).replace('.', '')) : Number(text.replaceAll(',', ''));
-  const sourceText = [...doc.querySelectorAll('*')]
+    return reject("wrong_chart");
+  const score = only(
+    doc,
+    mai ? ".playlog_achievement_txt" : ".play_musicdata_score_text",
+  );
+  const text = (score?.textContent || "").replace(/\s/g, "");
+  if (
+    !(mai ? /^\d{1,3}\.\d{4}%$/ : /^\d{1,3}(?:,\d{3}){2}$|^\d{1,7}$/).test(text)
+  )
+    return reject("invalid_score");
+  const raw = mai
+    ? Number(text.slice(0, -1).replace(".", ""))
+    : Number(text.replaceAll(",", ""));
+  if (!Number.isSafeInteger(raw) || raw < 0 || raw > 1010000)
+    return reject("invalid_score");
+  const sourceText = [...doc.querySelectorAll("*")]
     .flatMap((element) =>
       [...element.childNodes]
         .filter((node) => node.nodeType === 3)
-        .map((node) => node.textContent || ''),
+        .map((node) => node.textContent || ""),
     )
-    .join(' ');
+    .join(" ");
   const stamp = mai
-    ? [...doc.querySelectorAll('span.v_b')].map((node) => node.textContent || '').join(' ')
+    ? [...doc.querySelectorAll("span.v_b")]
+        .map((node) => node.textContent || "")
+        .join(" ")
     : clean(sourceText);
   const playedAt = sourceTime(stamp),
     starts = Date.parse(challenge.startsAt),
     ends = Date.parse(challenge.endsAt);
   if (
-    !Number.isSafeInteger(raw) ||
-    raw < 0 ||
-    raw > 1010000 ||
     playedAt === null ||
     !Number.isFinite(starts) ||
     !Number.isFinite(ends) ||
@@ -209,12 +257,12 @@ export function eligiblePlay(
     playedAt >= ends ||
     playedAt > now
   )
-    return null;
+    return reject("outside_window");
   return {
     url: url.href,
     raw,
     playedAt,
-    summary: `${song} · ${difficulty} · ${challenge.chartType}\n${mai ? (raw / 10000).toFixed(4) + '%' : raw.toLocaleString('en-US')} · ${new Date(playedAt).toISOString()}`,
+    summary: `${song} · ${difficulty} · ${challenge.chartType}\n${mai ? (raw / 10000).toFixed(4) + "%" : raw.toLocaleString("en-US")} · ${new Date(playedAt).toISOString()}`,
   };
 }
 export async function findBestPlay(options: {
@@ -222,6 +270,7 @@ export async function findBestPlay(options: {
   page: PrivatePage;
   fetchDetail: (candidate: RecordCandidate) => Promise<PrivatePage>;
   progress?: (checked: number, total: number) => void;
+  onEvent?: (event: ScanEvent) => void;
   now?: number;
 }): Promise<BestPlay> {
   const candidates = recordCandidates(options.page, options.challenge),
@@ -232,19 +281,46 @@ export async function findBestPlay(options: {
     unavailable = 0;
   for (const candidate of candidates) {
     options.progress?.(checked, candidates.length);
+    options.onEvent?.({
+      kind: "checking",
+      index: checked + 1,
+      total: candidates.length,
+    });
     let page: PrivatePage;
     try {
       page = await options.fetchDetail(candidate);
     } catch {
       unavailable++;
+      options.onEvent?.({
+        kind: "skipped",
+        index: checked + 1,
+        total: candidates.length,
+        reason: "unavailable",
+      });
       checked++;
       continue;
     }
     if (page.status !== 200) unavailable++;
-    const play = eligiblePlay(page, options.challenge, now);
+    const play = eligiblePlay(page, options.challenge, now, (reason) =>
+      options.onEvent?.({
+        kind: "skipped",
+        index: checked + 1,
+        total: candidates.length,
+        reason,
+      }),
+    );
+    if (play)
+      options.onEvent?.({
+        kind: "eligible",
+        index: checked + 1,
+        total: candidates.length,
+        summary: play.summary,
+      });
     if (
       play &&
-      (!best || play.raw > best.raw || (play.raw === best.raw && play.playedAt > best.playedAt))
+      (!best ||
+        play.raw > best.raw ||
+        (play.raw === best.raw && play.playedAt > best.playedAt))
     ) {
       best = play;
       bestCandidate = candidate;
@@ -254,12 +330,33 @@ export async function findBestPlay(options: {
   options.progress?.(checked, candidates.length);
   if (!best)
     throw Error(
-      'No eligible recent play was available for this month’s exact chart. Play the song, then try again.',
+      "No eligible recent play was available for this month’s exact chart. Play the song, then try again.",
     );
   // CHUNITHM can use one detail URL for every POST selection. Restore the winning
   // request after scanning so the next GET proof authenticates the chosen play.
-  const restored = eligiblePlay(await options.fetchDetail(bestCandidate!), options.challenge, now);
-  if (!restored || restored.raw !== best.raw || restored.playedAt !== best.playedAt)
-    throw Error('The game record changed during selection. Check recent plays again.');
+  options.onEvent?.({
+    kind: "restoring",
+    index: checked,
+    total: candidates.length,
+  });
+  const restored = eligiblePlay(
+    await options.fetchDetail(bestCandidate!),
+    options.challenge,
+    now,
+  );
+  if (
+    !restored ||
+    restored.raw !== best.raw ||
+    restored.playedAt !== best.playedAt
+  )
+    throw Error(
+      "The game record changed during selection. Check recent plays again.",
+    );
+  options.onEvent?.({
+    kind: "selected",
+    index: checked,
+    total: candidates.length,
+    summary: restored.summary,
+  });
   return { ...restored, checked, unavailable };
 }

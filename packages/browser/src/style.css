@@ -12,8 +12,8 @@
   --destructive: #fda4af;
   --radius: 12px;
   --font-mono:
-    'JetBrains Mono', ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, 'Ubuntu Mono',
-    'Courier New', monospace;
+    "JetBrains Mono", ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas,
+    "Ubuntu Mono", "Courier New", monospace;
   font-family: var(--font-mono);
   font-synthesis: none;
   color: var(--foreground);
@@ -101,63 +101,6 @@ p {
   font-size: 11px;
   line-height: 1.6;
 }
-.verification-steps {
-  display: flex;
-  padding: 0;
-  margin: 24px 0;
-  list-style: none;
-  gap: 8px;
-}
-.verification-steps li {
-  flex: 1;
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  min-width: 0;
-  color: var(--muted-foreground);
-  font-size: 10px;
-}
-.verification-steps li::before {
-  content: attr(data-number);
-  flex: 0 0 24px;
-  display: grid;
-  place-items: center;
-  height: 24px;
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  font-size: 10px;
-}
-[data-step='login'] [data-for='login'],
-[data-step='select'] [data-for='select'],
-[data-step='verify'] [data-for='verify'],
-[data-step='done'] .verification-steps li {
-  color: var(--foreground);
-  font-weight: 700;
-}
-[data-step='login'] [data-for='login']::before,
-[data-step='select'] [data-for='select']::before,
-[data-step='verify'] [data-for='verify']::before,
-[data-step='done'] .verification-steps li::before {
-  background: var(--primary);
-  color: var(--primary-foreground);
-}
-#notice {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  margin-bottom: 16px;
-  font-size: 11px;
-  line-height: 1.7;
-  color: var(--muted-foreground);
-}
-#notice::before {
-  content: '';
-  width: 6px;
-  height: 6px;
-  flex-shrink: 0;
-  border-radius: 50%;
-  background: var(--primary);
-}
 section,
 .privacy-note {
   border: 2px solid var(--border);
@@ -174,7 +117,7 @@ label {
   font-size: 12px;
   line-height: 1.6;
 }
-input:not([type='checkbox']) {
+input:not([type="checkbox"]) {
   display: block;
   width: 100%;
   margin-top: 8px;
@@ -192,24 +135,10 @@ input::placeholder {
 input:focus-visible,
 button:focus-visible,
 a:focus-visible,
-summary:focus-visible {
+summary:focus-visible,
+.scan-log:focus-visible {
   outline: 2px solid var(--foreground);
   outline-offset: 4px;
-}
-.consent {
-  display: flex;
-  gap: 10px;
-  align-items: flex-start;
-  font-size: 11px;
-  line-height: 1.8;
-  color: var(--muted-foreground);
-}
-.consent input {
-  accent-color: var(--primary);
-  margin: 3px 0 0;
-  width: 17px;
-  height: 17px;
-  flex-shrink: 0;
 }
 button,
 .button {
@@ -294,35 +223,8 @@ footer {
   letter-spacing: -0.06em;
   margin: 22px 0 18px;
 }
-#done .success-mark {
-  display: grid;
-  place-items: center;
-  width: 36px;
-  height: 36px;
-  margin-bottom: 18px;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  color: var(--success);
-  font-size: 20px;
-}
-.play-choice {
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 4px;
-  background: var(--secondary);
-  color: var(--foreground);
-  border: 1px solid var(--border);
-  text-align: left;
-  font-weight: 400;
-  font-size: 11px;
-  line-height: 1.8;
-  white-space: pre-line;
-  margin-bottom: 10px;
-}
-.play-choice:hover {
-  background: var(--background);
-}
 #selected {
+  white-space: pre-line;
   border: 1px solid var(--border);
   border-radius: 6px;
   padding: 14px;
@@ -355,10 +257,6 @@ footer {
   section {
     padding: 18px;
   }
-  .verification-steps li {
-    font-size: 9px;
-    gap: 5px;
-  }
 }
 @media (prefers-reduced-motion: no-preference) {
   section {
@@ -375,3 +273,32 @@ footer {
     }
   }
 }
+
+.scan-log {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: 360px;
+  overflow-y: auto;
+  scrollbar-color: var(--primary) var(--secondary);
+  font-size: 11px;
+  line-height: 1.85;
+  color: var(--muted-foreground);
+}
+.scan-log li {
+  padding: 9px 0;
+  border-bottom: 1px solid color-mix(in srgb, var(--border) 30%, transparent);
+  overflow-wrap: anywhere;
+  white-space: pre-line;
+}
+.scan-log li:first-child {
+  padding-top: 0;
+}
+.scan-log li:last-child {
+  border-bottom: 0;
+  padding-bottom: 0;
+}
+
+.install-options { margin-top: 16px; }
+.install-options h3 { font-size: 13px; margin: 20px 0 12px; }
+#checksum { overflow-wrap: anywhere; }

@@ -46,3 +46,19 @@ connection lifetime and per-ticket relay connections. The scanner fetches at mos
 50 distinct candidate details, then restores the winning request for stateful
 portals. Available-list selection is client-side convenience; source authenticity
 and improvement enforcement remain server-side.
+
+
+## Companion installation
+
+The browser's companion link opens `/companion#ticket=…`. This page preserves the
+challenge ticket locally, offers an explicit installed-app launch, and shows
+configured installation destinations. It does not guess whether an app is
+installed or send challenge tickets to a download host. Install the app, return
+to the same tab, and press Open; an expired ticket needs a fresh maiqueue launch.
+
+Set `TLSN_ANDROID_DOWNLOAD_URL` to an exact HTTPS release APK and
+`TLSN_ANDROID_SHA256` to that artifact's SHA-256. Both are required to show a
+Download button. Set `TLSN_IOS_INSTALL_URL` only to an actual App Store or
+TestFlight listing. Unconfigured platforms clearly say they are not released.
+No App Clip is claimed: it needs a separate Apple target, compliant networking,
+size verification, signing, review and an App Store Connect experience.
