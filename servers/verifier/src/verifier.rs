@@ -13,6 +13,15 @@ use tokio::sync::oneshot;
 use tokio_util::compat::TokioAsyncReadCompatExt;
 use tracing::{debug, info};
 
+// A dropped JoinHandle normally detaches its task. Ensure timeout or rejection
+// closes the session driver before the server admits a new proof.
+struct StopDriver(tokio::task::AbortHandle);
+impl Drop for StopDriver {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Core verifier logic that validates the TLS proof.
 /// Supports both MPC and Proxy modes — the prover picks via its commit config.
 ///
@@ -26,6 +35,7 @@ pub async fn verifier<T: AsyncWrite + AsyncRead + Send + Unpin + 'static>(
     max_sent_data: usize,
     max_recv_data: usize,
     _proxy_socket_rx: Option<oneshot::Receiver<TungsteniteStream>>,
+    managed: bool,
 ) -> Result<(DnsName, PartialTranscript, Vec<TranscriptCommitment>), eyre::ErrReport> {
     info!(
         "Starting verification with maxSentData={}, maxRecvData={}",
@@ -41,11 +51,12 @@ pub async fn verifier<T: AsyncWrite + AsyncRead + Send + Unpin + 'static>(
         let result = driver.await;
         match &result {
             Ok(_) => tracing::info!("verifier session driver completed normally (mux closed)"),
-            Err(e) => tracing::error!("verifier session driver error: {e}"),
+            Err(_) => tracing::error!("verifier session driver error"),
         }
         result
     });
 
+    let _stop_driver = StopDriver(driver_task.abort_handle());
     let verifier_config = VerifierConfig::builder()
         .root_store(RootCertStore::mozilla())
         .build()
@@ -65,6 +76,18 @@ pub async fn verifier<T: AsyncWrite + AsyncRead + Send + Unpin + 'static>(
     {
         VerifierCommitStart::Mpc(verifier) => {
             let cfg = verifier.config();
+            if managed
+                && (cfg.max_recv_data_online() > 32
+                    || cfg.max_sent_records().is_some()
+                    || cfg.max_recv_records_online().is_some()
+                    || !cfg.defer_decryption_from_start()
+                    || !matches!(
+                        cfg.network(),
+                        tlsn::config::tls_commit::mpc::NetworkSetting::Latency
+                    ))
+            {
+                return Err(eyre!("Unsupported challenge MPC parameters"));
+            }
             if cfg.max_sent_data() > max_sent_data {
                 return Err(eyre!(
                     "Prover requested max_sent_data {} exceeds limit {}",
@@ -94,7 +117,9 @@ pub async fn verifier<T: AsyncWrite + AsyncRead + Send + Unpin + 'static>(
                 .map_err(|e| eyre!("Run failed: {}", e))?
         }
         VerifierCommitStart::Proxy(verifier) => {
-            if std::env::var("TLSN_SHARED_SECRET").is_ok() { return Err(eyre!("Challenge sessions require MPC-TLS")); }
+            if managed || std::env::var("TLSN_SHARED_SECRET").is_ok() {
+                return Err(eyre!("Challenge sessions require MPC-TLS"));
+            }
             let host = verifier.config().server_name().as_str().to_string();
             info!("Accepting Proxy TLS commitment for server: {}", host);
 
@@ -148,7 +173,8 @@ pub async fn verifier<T: AsyncWrite + AsyncRead + Send + Unpin + 'static>(
     // Wait for the driver to complete
     match tokio::time::timeout(std::time::Duration::from_secs(2), &mut driver_task).await {
         Ok(result) => {
-            result.map_err(|e| eyre!("Driver task failed: {}", e))?
+            result
+                .map_err(|e| eyre!("Driver task failed: {}", e))?
                 .map_err(|e| eyre!("Session driver error: {}", e))?;
         }
         Err(_) => {
@@ -165,6 +191,10 @@ pub async fn verifier<T: AsyncWrite + AsyncRead + Send + Unpin + 'static>(
     let transcript =
         transcript.ok_or_else(|| eyre!("prover should have revealed transcript data"))?;
 
+    if managed {
+        let ServerName::Dns(dns_name) = server_name;
+        return Ok((dns_name, transcript, transcript_commitments));
+    }
     info!("server_name: {:?}", server_name);
     debug!("transcript: {:?}", &transcript);
 
@@ -178,7 +208,10 @@ pub async fn verifier<T: AsyncWrite + AsyncRead + Send + Unpin + 'static>(
     info!("Verification successful!");
     info!("============================================");
 
-    debug!("Sent data: {:?}", bytes_to_redacted_string(&sent, "\u{2588}")?);
+    debug!(
+        "Sent data: {:?}",
+        bytes_to_redacted_string(&sent, "\u{2588}")?
+    );
     debug!(
         "Received data: {:?}",
         bytes_to_redacted_string(&received, "\u{2588}")?
@@ -196,7 +229,8 @@ pub async fn verifier<T: AsyncWrite + AsyncRead + Send + Unpin + 'static>(
 #[allow(unused)]
 fn compress_redacted_sequences(text: String) -> String {
     let re = regex::Regex::new(r"\u{2588}{5,}").unwrap();
-    re.replace_all(&text, "\u{2588}\u{2026}\u{2588}").to_string()
+    re.replace_all(&text, "\u{2588}\u{2026}\u{2588}")
+        .to_string()
 }
 
 /// Render redacted bytes as block characters.

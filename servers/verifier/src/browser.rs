@@ -21,14 +21,16 @@ pub async fn relay(ws: WsUpgrade) -> Response {
     if std::env::var("TLSN_BROWSER_ENABLED").as_deref() != Ok("true") {
         return StatusCode::NOT_FOUND.into_response();
     }
-    ws.on_upgrade(|mut socket| async move {
-        static CAPACITY: Semaphore = Semaphore::const_new(8);
-        let Ok(_permit) = CAPACITY.try_acquire() else {
-            return;
-        };
+    // Bound unauthenticated upgrades separately; they never occupy a relay slot.
+    static REGISTRATION: Semaphore = Semaphore::const_new(32);
+    static CAPACITY: Semaphore = Semaphore::const_new(8);
+    let Ok(registration) = REGISTRATION.try_acquire() else {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    };
+    ws.on_upgrade(move |mut socket| async move {
         let result = async {
             let Some(Ok(async_tungstenite::tungstenite::Message::Text(text))) =
-                tokio::time::timeout(Duration::from_secs(10), socket.next()).await?
+                tokio::time::timeout(Duration::from_secs(3), socket.next()).await?
             else {
                 return Err(eyre::eyre!("registration required"));
             };
@@ -40,17 +42,19 @@ pub async fn relay(ws: WsUpgrade) -> Response {
             if !allowed_host(&ticket, &request.host) {
                 return Err(eyre::eyre!("host denied"));
             }
+            let permit = CAPACITY.try_acquire().map_err(|_| eyre::eyre!("relay capacity reached"))?;
+            drop(registration);
             reserve_connection(&ticket).await?;
             socket
                 .send(async_tungstenite::tungstenite::Message::Text(
                     "{\"ready\":true}".into(),
                 ))
                 .await?;
-            Ok::<_, eyre::Report>(request.host)
+            Ok::<_, eyre::Report>((request.host, permit))
         }
         .await;
         match result {
-            Ok(host) => {
+            Ok((host, _permit)) => {
                 let _ = tokio::time::timeout(
                     Duration::from_secs(120),
                     handle_proxy_connection(socket, host),
@@ -77,7 +81,7 @@ async fn reserve_connection(ticket: &challenge::Ticket) -> eyre::Result<()> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
         Err(e) => return Err(e.into()),
     };
-    // Up to 50 candidate details, including POST redirects, plus login and two proofs.
+    // Up to 50 candidate details, including POST redirects, plus login, rating lookup and three proofs.
     if n >= 192 {
         return Err(eyre::eyre!("browser connection budget exceeded"));
     }
@@ -88,7 +92,7 @@ mod tests {
     #[test]
     fn relay_is_restricted_to_the_ticket_game_and_its_login_host() {
         let now = super::challenge::now_ms();
-        let ticket:super::challenge::Ticket=serde_json::from_value(serde_json::json!({"version":"1.0.0","sessionId":"00000000-0000-4000-8000-000000000001","context":"test","issuedAt":now,"expiresAt":now+1800000,"callbackUrl":"https://queue.test","challenge":{"id":"test","game":"maimai","song":"x","chartType":"DX","difficulty":"MASTER","startsAt":"2026-12-01T00:00:00Z","endsAt":"2027-01-01T00:00:00Z"}})).unwrap();
+        let ticket:super::challenge::Ticket=serde_json::from_value(serde_json::json!({"version":"1.1.0","sessionId":"00000000-0000-4000-8000-000000000001","context":"test","issuedAt":now,"expiresAt":now+1800000,"callbackUrl":"https://queue.test","challenge":{"id":"test","game":"maimai","tier":"MASTER","song":"x","chartType":"DX","difficulty":"MASTER","startsAt":"2026-12-01T00:00:00Z","endsAt":"2027-01-01T00:00:00Z"}})).unwrap();
         for host in ["maimaidx-eng.com", "lng-tgk-aime-gw.am-all.net"] {
             assert!(super::allowed_host(&ticket, host));
         }

@@ -302,3 +302,20 @@ footer {
 .install-options { margin-top: 16px; }
 .install-options h3 { font-size: 13px; margin: 20px 0 12px; }
 #checksum { overflow-wrap: anywhere; }
+
+.activity-status { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; }
+#activity-status { margin: 0; min-width: 0; font-size: 12px; line-height: 1.7; color: var(--foreground); }
+.activity-spinner { flex: 0 0 14px; width: 14px; height: 14px; border: 2px solid var(--muted-foreground); border-right-color: transparent; border-radius: 50%; }
+.activity-elapsed { margin: 0 0 18px; font-size: 11px; line-height: 1.6; color: var(--muted-foreground); font-variant-numeric: tabular-nums; }
+.proof-steps { display: flex; flex-wrap: wrap; gap: 6px 12px; list-style: none; padding: 0; margin: 0 0 18px; font-size: 11px; line-height: 1.7; color: var(--muted-foreground); }
+.proof-steps li { display: flex; gap: 6px; align-items: center; }
+.proof-steps li::before { content: "○"; }
+.proof-steps li[aria-current="step"] { color: var(--foreground); font-weight: 700; }
+.proof-steps li[aria-current="step"]::before { content: "●"; color: var(--primary); }
+.proof-steps li[data-state="complete"] { color: var(--success); }
+.proof-steps li[data-state="complete"]::before { content: "✓"; }
+.activity-wait { margin: 0 0 18px; padding-left: 10px; border-left: 2px solid var(--border); font-size: 11px; color: var(--muted-foreground); }
+@media (prefers-reduced-motion: no-preference) {
+  #activity[aria-busy="true"] .activity-spinner { animation: activity-spin .9s linear infinite; }
+  @keyframes activity-spin { to { transform: rotate(360deg); } }
+}

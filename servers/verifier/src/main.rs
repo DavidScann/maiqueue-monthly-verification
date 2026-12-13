@@ -1,5 +1,7 @@
+mod admission;
 mod browser;
 mod challenge;
+mod compute;
 mod verifier;
 mod ws;
 
@@ -29,7 +31,6 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{oneshot, Mutex};
 use tokio::time::timeout;
 use tokio_util::compat::FuturesAsyncReadCompatExt;
-use tower_http::cors::CorsLayer;
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 use verifier::verifier;
@@ -38,22 +39,38 @@ use ws_stream_tungstenite::WsStream;
 
 #[tokio::main]
 async fn main() {
-    // Initialize tracing
+    let compute = compute::Compute::from_env().expect("Invalid compute configuration");
+    let managed = compute.is_some();
+    // Avoid verbose third-party protocol diagnostics on the managed host.
     tracing_subscriber::fmt()
         .with_target(true)
-        .with_max_level(tracing::Level::INFO)
+        .with_max_level(if managed { tracing::Level::WARN } else { tracing::Level::INFO })
         .with_thread_ids(true)
         .with_line_number(true)
         .init();
 
-    challenge::validate_configuration().expect("Invalid challenge verifier configuration");
+    if !managed {
+        challenge::validate_configuration().expect("Invalid challenge verifier configuration");
+    }
+    info!("Proof capacity: {}", admission::capacity().available_permits());
 
     // Load configuration from YAML file
-    let config = Config::load(Path::new("config.yaml"));
+    let config = if managed {
+        Config::default()
+    } else {
+        Config::load(Path::new("config.yaml"))
+    };
     if std::env::var("TLSN_SHARED_SECRET").is_ok() {
         tokio::spawn(async {
+            let mut last_cleanup = std::time::Instant::now() - Duration::from_secs(3600);
             loop {
                 if let Ok(directory) = std::env::var("TLSN_CHALLENGE_DIR") {
+                    if last_cleanup.elapsed() >= Duration::from_secs(3600) {
+                        if let Err(error) = challenge::cleanup_state(Path::new(&directory), std::time::SystemTime::now()).await {
+                            warn!("challenge state cleanup pending: {error}");
+                        }
+                        last_cleanup = std::time::Instant::now();
+                    }
                     if let Ok(mut entries) = tokio::fs::read_dir(&directory).await {
                         while let Ok(Some(entry)) = entries.next_entry().await {
                             if entry
@@ -84,26 +101,34 @@ async fn main() {
     let app_state = Arc::new(AppState {
         sessions: Arc::new(Mutex::new(HashMap::new())),
         config: Arc::new(config),
+        compute: compute.map(Arc::new),
     });
 
     // Build router with routes
-    let mut app = Router::new()
-        .route("/browser-relay", get(browser::relay))
-        .route("/challenge", get(challenge::landing_handler))
-        .route("/companion", get(challenge::companion_handler))
-        .route("/challenge/style.css", get(|| async { ([("Content-Type", "text/css; charset=utf-8")], include_str!("../../../packages/browser/src/style.css")) }))
-        .route("/challenge/ticket", post(challenge::ticket_handler))
-        .route("/challenge/status", post(challenge::status_handler))
-        .route("/challenge/qr", post(challenge::qr_handler))
-        .route("/health", get(health_handler))
-        .route("/info", get(info_handler))
+    let core = Router::new()
         .route("/session", get(session_ws_handler))
-        .route("/verifier", get(verifier_ws_handler))
-        .route("/proxy", get(proxy_ws_handler))
-        .layer(CorsLayer::permissive())
-        .with_state(app_state);
+        .route("/verifier", get(verifier_ws_handler));
+    let mut app = if managed {
+        core.route("/health", get(|| async {
+            axum::Json(serde_json::json!({"mode":"managed-compute", "ok":true}))
+        }))
+    } else {
+        core.route("/browser-relay", get(browser::relay))
+            .route("/challenge", get(challenge::landing_handler))
+            .route("/companion", get(challenge::companion_handler))
+            .route("/challenge/style.css", get(|| async { ([("Content-Type", "text/css; charset=utf-8")], include_str!("../../../packages/browser/src/style.css")) }))
+            .route("/challenge/launcher.js", get(|| async { ([("Content-Type", "text/javascript; charset=utf-8")], include_str!("launcher.js")) }))
+            .route("/challenge/companion.js", get(|| async { ([("Content-Type", "text/javascript; charset=utf-8")], include_str!("companion.js")) }))
+            .route("/challenge/ticket", post(challenge::ticket_handler))
+            .route("/challenge/status", post(challenge::status_handler))
+            .route("/challenge/qr", post(challenge::qr_handler))
+            .route("/health", get(health_handler))
+            .route("/info", get(info_handler))
+            .route("/proxy", get(proxy_ws_handler))
+    }
+    .with_state(app_state);
 
-    if std::env::var("TLSN_BROWSER_ENABLED").as_deref() == Ok("true") {
+    if !managed && std::env::var("TLSN_BROWSER_ENABLED").as_deref() == Ok("true") {
         let directory = std::env::var("TLSN_BROWSER_DIR")
             .expect("TLSN_BROWSER_DIR required when browser mode is enabled");
         assert!(
@@ -114,24 +139,44 @@ async fn main() {
             "/browser",
             tower_http::services::ServeDir::new(directory).append_index_html_on_directories(true),
         );
+    }
+    // Security headers apply even when browser serving is disabled.
+    {
         // Shared WASM memory requires isolation on the document and its workers.
         let socket_origin = std::env::var("TLSN_PUBLIC_URL")
-            .unwrap()
+            .unwrap_or_default()
             .replacen("https://", "wss://", 1)
             .replacen("http://", "ws://", 1);
-        let policy = format!("default-src 'self'; script-src 'self' 'wasm-unsafe-eval' 'unsafe-inline'; worker-src 'self'; connect-src 'self' {socket_origin}; img-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'");
+        let policy = format!("default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self' {socket_origin}; img-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'");
         app = app.layer(axum::middleware::from_fn(
             move |request: axum::extract::Request, next: axum::middleware::Next| {
                 let policy = policy.clone();
+                let request_path = request.uri().path().to_owned();
                 async move {
                     let mut response = next.run(request).await;
+                    let response_is_success = response.status().is_success();
                     let headers = response.headers_mut();
                     headers.insert("Cross-Origin-Opener-Policy", "same-origin".parse().unwrap());
                     headers.insert(
                         "Cross-Origin-Embedder-Policy",
                         "require-corp".parse().unwrap(),
                     );
-                    headers.insert("Cache-Control", "no-store".parse().unwrap());
+                    let immutable_browser_asset = response_is_success
+                        && (request_path.starts_with("/browser/assets/")
+                            || request_path
+                                .strip_prefix("/browser/tlsn-wasm/")
+                                .and_then(|rest| rest.split_once('/'))
+                                .is_some_and(|(version, asset)| {
+                                    version.len() == 16
+                                        && version.bytes().all(|byte| byte.is_ascii_hexdigit())
+                                        && !asset.is_empty()
+                                }));
+                    let cache_control = if immutable_browser_asset {
+                        "public, max-age=31536000, immutable"
+                    } else {
+                        "no-store"
+                    };
+                    headers.insert("Cache-Control", cache_control.parse().unwrap());
                     headers.insert("Referrer-Policy", "no-referrer".parse().unwrap());
                     headers.insert("X-Content-Type-Options", "nosniff".parse().unwrap());
                     headers.insert("Content-Security-Policy", policy.parse().unwrap());
@@ -160,13 +205,13 @@ async fn main() {
 
     info!("Server listening on http://{}", addr);
     info!("Health endpoint: http://{}/health", addr);
-    info!("Info endpoint: http://{}/info", addr);
+    if !managed { info!("Info endpoint: http://{}/info", addr); }
     info!("Session WebSocket endpoint: ws://{}/session", addr);
     info!(
         "Verifier WebSocket endpoint: ws://{}/verifier?sessionId=<id>",
         addr
     );
-    info!("Proxy WebSocket endpoint: ws://{}/proxy?token=<host>", addr);
+    if !managed { info!("Proxy WebSocket endpoint: ws://{}/proxy?token=<host>", addr); }
 
     axum::serve(listener, app).await.expect("Server error");
 }
@@ -222,12 +267,11 @@ pub(crate) struct Handler {
 }
 
 // Session data structure (without handlers - they come later with ranges)
-#[derive(Debug, Clone, Serialize, Deserialize)]
 struct SessionConfig {
-    #[serde(rename = "maxRecvData")]
     max_recv_data: usize,
-    #[serde(rename = "maxSentData")]
     max_sent_data: usize,
+    // Never deserialized from the client. Only Edge can supply this ticket.
+    admission: Option<challenge::Ticket>,
 }
 
 // Range with handler metadata
@@ -278,6 +322,7 @@ pub(crate) struct SessionData {
 pub(crate) struct AppState {
     pub(crate) sessions: Arc<Mutex<HashMap<String, SessionData>>>,
     pub(crate) config: Arc<Config>,
+    compute: Option<Arc<compute::Compute>>,
 }
 
 // Query parameters for verifier WebSocket connection
@@ -486,6 +531,17 @@ pub(crate) async fn session_ws_handler(
     ws: WsUpgrade,
     State(state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
+    // Limit idle registrations independently from the active proof slot.
+    static REGISTRATION: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
+    if state.compute.is_some() {
+        let Ok(permit) = REGISTRATION.try_acquire() else {
+            return StatusCode::TOO_MANY_REQUESTS.into_response();
+        };
+        return ws.on_upgrade_limited(128 * 1024, move |socket| async move {
+            let _permit = permit;
+            handle_session_websocket(socket, state).await;
+        });
+    }
     ws.on_upgrade(move |socket| handle_session_websocket(socket, state))
 }
 
@@ -518,7 +574,6 @@ async fn send_error(socket: &mut TungsteniteStream, message: &str) {
 
 // Handle the session WebSocket connection with typed message protocol
 async fn handle_session_websocket(mut socket: TungsteniteStream, state: Arc<AppState>) {
-    static CAPACITY: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
     use futures_util::StreamExt;
 
     // Generate session ID upfront (but don't send yet - wait for register)
@@ -531,13 +586,13 @@ async fn handle_session_websocket(mut socket: TungsteniteStream, state: Arc<AppS
         .unwrap_or(None)
     {
         Some(Ok(Message::Text(text))) => text,
-        Some(Ok(msg)) => {
-            error!("[{}] Expected text message, got: {:?}", session_id, msg);
+        Some(Ok(_)) => {
+            error!("[{}] Expected text message", session_id);
             send_error(&mut socket, "Expected text message").await;
             return;
         }
-        Some(Err(e)) => {
-            error!("[{}] Error receiving message: {}", session_id, e);
+        Some(Err(_)) => {
+            error!("[{}] Error receiving registration", session_id);
             return;
         }
         None => {
@@ -549,9 +604,9 @@ async fn handle_session_websocket(mut socket: TungsteniteStream, state: Arc<AppS
     // Parse as ClientMessage
     let client_msg: ClientMessage = match serde_json::from_str(&register_msg) {
         Ok(msg) => msg,
-        Err(e) => {
-            error!("[{}] Failed to parse message: {}", session_id, e);
-            send_error(&mut socket, &format!("Invalid message format: {}", e)).await;
+        Err(_) => {
+            error!("[{}] Failed to parse message", session_id);
+            send_error(&mut socket, "Invalid message format").await;
             return;
         }
     };
@@ -587,7 +642,7 @@ async fn handle_session_websocket(mut socket: TungsteniteStream, state: Arc<AppS
             )?;
             if !matches!(
                 session_data.get("role").map(String::as_str),
-                Some("account" | "record")
+                Some("account" | "rating" | "record")
             ) || max_sent_data > 16384
                 || max_recv_data > 65536
             {
@@ -601,13 +656,39 @@ async fn handle_session_websocket(mut socket: TungsteniteStream, state: Arc<AppS
         }
     }
 
-    let capacity_permit = match CAPACITY.try_acquire() {
+    // Serialize calls that consume a durable attempt. Only an approved
+    // registration can take the active MPC slot, even after control disconnect.
+    static ADMIT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    let mut admitting = None;
+    let admission = if let Some(edge) = &state.compute {
+        let token = session_data.get("challengeTicket").map(String::as_str).unwrap_or_default();
+        let role = session_data.get("role").map(String::as_str).unwrap_or_default();
+        if token.is_empty() || token.len() > 8192 || !matches!(role, "account" | "rating" | "record")
+            || !(1..=8192).contains(&max_sent_data) || !(32..=65536).contains(&max_recv_data) {
+            send_error(&mut socket, "Challenge ticket rejected").await;
+            return;
+        }
+        admitting = ADMIT.try_acquire().ok();
+        if admitting.is_none() || admission::capacity().available_permits() == 0 {
+            send_error(&mut socket, "Verifier busy; retry shortly").await;
+            return;
+        }
+        match edge.admit(token, role, &session_id).await {
+            Ok(ticket) => Some(ticket),
+            Err(_) => {
+                send_error(&mut socket, "Challenge ticket rejected").await;
+                return;
+            }
+        }
+    } else { None };
+    let capacity_permit = match admission::capacity().try_acquire() {
         Ok(permit) => permit,
         Err(_) => {
             send_error(&mut socket, "Verifier busy; retry shortly").await;
             return;
         }
     };
+    drop(admitting);
     if std::env::var("TLSN_SHARED_SECRET").is_ok() {
         let attempt = async {
             let ticket =
@@ -627,38 +708,19 @@ async fn handle_session_websocket(mut socket: TungsteniteStream, state: Arc<AppS
         }
     }
     info!(
-        "[{}] Received registration: maxRecvData={}, maxSentData={}, sessionData keys: {:?}",
-        session_id,
-        max_recv_data,
-        max_sent_data,
-        session_data.keys().collect::<Vec<_>>()
+        "[{}] Received registration: maxRecvData={}, maxSentData={}",
+        session_id, max_recv_data, max_sent_data
     );
-
-    // Send session_registered response
-    if !send_server_message(
-        &mut socket,
-        &ServerMessage::SessionRegistered {
-            session_id: session_id.clone(),
-        },
-    )
-    .await
-    {
-        error!("[{}] Failed to send session_registered", session_id);
-        return;
-    }
-
-    info!("[{}] Sent session_registered to client", session_id);
 
     // Create channels for prover socket, reveal config, and results
     let (prover_socket_tx, prover_socket_rx) = oneshot::channel::<TungsteniteStream>();
     let (reveal_config_tx, reveal_config_rx) = oneshot::channel::<RevealConfig>();
     let (result_tx, result_rx) = oneshot::channel::<VerificationResult>();
 
-    let session_data_storage = Arc::new(session_data.clone());
-
     let session_config = SessionConfig {
         max_recv_data,
         max_sent_data,
+        admission,
     };
 
     // Store session data (so prover can connect)
@@ -678,17 +740,29 @@ async fn handle_session_websocket(mut socket: TungsteniteStream, state: Arc<AppS
         session_id
     );
 
+    // Publish the session only after the data socket can attach.
+    if !send_server_message(
+        &mut socket,
+        &ServerMessage::SessionRegistered {
+            session_id: session_id.clone(),
+        },
+    )
+    .await
+    {
+        cleanup_session(&state, &session_id).await;
+        return;
+    }
+
     // Spawn the verifier task with the result sender
     let session_id_clone = session_id.clone();
     let state_clone = state.clone();
-    let session_data_clone = session_data_storage.clone();
     tokio::spawn(async move {
         // Keep capacity reserved even if the control socket disconnects.
         let _capacity_permit = capacity_permit;
         run_verifier_task(
             session_id_clone,
             session_config,
-            (*session_data_clone).clone(),
+            session_data,
             reveal_config_rx,
             prover_socket_rx,
             result_tx,
@@ -708,16 +782,13 @@ async fn handle_session_websocket(mut socket: TungsteniteStream, state: Arc<AppS
         .unwrap_or(None)
     {
         Some(Ok(Message::Text(text))) => text,
-        Some(Ok(msg)) => {
-            error!(
-                "[{}] Expected text message for reveal_config, got: {:?}",
-                session_id, msg
-            );
+        Some(Ok(_)) => {
+            error!("[{}] Expected text message for reveal_config", session_id);
             send_error(&mut socket, "Expected text message").await;
             return;
         }
-        Some(Err(e)) => {
-            error!("[{}] Error receiving reveal_config: {}", session_id, e);
+        Some(Err(_)) => {
+            error!("[{}] Error receiving reveal_config", session_id);
             return;
         }
         None => {
@@ -732,9 +803,9 @@ async fn handle_session_websocket(mut socket: TungsteniteStream, state: Arc<AppS
     // Parse as ClientMessage
     let client_msg: ClientMessage = match serde_json::from_str(&reveal_msg) {
         Ok(msg) => msg,
-        Err(e) => {
-            error!("[{}] Failed to parse reveal_config: {}", session_id, e);
-            send_error(&mut socket, &format!("Invalid message format: {}", e)).await;
+        Err(_) => {
+            error!("[{}] Failed to parse reveal_config", session_id);
+            send_error(&mut socket, "Invalid message format").await;
             return;
         }
     };
@@ -850,11 +921,7 @@ pub(crate) async fn verifier_ws_handler(
             }))
         }
         None => {
-            error!("[{}] Session not found or already connected", session_id);
-            Err((
-                StatusCode::NOT_FOUND,
-                format!("Session not found or already connected: {}", session_id),
-            ))
+            Err((StatusCode::NOT_FOUND, "Session not found or already connected".into()))
         }
     }
 }
@@ -867,7 +934,7 @@ pub(crate) async fn proxy_ws_handler(
     Query(query): Query<ProxyQuery>,
     State(state): State<Arc<AppState>>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
-    if std::env::var("TLSN_SHARED_SECRET").is_ok() {
+    if state.compute.is_some() || std::env::var("TLSN_SHARED_SECRET").is_ok() {
         return Err((StatusCode::NOT_FOUND, "Not found".into()));
     }
     let host = query.token;
@@ -1147,6 +1214,7 @@ async fn run_verifier_task(
             config.max_sent_data,
             config.max_recv_data,
             proxy_socket_rx,
+            state.compute.is_some(),
         ),
     )
     .await;
@@ -1217,6 +1285,77 @@ async fn run_verifier_task(
                 session_id
             );
 
+            // Compute mode only forwards policy-checked proof parts to Edge.
+            let server_name_str = server_name.as_ref();
+            if let Some(token) = session_data.get("challengeTicket") {
+                let policy = async {
+                    let ticket = match (&state.compute, config.admission) {
+                        (Some(_), Some(ticket)) => {
+                            compute::check_ticket(&ticket)?;
+                            ticket
+                        }
+                        (None, None) => challenge::configured_ticket(token)?,
+                        _ => return Err(eyre::eyre!("missing Edge admission")),
+                    };
+                    if server_name_str != challenge::host(&ticket.challenge.game)? {
+                        return Err(eyre::eyre!("wrong TLS server"));
+                    }
+                    let role = session_data
+                        .get("role")
+                        .ok_or_else(|| eyre::eyre!("proof role required"))?;
+                    let (binding, _) = challenge::request_binding(
+                        &transcript,
+                        &transcript_commitments,
+                        &ticket,
+                        role,
+                    )?;
+                    let (account_id, rating, play) = if role == "account" {
+                        (
+                            Some(challenge::account_id(&transcript, &ticket.challenge.game)?),
+                            None, None,
+                        )
+                    } else if role == "rating" {
+                        (None, Some(challenge::player_rating(&transcript, &ticket)?), None)
+                    } else {
+                        (None, None, Some(challenge::parse_play(&transcript, &ticket)?))
+                    };
+                    let part = challenge::VerifiedPart {
+                        ticket: token.clone(),
+                        role: role.clone(),
+                        proof_id: session_id.clone(),
+                        binding,
+                        account_id,
+                        rating,
+                        play,
+                    };
+                    if let Some(edge) = &state.compute {
+                        edge.submit(&part).await
+                    } else {
+                        let secret = std::env::var("TLSN_SHARED_SECRET")?;
+                        let directory = std::env::var("TLSN_CHALLENGE_DIR")?;
+                        challenge::record_part(&ticket, part, &secret, Path::new(&directory)).await
+                    }
+                }
+                .await;
+                if policy.is_err() {
+                    warn!("challenge policy rejected authenticated proof");
+                    let _ = result_tx.send(VerificationResult {
+                        results: vec![],
+                        error: Some("Challenge proof rejected".into()),
+                    });
+                    cleanup_session(&state, &session_id).await;
+                    return;
+                }
+            }
+            if state.compute.is_some() {
+                // Browser only needs completion. Skip optional receipts, webhooks
+                // and echoing disclosed account and score data to the control socket.
+                if session_data.contains_key("challengeTicket") {
+                    let _ = result_tx.send(VerificationResult { results: vec![], error: None });
+                }
+                cleanup_session(&state, &session_id).await;
+                return;
+            }
             // Map revealed ranges to handler results using raw transcript bytes.
             // For HASH handlers, substitute the hex-encoded hash digest (the
             // plaintext was never revealed, so `bytes[..]` is zeroed).
@@ -1240,63 +1379,6 @@ async fn run_verifier_task(
                 &session_id,
             ));
 
-            // Check if webhook is configured for this server_name
-            let server_name_str = server_name.as_ref();
-            if let Some(token) = session_data.get("challengeTicket") {
-                let policy = async {
-                    let secret = std::env::var("TLSN_SHARED_SECRET")?;
-                    let origin = std::env::var("SALTQUEUE_ORIGIN")?;
-                    let directory = std::env::var("TLSN_CHALLENGE_DIR")?;
-                    let now = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)?
-                        .as_millis() as u64;
-                    let ticket = challenge::verify_ticket(token, &secret, &origin, now)?;
-                    if server_name_str != challenge::host(&ticket.challenge.game)? {
-                        return Err(eyre::eyre!("wrong TLS server"));
-                    }
-                    let role = session_data
-                        .get("role")
-                        .ok_or_else(|| eyre::eyre!("proof role required"))?;
-                    let (binding, _) = challenge::request_binding(
-                        &transcript,
-                        &transcript_commitments,
-                        &ticket,
-                        role,
-                    )?;
-                    let (account_id, play) = if role == "account" {
-                        (
-                            Some(challenge::account_id(&transcript, &ticket.challenge.game)?),
-                            None,
-                        )
-                    } else {
-                        (None, Some(challenge::parse_play(&transcript, &ticket)?))
-                    };
-                    challenge::record_part(
-                        &ticket,
-                        challenge::VerifiedPart {
-                            ticket: token.clone(),
-                            role: role.clone(),
-                            proof_id: session_id.clone(),
-                            binding,
-                            account_id,
-                            play,
-                        },
-                        &secret,
-                        Path::new(&directory),
-                    )
-                    .await
-                }
-                .await;
-                if let Err(error) = policy {
-                    warn!("challenge policy rejected authenticated proof: {error}");
-                    let _ = result_tx.send(VerificationResult {
-                        results: vec![],
-                        error: Some("Challenge proof rejected".into()),
-                    });
-                    cleanup_session(&state, &session_id).await;
-                    return;
-                }
-            }
             // Optional local evidence, written only after cryptographic verification
             // and range authentication. Private request headers are never included.
             if let Ok(directory) = std::env::var("TLSN_RECEIPT_DIR") {
@@ -1367,7 +1449,7 @@ async fn run_verifier_task(
             }
         }
         Ok(Err(e)) => {
-            let msg = format!("Verification failed: {}", e);
+            let msg = if state.compute.is_some() { "Verification failed".to_owned() } else { format!("Verification failed: {}", e) };
             error!("[{}] ❌ {}", session_id, msg);
             let _ = result_tx.send(VerificationResult {
                 results: vec![],

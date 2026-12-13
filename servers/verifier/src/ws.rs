@@ -41,6 +41,14 @@ impl WsUpgrade {
         F: FnOnce(TungsteniteStream) -> Fut + Send + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
+        self.on_upgrade_limited(4 * 1024 * 1024, callback)
+    }
+
+    pub fn on_upgrade_limited<F, Fut>(self, max_bytes: usize, callback: F) -> Response
+    where
+        F: FnOnce(TungsteniteStream) -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
         tokio::spawn(async move {
             let upgraded = match self.on_upgrade.await {
                 Ok(u) => u,
@@ -54,8 +62,8 @@ impl WsUpgrade {
                 Role::Server,
                 Some(
                     WebSocketConfig::default()
-                        .max_message_size(Some(4 * 1024 * 1024))
-                        .max_frame_size(Some(4 * 1024 * 1024)),
+                        .max_message_size(Some(max_bytes))
+                        .max_frame_size(Some(max_bytes)),
                 ),
             )
             .await;

@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use tlsn::transcript::{Direction, PartialTranscript, TranscriptCommitment};
 
-pub const VERSION: &str = "1.0.0";
+pub const VERSION: &str = "1.1.0";
 pub fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -102,7 +102,7 @@ pub async fn ticket_handler(
         Ok(ticket) => (
             [("Cache-Control", "no-store")],
             axum::Json(
-                serde_json::json!({"challenge":ticket.challenge,"expiresAt":ticket.expires_at,"browserAvailable":std::env::var("TLSN_BROWSER_ENABLED").as_deref()==Ok("true"),"companion":companion_distribution(),"returnUrl":format!("{}?challenge=return",url::Url::parse(&ticket.callback_url).unwrap().origin().ascii_serialization())}),
+                serde_json::json!({"challenge":ticket.challenge,"expiresAt":ticket.expires_at,"expertContinuation":ticket.expert_continuation,"browserAvailable":std::env::var("TLSN_BROWSER_ENABLED").as_deref()==Ok("true"),"companion":companion_distribution(),"returnUrl":format!("{}?challenge=return",url::Url::parse(&ticket.callback_url).unwrap().origin().ascii_serialization())}),
             ),
         )
             .into_response(),
@@ -204,6 +204,7 @@ pub async fn qr_handler(axum::Json(body): axum::Json<QrRequest>) -> axum::respon
 pub struct Chart {
     pub id: String,
     pub game: String,
+    pub tier: String,
     pub song: String,
     pub chart_type: String,
     pub difficulty: String,
@@ -214,6 +215,8 @@ pub struct Chart {
 #[serde(rename_all = "camelCase")]
 pub struct Ticket {
     pub version: String,
+    #[serde(default)]
+    pub expert_continuation: bool,
     pub session_id: String,
     pub context: String,
     pub issued_at: u64,
@@ -251,6 +254,7 @@ pub fn verify_ticket(token: &str, secret: &str, origin: &str, now: u64) -> Resul
         || ticket.expires_at <= now
         || ticket.expires_at.checked_sub(ticket.issued_at) != Some(1800000)
         || !["maimai", "chunithm"].contains(&ticket.challenge.game.as_str())
+        || !["MASTER", "EXPERT"].contains(&ticket.challenge.tier.as_str())
     {
         return Err(eyre!("expired or mismatched ticket"));
     }
@@ -348,11 +352,13 @@ fn validate_request(request: &str, ticket: &Ticket, role: &str) -> Result<()> {
     } else {
         "/mobile/record/playlogDetail/"
     };
+    let rating = if ticket.challenge.game == "maimai" { "/maimai-mobile/home/" } else { "/mobile/home/" };
     if (role == "account"
         && (url.path().trim_end_matches('/') != account.trim_end_matches('/')
             || url.query().is_some()))
         || (role == "record" && url.path() != record)
-        || !["account", "record"].contains(&role)
+        || (role == "rating" && (url.path() != rating || url.query().is_some()))
+        || !["account", "rating", "record"].contains(&role)
     {
         return Err(eyre!("wrong proof endpoint"));
     }
@@ -413,6 +419,10 @@ pub struct Play {
     pub achievement: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub score: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dx_score: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rating: Option<String>,
     pub played_at: String,
 }
 fn single(pattern: &str, text: &str) -> Result<String> {
@@ -541,6 +551,55 @@ pub fn account_id(transcript: &PartialTranscript, game: &str) -> Result<String> 
         single(r#"Your Friend Code[^0-9\x00]{0,200}(\d{13})"#, &text)
     }
 }
+/// Parse only the authenticated current-player home block. Hidden bytes, duplicate
+/// blocks, malformed digits and peak/friend ratings cannot supply eligibility.
+pub fn player_rating(transcript: &PartialTranscript, ticket: &Ticket) -> Result<String> {
+    let text = authenticated_text(transcript)?;
+    let chart = &ticket.challenge;
+    let name = if chart.game == "maimai" { "rating_block" } else { "player_rating_num_block" };
+    let start_re = regex::Regex::new(&format!(r#"<div\s+class="{name}">"#))?;
+    let starts: Vec<_> = start_re.find_iter(&text).collect();
+    if starts.len() != 1 { return Err(eyre!("current rating missing or ambiguous")); }
+    let start = starts[0].start();
+    let tail = &text[start..];
+    let tags = regex::Regex::new(r"</?div\b[^>]*>")?;
+    let mut depth = 0_i32;
+    let mut block = None;
+    for tag in tags.find_iter(tail) {
+        if tag.end() > 4096 { return Err(eyre!("current rating block is too large")); }
+        depth += if tag.as_str().starts_with("</") { -1 } else { 1 };
+        if depth == 0 { block = Some(&tail[..tag.end()]); break; }
+    }
+    let block = block.ok_or_else(|| eyre!("incomplete current rating"))?;
+    if block.contains('\0') { return Err(eyre!("rating must be fully authenticated")); }
+    let rating = if chart.game == "maimai" {
+        single(r#"^<div\s+class="rating_block">\s*(\d{1,5})\s*</div>$"#, block)?
+    } else {
+        let images = regex::Regex::new(r"<img\b[^>]*>")?;
+        let source = r#"\bsrc="https://chunithm-net-eng\.com/mobile/images/rating/rating_[a-z]+_(0[0-9]|comma)\.png""#;
+        let mut value = String::new();
+        for image in images.find_iter(block) {
+            let digit = single(source, image.as_str())?;
+            if digit == "comma" { value.push('.'); }
+            else { value.push(char::from(b'0' + digit.parse::<u8>()?)); }
+        }
+        let markup = regex::Regex::new(r"</?div\b[^>]*>|<img\b[^>]*>|\s+")?;
+        if !markup.replace_all(block, "").is_empty() { return Err(eyre!("unexpected rating content")); }
+        value
+    };
+    validate_rating(&rating, chart, ticket.expert_continuation)?;
+    Ok(rating)
+}
+fn validate_rating(rating: &str, chart: &Chart, expert_continuation: bool) -> Result<()> {
+    let mai = chart.game == "maimai";
+    let pattern = if mai { r"^\d{1,5}$" } else { r"^\d{1,2}\.\d{2}$" };
+    if !regex::Regex::new(pattern)?.is_match(rating) { return Err(eyre!("invalid current rating")); }
+    let value: u32 = rating.replace('.', "").parse()?;
+    // MASTER is open entry; current rating is still authenticated for both tiers.
+    let below_expert_ceiling = value < if mai { 15200 } else { 1600 };
+    if chart.tier != "MASTER" && !(chart.tier == "EXPERT" && (below_expert_ceiling || expert_continuation)) { return Err(eyre!("rating does not qualify for EXPERT; MASTER is open to everyone")); }
+    Ok(())
+}
 pub fn parse_play(transcript: &PartialTranscript, ticket: &Ticket) -> Result<Play> {
     let text = authenticated_text(transcript)?;
     let mai = ticket.challenge.game == "maimai";
@@ -591,7 +650,7 @@ pub fn parse_play(transcript: &PartialTranscript, ticket: &Ticket) -> Result<Pla
             &text,
         )?
     } else {
-        single(r#"(\d{4}/\d{2}/\d{2} \d{2}:\d{2})"#, &text)?
+        single(r#"<div\s+class="box01 w420">\s*<div\s+class="box_inner01">\s*(\d{4}/\d{2}/\d{2} \d{2}:\d{2})\s*</div>"#, &text)?
     };
     // International portals render Japan time. Cross-check live dates against
     // maimai's epoch record id in device validation before rollout.
@@ -641,6 +700,14 @@ pub fn parse_play(transcript: &PartialTranscript, ticket: &Ticket) -> Result<Pla
         }
         (None, Some(raw))
     };
+    let dx_score = if mai {
+        let raw = single(r#"<img\s+src="https://maimaidx-eng\.com/maimai-mobile/img/playlog/deluxscore\.png"[^>]*>\s*<div\s+class="white p_r_5 f_15 f_r">([0-9,]+)\s*/\s*[0-9,]+</div>"#, &text)?.replace(',', "");
+        let maximum = single(r#"<img\s+src="https://maimaidx-eng\.com/maimai-mobile/img/playlog/deluxscore\.png"[^>]*>\s*<div\s+class="white p_r_5 f_15 f_r">[0-9,]+\s*/\s*([0-9,]+)</div>"#, &text)?.replace(',', "");
+        let value: u32 = raw.parse()?;
+        let maximum: u32 = maximum.parse()?;
+        if maximum == 0 || maximum > 9_999_999 || value > maximum { return Err(eyre!("DX score out of bounds")); }
+        Some(raw)
+    } else { None };
     Ok(Play {
         account_id: String::new(),
         game: ticket.challenge.game.clone(),
@@ -649,6 +716,8 @@ pub fn parse_play(transcript: &PartialTranscript, ticket: &Ticket) -> Result<Pla
         difficulty,
         achievement,
         score,
+        dx_score,
+        rating: None,
         played_at: stamp.to_rfc3339(),
     })
 }
@@ -661,6 +730,8 @@ pub struct VerifiedPart {
     pub proof_id: String,
     pub binding: String,
     pub account_id: Option<String>,
+    #[serde(default)]
+    pub rating: Option<String>,
     pub play: Option<Play>,
 }
 /// Files are written only after cryptographic acceptance; clients cannot upload parts.
@@ -676,7 +747,7 @@ pub async fn record_part(
         .lock()
         .await;
     tokio::fs::create_dir_all(directory).await?;
-    if !["account", "record"].contains(&part.role.as_str()) {
+    if !["account", "rating", "record"].contains(&part.role.as_str()) {
         return Err(eyre!("invalid proof role"));
     }
     let outbox = directory.join(format!("{}-callback.json", ticket.session_id));
@@ -693,47 +764,36 @@ pub async fn record_part(
         ));
     }
     let destination = directory.join(format!("{}-{}.json", ticket.session_id, part.role));
-    let other = directory.join(format!(
-        "{}-{}.json",
-        ticket.session_id,
-        if part.role == "account" {
-            "record"
-        } else {
-            "account"
+    let mut parts = vec![part.clone()];
+    for role in ["account", "rating", "record"] {
+        if role == part.role { continue; }
+        let path = directory.join(format!("{}-{role}.json", ticket.session_id));
+        let other = match tokio::fs::read(path).await {
+            Ok(bytes) => serde_json::from_slice::<VerifiedPart>(&bytes)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        };
+        if other.ticket != part.ticket || other.binding != part.binding || other.role != role
+            || other.proof_id == part.proof_id || parts.iter().any(|p| p.proof_id == other.proof_id) {
+            return Err(eyre!("account, rating and play session bindings differ"));
         }
-    ));
-    let other = match tokio::fs::read(other).await {
-        Ok(bytes) => Some(serde_json::from_slice::<VerifiedPart>(&bytes)?),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(e.into()),
-    };
-    if let Some(other) = &other {
-        if other.ticket != part.ticket
-            || other.binding != part.binding
-            || other.role == part.role
-            || other.proof_id == part.proof_id
-        {
-            return Err(eyre!("account and play session bindings differ"));
-        }
+        parts.push(other);
     }
     atomic_write(&destination, &serde_json::to_vec(&part)?).await?;
-    let Some(other) = other else { return Ok(()) };
-    let (account, record) = if part.role == "account" {
-        (&part, &other)
-    } else {
-        (&other, &part)
-    };
+    if parts.len() != 3 { return Ok(()); }
+    let account = parts.iter().find(|p| p.role == "account").ok_or_else(|| eyre!("missing identity proof"))?;
+    let record = parts.iter().find(|p| p.role == "record").ok_or_else(|| eyre!("missing score proof"))?;
+    let rating = parts.iter().find(|p| p.role == "rating").and_then(|p| p.rating.as_deref()).ok_or_else(|| eyre!("missing rating proof"))?;
+    validate_rating(rating, &ticket.challenge, ticket.expert_continuation)?;
     let mut play = record.play.clone().ok_or_else(|| eyre!("missing play"))?;
-    play.account_id = account
-        .account_id
-        .clone()
-        .ok_or_else(|| eyre!("missing stable identity"))?;
+    play.account_id = account.account_id.clone().ok_or_else(|| eyre!("missing stable identity"))?;
+    play.rating = Some(rating.to_owned());
     let verified_at = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_millis() as u64;
     let payload=serde_json::json!({"version":VERSION,"sessionId":ticket.session_id,"context":ticket.context,
         "challengeId":ticket.challenge.id,"verifiedAt":verified_at,"binding":part.binding,
-        "proofIds":[account.proof_id,record.proof_id],"play":play}).to_string();
+        "proofIds":parts.iter().map(|p| &p.proof_id).collect::<Vec<_>>(),"play":play}).to_string();
     let envelope =
         serde_json::json!({"payload":payload,"signature":signature(secret,"result",&payload)});
     let pending = serde_json::json!({"url":ticket.callback_url,"body":envelope,"expiresAt":ticket.expires_at});
@@ -761,6 +821,25 @@ pub(crate) async fn atomic_write(path: &std::path::Path, bytes: &[u8]) -> Result
         .to_owned();
     tokio::task::spawn_blocking(move || std::fs::File::open(parent)?.sync_all()).await??;
     Ok(())
+}
+/// Delete only this service's UUID-named state files after 72 hours. This is
+/// longer than any ticket lifetime, including pending delivery retries. Unknown
+/// files and symlinks are never followed or removed.
+pub async fn cleanup_state(directory: &std::path::Path, now: std::time::SystemTime) -> Result<usize> {
+    let known = regex::Regex::new(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}-(?:(?:account|rating|record)(?:-attempts)?|browser-count|callback)(?:\.(?:json|delivered|rejected|expired)|\.[0-9a-f-]{36}\.tmp)$")?;
+    let mut entries = tokio::fs::read_dir(directory).await?;
+    let mut removed = 0;
+    while let Some(entry) = entries.next_entry().await? {
+        if !known.is_match(&entry.file_name().to_string_lossy()) || !entry.file_type().await?.is_file() { continue; }
+        let modified = entry.metadata().await?.modified()?;
+        if now.duration_since(modified).unwrap_or_default() < std::time::Duration::from_secs(72 * 3600) { continue; }
+        match tokio::fs::remove_file(entry.path()).await {
+            Ok(()) => removed += 1,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(removed)
 }
 pub async fn deliver(path: &std::path::Path) -> Result<()> {
     static DELIVERY: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
@@ -825,6 +904,50 @@ mod policy_tests {
         },
     };
     const SECRET: &str = "local-test-key-with-at-least-32-bytes";
+    fn rating_response(body: &str) -> PartialTranscript {
+        source(&format!("HTTP/1.1 200 OK\r\n\r\n{body}"))
+    }
+    fn chuni_rating(whole: &str, fraction: &str) -> String {
+        let images = |digits: &str| digits.chars().map(|d| format!(r#"<img src="https://chunithm-net-eng.com/mobile/images/rating/rating_silver_0{d}.png">"#)).collect::<String>();
+        format!(r#"<div class="player_rating_num_block">{}<div class="player_rating_comma"><img src="https://chunithm-net-eng.com/mobile/images/rating/rating_silver_comma.png"></div>{}</div>"#, images(whole), images(fraction))
+    }
+    #[test]
+    fn rating_is_authenticated_master_is_open_and_expert_ceiling_is_enforced() {
+        let mut t = ticket();
+        for (game, low, high) in [("maimai", "15199", "15200"), ("chunithm", "15.99", "16.00")] {
+            t.challenge.game = game.into();
+            let markup = |rating: &str| if game == "maimai" { format!(r#"<div class="rating_block">{rating}</div>"#) } else { let (whole, fraction) = rating.split_once('.').unwrap(); chuni_rating(whole, fraction) };
+            t.challenge.tier = "EXPERT".into(); t.expert_continuation = false;
+            assert_eq!(player_rating(&rating_response(&markup(low)), &t).unwrap(), low);
+            assert!(player_rating(&rating_response(&markup(high)), &t).is_err());
+            t.expert_continuation = true;
+            assert_eq!(player_rating(&rating_response(&markup(high)), &t).unwrap(), high);
+            t.challenge.tier = "MASTER".into();
+            t.expert_continuation = false;
+            assert_eq!(player_rating(&rating_response(&markup(low)), &t).unwrap(), low);
+            assert_eq!(player_rating(&rating_response(&markup(high)), &t).unwrap(), high);
+            let reset = if game == "maimai" { "0" } else { "0.00" };
+            assert_eq!(player_rating(&rating_response(&markup(reset)), &t).unwrap(), reset);
+            assert!(player_rating(&rating_response(&markup(if game == "maimai" { "NaN" } else { "Na.N" })), &t).is_err());
+            assert!(player_rating(&rating_response(&(markup(high) + &markup(high))), &t).is_err());
+            assert!(player_rating(&PartialTranscript::new(0, 300), &t).is_err());
+        }
+        let mut chuni = chuni_rating("16", "00");
+        chuni = chuni.replace("rating_silver_01", "rating_silver_11");
+        assert!(player_rating(&rating_response(&chuni), &t).is_err());
+        assert!(player_rating(&rating_response(&chuni_rating("16", "00").replace("chunithm-net-eng.com", "evil.test")), &t).is_err());
+        for invalid in ["", "-1", "16", "16.000", "NaN"] { assert!(validate_rating(invalid, &t.challenge, true).is_err()); }
+    }
+    #[test]
+    fn rating_endpoint_and_cookie_binding_cannot_be_substituted() {
+        let t = ticket();
+        let (account, hashes) = bound(&request(&t));
+        assert!(request_binding(&account, &hashes, &t, "rating").is_err());
+        let home = request(&t).replace("/maimai-mobile/friend/userFriendCode/", "/maimai-mobile/home/");
+        let (rating, hashes) = bound(&home);
+        assert!(request_binding(&rating, &hashes, &t, "rating").is_ok());
+        assert!(request_binding(&rating, &hashes, &t, "account").is_err());
+    }
     #[tokio::test]
     async fn preserves_non_improvement_as_a_terminal_delivery_outcome() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -851,9 +974,39 @@ mod policy_tests {
         tokio::fs::remove_dir_all(dir).await.unwrap();
     }
 
+    #[tokio::test]
+    async fn private_state_retention_is_bounded_and_does_not_delete_unknown_files() {
+        let dir = std::env::temp_dir().join(format!("challenge-retention-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let id = uuid::Uuid::new_v4();
+        let names = ["account.json", "rating.json", "record.json", "browser-count.json", "account-attempts.json", "callback.json", "callback.delivered", "callback.rejected", "callback.expired"];
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(73 * 3600);
+        for name in names {
+            let path = dir.join(format!("{id}-{name}"));
+            std::fs::File::create(path).unwrap().set_modified(old).unwrap();
+        }
+        let fresh = dir.join(format!("{}-account.json", uuid::Uuid::new_v4()));
+        tokio::fs::write(&fresh, b"fresh").await.unwrap();
+        let unknown = dir.join("operator-backup.json");
+        std::fs::File::create(&unknown).unwrap().set_modified(old).unwrap();
+        assert_eq!(cleanup_state(&dir, std::time::SystemTime::now()).await.unwrap(), 9);
+        assert!(fresh.exists() && unknown.exists());
+        assert_eq!(cleanup_state(&dir, std::time::SystemTime::now()).await.unwrap(), 0);
+        tokio::fs::remove_dir_all(dir).await.unwrap();
+    }
+    #[test]
+    fn chunithm_date_must_be_the_authenticated_play_date_element() {
+        let mut t = ticket(); t.challenge.game = "chunithm".into(); t.challenge.chart_type = "STD".into();
+        let body = r#"<div class="play_musicdata_title">Test &amp; Song</div><img src="https://chunithm-net-eng.com/mobile/images/musiclevel_master.png"><div class="play_musicdata_score_text">1,007,235</div>"#;
+        let date = r#"<div class="box01 w420"><div class="box_inner01">2026/12/08 23:34</div></div>"#;
+        let response = |tail: &str| source(&format!("HTTP/1.1 200 OK\r\n\r\n{body}{tail}"));
+        assert_eq!(parse_play(&response(&format!("{date}<aside>2026/11/01 12:34</aside><div class=\"box_inner01\">2026/11/02 12:34</div>")), &t).unwrap().played_at, "2026-12-08T23:34:00+09:00");
+        for tail in ["<aside>2026/12/08 23:34</aside>".into(), format!("{date}{date}"), format!("{}<aside>2026/12/08 23:34</aside>", date.replace("2026/12/08", "2026/11/01")), r#"<div class="play_datalist_date">2026/12/08 23:34</div>"#.into(), r#"<div class="box_inner01">2026/12/08 23:34</div>"#.into(), date.replace("2026/12/08", "2026/12/32")] { assert!(parse_play(&response(&tail), &t).is_err()); }
+    }
     fn ticket() -> Ticket {
         Ticket {
             version: VERSION.into(),
+            expert_continuation: false,
             session_id: uuid::Uuid::new_v4().to_string(),
             context: "server-issued-context".into(),
             issued_at: now_ms() - 1000,
@@ -861,6 +1014,7 @@ mod policy_tests {
             challenge: Chart {
                 id: "2026-12-maimai-MASTER".into(),
                 game: "maimai".into(),
+                tier: "MASTER".into(),
                 song: "Test & Song".into(),
                 chart_type: "DX".into(),
                 difficulty: "MASTER".into(),
@@ -986,9 +1140,10 @@ mod policy_tests {
     #[test]
     fn exact_chart_score_and_month_are_checked_on_source_bytes() {
         let t = ticket();
-        let html="HTTP/1.1 200 OK\r\n\r\n<div class=\"basic_block m_5 m_t_17 m_r_60 p_5 p_l_10 f_13 break\">TRACK 1</div></div>Test &amp; Song</div><img src=\"https://maimaidx-eng.com/maimai-mobile/img/diff_master.png\"><img src=\"https://maimaidx-eng.com/maimai-mobile/img/music_dx.png\"><span class=\"v_b\">2026/12/08 23:34</span><div class=\"playlog_achievement_txt t_r\">99<span class=\"f_20\">.7376%</span></div>";
+        let html="HTTP/1.1 200 OK\r\n\r\n<div class=\"basic_block m_5 m_t_17 m_r_60 p_5 p_l_10 f_13 break\">TRACK 1</div></div>Test &amp; Song</div><img src=\"https://maimaidx-eng.com/maimai-mobile/img/diff_master.png\"><img src=\"https://maimaidx-eng.com/maimai-mobile/img/music_dx.png\"><span class=\"v_b\">2026/12/08 23:34</span><div class=\"playlog_achievement_txt t_r\">99<span class=\"f_20\">.7376%</span></div><img src=\"https://maimaidx-eng.com/maimai-mobile/img/playlog/deluxscore.png\"><div class=\"white p_r_5 f_15 f_r\">2,458 / 2,781</div>";
         let play = parse_play(&source(html), &t).unwrap();
         assert_eq!(play.achievement.as_deref(), Some("99.7376"));
+        assert_eq!(play.dx_score.as_deref(), Some("2458"));
         assert_eq!(play.played_at, "2026-12-08T23:34:00+09:00");
         for changed in [
             html.replace("Test &amp; Song", "Other"),
@@ -996,6 +1151,8 @@ mod policy_tests {
             html.replace("music_dx", "music_standard"),
             html.replace("2026/12/08", "2026/11/08"),
             html.replace(">99<span", ">102<span"),
+            html.replace("2,458", "2,999"),
+            html.replace("deluxscore.png", "other.png"),
         ] {
             assert!(parse_play(&source(&changed), &t).is_err());
         }
@@ -1067,6 +1224,7 @@ mod policy_tests {
             proof_id: uuid::Uuid::new_v4().to_string(),
             binding: "a".repeat(64),
             account_id: Some("1234567890123".into()),
+            rating: None,
             play: None,
         };
         let mut record = VerifiedPart {
@@ -1075,6 +1233,7 @@ mod policy_tests {
             proof_id: uuid::Uuid::new_v4().to_string(),
             binding: "b".repeat(64),
             account_id: None,
+            rating: None,
             play: Some(Play {
                 account_id: String::new(),
                 game: "maimai".into(),
@@ -1083,10 +1242,14 @@ mod policy_tests {
                 difficulty: "MASTER".into(),
                 achievement: Some("99.7376".into()),
                 score: None,
+                dx_score: Some("2458".into()),
+                rating: None,
                 played_at: "2026-12-08T23:34:00+09:00".into(),
             }),
         };
+        let rating = VerifiedPart { role: "rating".into(), proof_id: uuid::Uuid::new_v4().to_string(), account_id: None, rating: Some("16086".into()), ..account.clone() };
         record_part(&t, account, SECRET, &directory).await.unwrap();
+        record_part(&t, rating, SECRET, &directory).await.unwrap();
         assert!(record_part(&t, record.clone(), SECRET, &directory)
             .await
             .is_err());
