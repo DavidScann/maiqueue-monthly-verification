@@ -137,7 +137,10 @@ async fn main() {
         );
         app = app.nest_service(
             "/browser",
-            tower_http::services::ServeDir::new(directory).append_index_html_on_directories(true),
+            tower_http::services::ServeDir::new(directory)
+                .append_index_html_on_directories(true)
+                .precompressed_br()
+                .precompressed_gzip(),
         );
     }
     // Security headers apply even when browser serving is disabled.
@@ -172,6 +175,7 @@ async fn main() {
                                         && !asset.is_empty()
                                 }));
                     let cache_control = if immutable_browser_asset {
+                        headers.append("Vary", "Accept-Encoding".parse().unwrap());
                         "public, max-age=31536000, immutable"
                     } else {
                         "no-store"
@@ -268,6 +272,7 @@ pub(crate) struct Handler {
 
 // Session data structure (without handlers - they come later with ranges)
 struct SessionConfig {
+    deadline: tokio::time::Instant,
     max_recv_data: usize,
     max_sent_data: usize,
     // Never deserialized from the client. Only Edge can supply this ticket.
@@ -625,36 +630,18 @@ async fn handle_session_websocket(mut socket: TungsteniteStream, state: Arc<AppS
         }
     };
 
-    if std::env::var("TLSN_SHARED_SECRET").is_ok() {
-        let valid = (|| -> eyre::Result<()> {
-            let secret = std::env::var("TLSN_SHARED_SECRET")?;
-            let origin = std::env::var("SALTQUEUE_ORIGIN")?;
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)?
-                .as_millis() as u64;
-            challenge::verify_ticket(
-                session_data
-                    .get("challengeTicket")
-                    .ok_or_else(|| eyre::eyre!("ticket required"))?,
-                &secret,
-                &origin,
-                now,
-            )?;
-            if !matches!(
-                session_data.get("role").map(String::as_str),
-                Some("account" | "rating" | "record")
-            ) || max_sent_data > 16384
-                || max_recv_data > 65536
-            {
-                return Err(eyre::eyre!("invalid challenge limits"));
+    let local_ticket = if std::env::var("TLSN_SHARED_SECRET").is_ok() {
+        let token = session_data.get("challengeTicket").map(String::as_str).unwrap_or_default();
+        match challenge::configured_ticket(token) {
+            Ok(ticket) if matches!(session_data.get("role").map(String::as_str),
+                Some("account" | "rating" | "record"))
+                && max_sent_data <= 16384 && max_recv_data <= 65536 => Some(ticket),
+            _ => {
+                send_error(&mut socket, "Challenge ticket rejected").await;
+                return;
             }
-            Ok(())
-        })();
-        if valid.is_err() {
-            send_error(&mut socket, "Challenge ticket rejected").await;
-            return;
         }
-    }
+    } else { None };
 
     // Serialize calls that consume a durable attempt. Only an approved
     // registration can take the active MPC slot, even after control disconnect.
@@ -689,13 +676,11 @@ async fn handle_session_websocket(mut socket: TungsteniteStream, state: Arc<AppS
         }
     };
     drop(admitting);
-    if std::env::var("TLSN_SHARED_SECRET").is_ok() {
+    if let Some(ticket) = &local_ticket {
         let attempt = async {
-            let ticket =
-                challenge::configured_ticket(session_data.get("challengeTicket").unwrap())?;
             let directory = std::env::var("TLSN_CHALLENGE_DIR")?;
             challenge::reserve_attempt(
-                &ticket,
+                ticket,
                 session_data.get("role").unwrap(),
                 Path::new(&directory),
             )
@@ -715,9 +700,14 @@ async fn handle_session_websocket(mut socket: TungsteniteStream, state: Arc<AppS
     // Create channels for prover socket, reveal config, and results
     let (prover_socket_tx, prover_socket_rx) = oneshot::channel::<TungsteniteStream>();
     let (reveal_config_tx, reveal_config_rx) = oneshot::channel::<RevealConfig>();
-    let (result_tx, result_rx) = oneshot::channel::<VerificationResult>();
+    let (result_tx, mut result_rx) = oneshot::channel::<VerificationResult>();
 
+    // Only authenticated challenges get the longer window. Never accept a
+    // client-selected timeout or extend the signed ticket's absolute expiry.
+    let expires = admission.as_ref().or(local_ticket.as_ref()).map(|t| t.expires_at);
+    let deadline = tokio::time::Instant::now() + admission::proof_budget(expires, challenge::now_ms());
     let session_config = SessionConfig {
+        deadline,
         max_recv_data,
         max_sent_data,
         admission,
@@ -776,11 +766,21 @@ async fn handle_session_websocket(mut socket: TungsteniteStream, state: Arc<AppS
         session_id
     );
 
-    // Wait for reveal_config message
-    let reveal_msg = match timeout(Duration::from_secs(180), socket.next())
-        .await
-        .unwrap_or(None)
-    {
+    // The proof can fail before reveal_config. Report that failure immediately
+    // instead of leaving the phone waiting on the otherwise idle control socket.
+    let message = tokio::select! {
+        result = &mut result_rx => {
+            let error = result.ok().and_then(|r| r.error);
+            send_error(&mut socket, error.as_deref().unwrap_or("Verification failed")).await;
+            return;
+        }
+        message = socket.next() => message,
+        _ = tokio::time::sleep_until(deadline) => {
+            send_error(&mut socket, "Verification timed out").await;
+            return;
+        }
+    };
+    let reveal_msg = match message {
         Some(Ok(Message::Text(text))) => text,
         Some(Ok(_)) => {
             error!("[{}] Expected text message for reveal_config", session_id);
@@ -1152,7 +1152,7 @@ async fn run_verifier_task(
     );
 
     // Wait for WebSocket connection with timeout
-    let connection_timeout = Duration::from_secs(30);
+    let connection_timeout = Duration::from_secs(30).min(config.deadline.saturating_duration_since(tokio::time::Instant::now()));
     let socket_result = timeout(connection_timeout, socket_rx).await;
 
     let socket = match socket_result {
@@ -1200,15 +1200,13 @@ async fn run_verifier_task(
     // Convert from futures AsyncRead/AsyncWrite to tokio AsyncRead/AsyncWrite
     let stream = stream.compat();
 
-    // Run the verifier with timeout
-    let verification_timeout = Duration::from_secs(120);
-    info!(
-        "[{}] Starting verification with timeout of {:?}",
-        session_id, verification_timeout
-    );
-
-    let verification_result = timeout(
-        verification_timeout,
+    let activity = Arc::new(tokio::sync::Notify::new());
+    let reader = activity.clone();
+    let stream = tokio_util::io::InspectReader::new(stream, move |data| {
+        if !data.is_empty() { reader.notify_one(); }
+    });
+    let verification_result = admission::run_until_deadline(
+        config.deadline, activity,
         verifier(
             stream,
             config.max_sent_data,
@@ -1216,8 +1214,7 @@ async fn run_verifier_task(
             proxy_socket_rx,
             state.compute.is_some(),
         ),
-    )
-    .await;
+    ).await;
 
     // Handle the verification result
     match verification_result {
@@ -1457,7 +1454,7 @@ async fn run_verifier_task(
             });
         }
         Err(_) => {
-            let msg = format!("Verification timed out after {:?}", verification_timeout);
+            let msg = "Verification timed out".to_owned();
             error!("[{}] ⏱️  {}", session_id, msg);
             let _ = result_tx.send(VerificationResult {
                 results: vec![],
