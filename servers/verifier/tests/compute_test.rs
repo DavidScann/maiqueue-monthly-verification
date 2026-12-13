@@ -180,10 +180,26 @@ async fn compute_registers_only_through_edge_and_keeps_its_single_slot() {
         "Verifier busy; retry shortly"
     );
     assert!(rx.try_recv().is_err());
-    let (mut data, _) = connect_async(format!("{socket}/verifier?sessionId={proof_id}"))
+    let (data, _) = connect_async(format!("{socket}/verifier?sessionId={proof_id}"))
         .await
         .unwrap();
-    data.close(None).await.unwrap();
+    // The control socket alone must not free the slot. Once the data socket
+    // fails, however, the next player should not wait for the idle deadline.
+    drop(data);
+    timeout(Duration::from_secs(4), async {
+        loop {
+            let next = register(&socket, token, "record", 768, 65536).await;
+            if next["type"] == "session_registered" {
+                assert_ne!(next["sessionId"], proof_id);
+                break;
+            }
+            assert_eq!(next["message"], "Verifier busy; retry shortly");
+            sleep(Duration::from_millis(40)).await;
+        }
+    })
+    .await
+    .expect("broken proof socket kept the compute slot");
+    assert_eq!(rx.try_recv().unwrap()["role"], "record");
     let _ = server.0.kill();
     let _ = server.0.wait();
     let mut logs = String::new();
