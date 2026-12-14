@@ -1,0 +1,782 @@
+diff -ruN '--exclude=node_modules' '--exclude=dist' diagnostics.js4ayoe0/packages/browser/index.html session-hotfix.1811/packages/browser/index.html
+--- diagnostics.js4ayoe0/packages/browser/index.html	2026-12-14 15:43:59.214300050 +0700
++++ session-hotfix.1811/packages/browser/index.html	2026-12-15 00:12:13.578290577 +0700
+@@ -101,6 +101,12 @@
+         <a id="done-return" class="button">back to the challenge ↗</a>
+       </section>
+       <p id="error" role="alert"></p>
++      <details id="report" hidden>
++        <summary>error details to send for support</summary>
++        <p>these details contain no password, cookies or game pages.</p>
++        <pre id="report-text"></pre>
++        <button id="copy-report" type="button" class="secondary">copy details</button>
++      </details>
+       <button id="retry-load" hidden>retry loading the verifier</button>
+       <button id="cancel" class="secondary" hidden>
+         clear login and leave
+diff -ruN '--exclude=node_modules' '--exclude=dist' diagnostics.js4ayoe0/packages/browser/src/failure-report.test.ts session-hotfix.1811/packages/browser/src/failure-report.test.ts
+--- diagnostics.js4ayoe0/packages/browser/src/failure-report.test.ts	1970-01-01 08:00:00.000000000 +0800
++++ session-hotfix.1811/packages/browser/src/failure-report.test.ts	2026-12-15 00:13:05.374814508 +0700
+@@ -0,0 +1,20 @@
++import { describe, expect, it } from "vitest";
++import { browserName, errorCode, withCode } from "./failure-report";
++
++describe("failure codes", () => {
++  it("keeps an explicit code and classifies the rest by step and message", () => {
++    expect(errorCode("SEGA could not be reached. (code R-SEGA)", { step: "scan", role: "", phase: "" })).toBe("R-SEGA");
++    expect(errorCode("Game login expired. Sign in again.", { step: "proof", role: "rating", phase: "prepare" })).toBe("P-RATING-PREPARE-LOGIN");
++    expect(errorCode("SEGA signed this verification out because…", { step: "scan", role: "", phase: "" })).toBe("SCAN-DISPLACED");
++    expect(errorCode("Secure verification timed out.", { step: "proof", role: "record", phase: "setup" })).toBe("P-RECORD-SETUP-TIMEOUT");
++    expect(errorCode("something new", { step: "load", role: "", phase: "" })).toBe("LOAD-ERROR");
++    expect(withCode("Failed.", "X-1")).toBe("Failed. (code X-1)");
++    expect(withCode("Failed. (code R-NET)", "X-1")).toBe("Failed. (code R-NET)");
++  });
++  it("reduces the user agent to a short browser and OS name", () => {
++    expect(browserName("Mozilla/5.0 (iPhone; CPU iPhone OS 16_3 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.3 Mobile/15E148 Safari/604.1")).toBe("Safari 16.3 (iOS 16.3)");
++    expect(browserName("Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.6478.122 Mobile Safari/537.36")).toBe("Chrome 126 (Android 14)");
++    expect(browserName("Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 Discord/220.0")).toBe("in-app browser (iOS 17.5)");
++    expect(browserName("x".repeat(300))).toMatch(/^[A-Za-z0-9_ .()/:;,+-]{0,96}$/);
++  });
++});
+diff -ruN '--exclude=node_modules' '--exclude=dist' diagnostics.js4ayoe0/packages/browser/src/failure-report.ts session-hotfix.1811/packages/browser/src/failure-report.ts
+--- diagnostics.js4ayoe0/packages/browser/src/failure-report.ts	1970-01-01 08:00:00.000000000 +0800
++++ session-hotfix.1811/packages/browser/src/failure-report.ts	2026-12-15 00:11:17.346438727 +0700
+@@ -0,0 +1,158 @@
++/**
++ * Failure reporting. The player gets a full text report to copy and send.
++ * The server gets short codes only: never page text, cookies, the ticket,
++ * the SEGA login or scores.
++ */
++export type Step = 'load' | 'signin' | 'scan' | 'select' | 'proof' | 'save' | 'other';
++export type FailureContext = { step: Step; role: '' | 'account' | 'rating' | 'record'; phase: string };
++
++const started = performance.now();
++const trail: string[] = [];
++
++export function mark(text: string) {
++  const line = `+${((performance.now() - started) / 1000).toFixed(1)}s ${text}`;
++  if (trail.length && trail[trail.length - 1].replace(/^\+[\d.]+s /, '') === text) return;
++  trail.push(line);
++  if (trail.length > 80) trail.shift();
++}
++
++// Phones suspend background tabs and drop their connections. Record when that
++// happens so a report shows whether the page was hidden mid-proof.
++export function watchLifecycle() {
++  document.addEventListener('visibilitychange', () =>
++    mark(document.hidden ? 'page hidden (switched app or tab)' : 'page visible again'));
++  addEventListener('online', () => mark('device back online'));
++  addEventListener('offline', () => mark('device went offline'));
++  addEventListener('pageshow', (event) => {
++    if ((event as PageTransitionEvent).persisted) mark('page restored from browser cache');
++  });
++  document.addEventListener('freeze', () => mark('page frozen by the browser'));
++  document.addEventListener('resume', () => mark('page resumed by the browser'));
++}
++
++/** A code the player can quote, e.g. R-LIMIT or P-RATING-PREPARE-LOGIN. */
++export function errorCode(message: string, context: FailureContext): string {
++  const tagged = /\(code ([A-Z0-9][A-Z0-9-]{1,47})\)\s*$/.exec(message);
++  if (tagged) return tagged[1];
++  const kind = /signed this verification out|newer verification/i.test(message) ? 'DISPLACED'
++    : /login expired|sign in again|did not accept this sign-in/i.test(message) ? 'LOGIN'
++    : /expired/i.test(message) ? 'EXPIRED'
++    : /timed out|stalled/i.test(message) ? 'TIMEOUT'
++    : /could not be set up/i.test(message) ? 'SETUP'
++    : /connection|closed|interrupted|stopped|couldn’t finish loading/i.test(message) ? 'CONNECTION'
++    : /could not confirm|unexpected|invalid|ambiguous|missing/i.test(message) ? 'PAGE'
++    : /rejected|not higher/i.test(message) ? 'REJECTED'
++    : /unavailable|maintenance|could not be reached/i.test(message) ? 'UNAVAILABLE'
++    : 'ERROR';
++  const parts: string[] = [context.step === 'proof' ? 'P' : context.step.toUpperCase()];
++  if (context.step === 'proof' && context.role) parts.push(context.role.toUpperCase());
++  if (context.step === 'proof' && context.phase) parts.push(context.phase.toUpperCase());
++  parts.push(kind);
++  return parts.join('-').slice(0, 48);
++}
++
++export function withCode(message: string, code: string) {
++  return /\(code [A-Z0-9-]+\)\s*$/.test(message) ? message : `${message} (code ${code})`;
++}
++
++function connection() {
++  const c = (navigator as Navigator & {
++    connection?: { effectiveType?: string; downlink?: number; rtt?: number; saveData?: boolean };
++  }).connection;
++  const net = c && ['slow-2g', '2g', '3g', '4g'].includes(c.effectiveType ?? '') ? c.effectiveType! : '';
++  const parts = [navigator.onLine ? 'online' : 'offline'];
++  if (net) parts.push(net);
++  if (typeof c?.downlink === 'number') parts.push(`~${c.downlink} Mbps down`);
++  if (typeof c?.rtt === 'number') parts.push(`~${c.rtt} ms latency`);
++  if (c?.saveData) parts.push('data saver on');
++  return { net, text: parts.join(', ') };
++}
++
++/** A short browser and OS name, without the full user-agent fingerprint. */
++export function browserName(ua = navigator.userAgent): string {
++  const os = /iPhone OS (\d+)[_.](\d+)/.exec(ua)?.slice(1).join('.') ? `iOS ${/iPhone OS (\d+)[_.](\d+)/.exec(ua)!.slice(1).join('.')}`
++    : /iPad.*OS (\d+)[_.](\d+)/.exec(ua) ? `iPadOS ${/OS (\d+)[_.](\d+)/.exec(ua)!.slice(1).join('.')}`
++    : /Android (\d+(?:\.\d+)?)/.exec(ua) ? `Android ${/Android (\d+(?:\.\d+)?)/.exec(ua)![1]}`
++    : /Mac OS X/.test(ua) ? 'macOS' : /Windows/.test(ua) ? 'Windows' : /Linux/.test(ua) ? 'Linux' : 'other OS';
++  const app = /CriOS\/(\d+)/.exec(ua) ? `Chrome ${/CriOS\/(\d+)/.exec(ua)![1]}`
++    : /FxiOS\/(\d+)/.exec(ua) ? `Firefox ${/FxiOS\/(\d+)/.exec(ua)![1]}`
++    : /EdgA?\/(\d+)/.exec(ua) ? `Edge ${/EdgA?\/(\d+)/.exec(ua)![1]}`
++    : /SamsungBrowser\/(\d+)/.exec(ua) ? `Samsung ${/SamsungBrowser\/(\d+)/.exec(ua)![1]}`
++    : /Line\/(\d+)/i.test(ua) ? 'LINE in-app'
++    : /FBAN|FBAV|Instagram|Discord/i.test(ua) ? 'in-app browser'
++    : /Chrome\/(\d+)/.exec(ua) ? `Chrome ${/Chrome\/(\d+)/.exec(ua)![1]}`
++    : /Firefox\/(\d+)/.exec(ua) ? `Firefox ${/Firefox\/(\d+)/.exec(ua)![1]}`
++    : /Version\/(\d+(?:\.\d+)?).*Safari/.exec(ua) ? `Safari ${/Version\/(\d+(?:\.\d+)?)/.exec(ua)![1]}`
++    : /AppleWebKit/.test(ua) ? 'WebKit in-app' : 'other browser';
++  return `${app} (${os})`.replace(/[^A-Za-z0-9_ .()/:;,+-]/g, '').slice(0, 96);
++}
++
++export function buildId(): string {
++  const src = document.querySelector<HTMLScriptElement>('script[type="module"][src]')?.src ?? '';
++  return (/index-([\w-]+)\.js/.exec(src)?.[1] ?? '').slice(0, 32);
++}
++
++function sessionReference(ticket: string): string {
++  try {
++    const raw = atob(ticket.split('.')[0].replace(/-/g, '+').replace(/_/g, '/'));
++    const id = JSON.parse(raw)?.sessionId;
++    return typeof id === 'string' && /^[a-f0-9-]{36}$/.test(id) ? id.slice(0, 8) : 'unknown';
++  } catch { return 'unknown'; }
++}
++
++export type Failure = {
++  code: string; message: string; context: FailureContext;
++  game: string; tier: string; elapsedMs: number;
++};
++
++export function reportText(ticket: string, f: Failure): string {
++  const net = connection();
++  const where = [f.context.step, f.context.role, f.context.phase].filter(Boolean).join(' · ');
++  return [
++    'maiqueue verification report',
++    `code: ${f.code}`,
++    `message: ${f.message}`,
++    `time: ${new Date().toISOString()}`,
++    `reference: ${sessionReference(ticket)}`,
++    `challenge: ${f.game || '?'} ${f.tier || ''}`.trim(),
++    `step: ${where}`,
++    `elapsed: ${Math.round(f.elapsedMs / 1000)}s`,
++    `connection: ${net.text}`,
++    `browser: ${browserName()}`,
++    `page: ${document.hidden ? 'hidden' : 'visible'} · build ${buildId() || 'unknown'}`,
++    '',
++    'timeline:',
++    ...trail,
++  ].join('\n');
++}
++
++let failureSeq = 0;
++try {
++  const saved = history.state?.failureSeq;
++  if (Number.isSafeInteger(saved) && saved > 0 && saved <= 20) failureSeq = saved;
++} catch { /* A restricted history API leaves the counter in memory. */ }
++
++/** Fire and forget. Reporting must never change what the player sees. */
++export function sendFailure(ticket: string, f: Failure) {
++  if (!ticket || failureSeq >= 20) return;
++  failureSeq++;
++  try { history.replaceState({ ...history.state, failureSeq }, ''); } catch { /* Best effort. */ }
++  const body = JSON.stringify({
++    ticket, seq: failureSeq, code: f.code, step: f.context.step, role: f.context.role,
++    phase: /^[a-z]{0,16}$/.test(f.context.phase) ? f.context.phase : '',
++    elapsedMs: Math.max(0, Math.min(7_200_000, Math.round(f.elapsedMs))),
++    relays: 0, online: navigator.onLine, net: connection().net, browser: browserName(), build: buildId(),
++  });
++  void (async () => {
++    for (let attempt = 0; attempt < 2; attempt++) {
++      try {
++        const response = await fetch('/challenge/failure', {
++          method: 'POST', headers: { 'Content-Type': 'application/json' }, body,
++          credentials: 'omit', cache: 'no-store', redirect: 'error', referrerPolicy: 'no-referrer',
++          keepalive: true, signal: AbortSignal.timeout(5000),
++        });
++        if (response.status < 500) return;
++      } catch { /* Retry once with the same sequence number. */ }
++    }
++  })().catch(() => {});
++}
+diff -ruN '--exclude=node_modules' '--exclude=dist' diagnostics.js4ayoe0/packages/browser/src/main.test.ts session-hotfix.1811/packages/browser/src/main.test.ts
+--- diagnostics.js4ayoe0/packages/browser/src/main.test.ts	2026-12-14 00:48:22.928566816 +0700
++++ session-hotfix.1811/packages/browser/src/main.test.ts	2026-12-15 00:12:52.414272419 +0700
+@@ -15,6 +15,11 @@
+   terminate: vi.fn(),
+ }));
+ vi.mock("comlink", () => ({ wrap: () => api, proxy: (fn: unknown) => fn }));
++const { sendFailure } = vi.hoisted(() => ({ sendFailure: vi.fn() }));
++vi.mock("./failure-report", async (original) => ({
++  ...(await original<typeof import("./failure-report")>()),
++  sendFailure,
++}));
+ const challenge = {
+   game: "maimai",
+   song: "Test song",
+@@ -245,7 +250,11 @@
+     api.prove.mockImplementationOnce(() => new Promise(() => {}));
+     vi.useFakeTimers();
+     $("prove").click();
+-    await vi.advanceTimersByTimeAsync(165000);
++    // A slow but live proof must survive the old 165-second page timeout.
++    await vi.advanceTimersByTimeAsync(600000);
++    expect($("error").textContent).not.toContain("timed out");
++    expect(terminate).not.toHaveBeenCalled();
++    await vi.advanceTimersByTimeAsync(1_320_000);
+     expect($("error").textContent).toContain("timed out");
+     expect(terminate).toHaveBeenCalled();
+     expect($("activity-spinner").hidden).toBe(true);
+@@ -334,3 +343,37 @@
+     expect(api.prove).not.toHaveBeenCalled();
+   });
+ });
++
++describe("failure reports", () => {
++  it("codes the shown error and offers a copyable report without the password or ticket", async () => {
++    await vi.waitFor(() => expect($("login").hidden).toBe(false));
++    api.submit.mockRejectedValueOnce(Error("This verification link has used up its SEGA connections. Return to maiqueue and start the verification again. (code R-LIMIT)"));
++    (document.getElementById("sega-id") as HTMLInputElement).value = "sid";
++    (document.getElementById("password") as HTMLInputElement).value = "private-password";
++    (document.getElementById("credentials") as HTMLFormElement).requestSubmit();
++    await vi.waitFor(() => expect($("error").textContent).toContain("(code R-LIMIT)"));
++    expect($("error").textContent!.match(/\(code/g)).toHaveLength(1);
++    expect($("report").hidden).toBe(false);
++    const report = $("report-text").textContent!;
++    expect(report).toContain("code: R-LIMIT");
++    expect(report).toContain("step: signin");
++    expect(report).toContain("timeline:");
++    expect(report).not.toContain("private-password");
++    expect(report).not.toContain("synthetic-test-ticket");
++    expect(sendFailure).toHaveBeenCalledTimes(1);
++    const [ticket, failure] = sendFailure.mock.calls[0];
++    expect(ticket).toBe("synthetic-test-ticket");
++    expect(failure).toMatchObject({ code: "R-LIMIT", context: { step: "signin", role: "", phase: "" } });
++  });
++  it("names the proof role and phase when a proof fails without its own code", async () => {
++    await signIn();
++    let report: (event: any) => void = () => {};
++    api.prove.mockImplementationOnce((_, onProgress) => { report = onProgress; return new Promise(() => {}); });
++    $("prove").click();
++    report({ role: "account", phase: "complete" });
++    report({ role: "rating", phase: "prepare" });
++    report({ role: "rating", phase: "failed", reason: "connection" });
++    await vi.waitFor(() => expect($("error").textContent).toContain("(code P-RATING-PREPARE-CONNECTION)"));
++    expect(sendFailure.mock.calls.at(-1)![1]).toMatchObject({ code: "P-RATING-PREPARE-CONNECTION", context: { step: "proof", role: "rating", phase: "prepare" } });
++  });
++});
+diff -ruN '--exclude=node_modules' '--exclude=dist' diagnostics.js4ayoe0/packages/browser/src/main.ts session-hotfix.1811/packages/browser/src/main.ts
+--- diagnostics.js4ayoe0/packages/browser/src/main.ts	2026-12-14 15:43:59.213488207 +0700
++++ session-hotfix.1811/packages/browser/src/main.ts	2026-12-15 00:12:13.566132702 +0700
+@@ -1,4 +1,5 @@
+ import { reporter } from "./diagnostics";
++import { errorCode, mark, reportText, sendFailure, watchLifecycle, withCode, type FailureContext } from "./failure-report";
+ import { requireAvailable } from '../../plugins/src/game-availability';
+ import * as Comlink from "comlink";
+ import "./style.css";
+@@ -23,6 +24,31 @@
+ const $ = <T extends HTMLElement = HTMLElement>(id: string) =>
+   document.getElementById(id) as T;
+ const ticket = new URLSearchParams(location.hash.slice(1)).get("ticket") || "";
++watchLifecycle();
++// Where the run is, so a failure report can name the exact step.
++let context: FailureContext = { step: "load", role: "", phase: "" };
++const at = (step: FailureContext["step"]) => { context = { step, role: "", phase: "" }; };
++// SEGA keeps one game-site session per account. The newest verification tab
++// takes priority: its sign-in stops older tabs for the same game, which would
++// otherwise keep signing each other out.
++const tabId = crypto.randomUUID();
++let signedIn = false;
++let sessions: BroadcastChannel | undefined;
++try { sessions = new BroadcastChannel("maiqueue-sega-session"); } catch { /* Older browsers keep the server-side recovery. */ }
++function claimSession() {
++  signedIn = true;
++  try { sessions?.postMessage({ type: "claim", game, tab: tabId }); } catch { /* Best effort. */ }
++}
++if (sessions) sessions.onmessage = (event) => {
++  const m = event.data;
++  if (!m || m.type !== "claim" || m.tab === tabId || m.game !== game || !signedIn || stopped || !$("done").hidden) return;
++  stopped = true;
++  readiness?.abort();
++  stopProof?.("A newer verification signed in to SEGA in another tab. Continue there. Only one verification can use your SEGA account at a time.");
++  stopWorker();
++  fail(Error("A newer verification signed in to SEGA in another tab. Continue there. Only one verification can use your SEGA account at a time."));
++  for (const id of ["login", "approval"]) $(id).hidden = true;
++};
+ const reportDiagnostic = reporter(ticket);
+ let game: Game;
+ let challenge: AutoChallenge;
+@@ -33,8 +59,11 @@
+ let activityStarted = 0;
+ let activityUpdated = 0;
+ let stall: (() => void) | undefined;
++const STALL_MS = 165000, PROOF_STALL_MS = 1_920_000;
++let stallAfter = STALL_MS;
+ let stopProof: ((message: string) => void) | undefined;
+ function status(text: string) {
++  mark(text);
+   $("activity-status").textContent = text;
+   activityUpdated = Date.now();
+   $("activity-wait").hidden = true;
+@@ -43,6 +72,7 @@
+   clearInterval(activityTimer);
+   activityTimer = undefined;
+   stall = undefined;
++  stallAfter = STALL_MS;
+   $("activity").setAttribute("aria-busy", "false");
+   $("activity-spinner").hidden = true;
+   $("activity-wait").hidden = true;
+@@ -54,11 +84,11 @@
+     $("activity-wait").textContent = "waiting for this step to finish. keep Safari or your browser in the foreground; don’t refresh this tab.";
+     $("activity-wait").hidden = false;
+   }
+-  if (Date.now() - activityUpdated >= 165000) stall?.();
++  if (Date.now() - activityUpdated >= stallAfter) stall?.();
+ }
+ function proofProgress(event: ProofProgress) {
+   if (event.phase === "failed") {
+-    stopProof?.(event.reason === "expired"
++    const message = event.reason === "expired"
+       ? "Challenge link expired. Return to maiqueue and start again."
+       : event.reason === "unavailable"
+       ? "SEGA is temporarily unavailable or under maintenance. Please try verification again later."
+@@ -66,9 +96,11 @@
+       ? "Secure verification timed out. Return to maiqueue and try again, keeping your browser in the foreground."
+       : event.reason === "connection"
+         ? "The verification connection closed. Return to maiqueue and try again."
+-        : "The verifier could not confirm this proof. Return to maiqueue and try again.");
++        : "The verifier could not confirm this proof. Return to maiqueue and try again.";
++    stopProof?.(event.code ? withCode(message, event.code) : message);
+     return;
+   }
++  context = { step: "proof", role: event.role, phase: event.phase };
+   const index = proofRoles.indexOf(event.role);
+   if (event.phase === 'setup' && event.sentBytes !== undefined) {
+     const amount = event.sentBytes < 1000000
+@@ -141,10 +173,22 @@
+     notice(`highest available score: ${event.summary}`);
+ }
+ function fail(error: unknown) {
+-  const message = error instanceof Error ? error.message : "Verification unavailable";
+-  $("error").textContent = /insufficient RCOTs setup|commitment protocol failed|preprocess error/i.test(message)
++  const raw = error instanceof Error ? error.message : "Verification unavailable";
++  const shown = /insufficient RCOTs setup|commitment protocol failed|preprocess error/i.test(raw)
+     ? "Secure verification could not be set up. Return to maiqueue and try again, keeping your browser in the foreground."
+-    : message;
++    : raw;
++  const code = errorCode(shown, context);
++  const message = withCode(shown, code);
++  $("error").textContent = message;
++  mark("stopped: " + message);
++  const failure = {
++    code, message, context: { ...context }, game: challenge?.game ?? "", tier: challenge?.tier ?? "",
++    elapsedMs: performance.now(),
++  };
++  $("report-text").textContent = reportText(ticket, failure);
++  $("copy-report").textContent = "copy details";
++  $("report").hidden = false;
++  sendFailure(ticket, failure);
+   stopActivity();
+   $("activity-status").textContent = "verification stopped";
+ }
+@@ -152,6 +196,7 @@
+   if (busy) return;
+   busy = true;
+   $("error").textContent = "";
++  $("report").hidden = true;
+   document
+     .querySelectorAll<HTMLButtonElement>("button:not(#cancel)")
+     .forEach((b) => (b.disabled = true));
+@@ -206,6 +251,7 @@
+   return true;
+ }
+ async function list() {
++  at("scan");
+   activity("finding your best play");
+   notice(
+     `reading recent plays for ${challenge.song} · ${challenge.difficulty}${challenge.game === "maimai" ? " · " + challenge.chartType : ""}…`,
+@@ -229,6 +275,7 @@
+   $("selected").textContent = best.summary;
+   $("activity").setAttribute("aria-busy", "false");
+   show("approval");
++  at("select");
+ }
+ $("credentials").onsubmit = (event) => {
+   event.preventDefault();
+@@ -237,8 +284,10 @@
+     const sid = $<HTMLInputElement>("sega-id").value,
+       password = $<HTMLInputElement>("password").value;
+     $<HTMLInputElement>("password").value = "";
++    at("signin");
+     activity("signing in");
+     notice("connecting to SEGA over encrypted TLS…");
++    claimSession();
+     const page = await api.submit(form.url, { ...form.fields, sid, password });
+     if (loginPage(page))
+       throw Error(
+@@ -274,6 +323,7 @@
+ }
+ $("prove").onclick = () =>
+   void run(async () => {
++    at("proof");
+     activity("verifying your play");
+     if (managedCompute) await waitForVerifier();
+     $("proof-steps").hidden = false;
+@@ -282,6 +332,11 @@
+     const interrupted = new Promise<never>((_, reject) => {
+       stopProof = message => { stopWorker(); reject(Error(message)); };
+       if (worker) worker.onerror = worker.onmessageerror = () => stopProof?.("The private verifier stopped. Return to maiqueue and try again.");
++      // Slow links can spend minutes in a proof phase without upload progress.
++      // The worker's ticket timer, the transport upload stall and the
++      // verifier's own limits end a dead proof. The page only stops a worker
++      // that stayed silent for longer than a whole ticket.
++      stallAfter = PROOF_STALL_MS;
+       stall = () => stopProof?.("Secure verification timed out. Return to maiqueue and try again, keeping your browser in the foreground.");
+     });
+     try {
+@@ -292,6 +347,7 @@
+     } finally {
+       if (worker) worker.onerror = worker.onmessageerror = null;
+       stall = undefined;
++      stallAfter = STALL_MS;
+       stopProof = undefined;
+     }
+     for (const step of $("proof-steps").children) {
+@@ -299,6 +355,7 @@
+       if (step.getAttribute("data-step") === "save") step.setAttribute("aria-current", "step");
+       else step.removeAttribute("aria-current");
+     }
++    at("save");
+     status("4/4 · saving your verified score…");
+     notice("checking maiqueue acceptance…");
+     for (let n = 0; n < 20; n++) {
+@@ -350,6 +407,7 @@
+ };
+ async function prepare() {
+   $("retry-load").hidden = true;
++  at("load");
+   if (!ticket) throw Error("Open this page from a Saltqueue challenge link.");
+   activity("preparing verification");
+   status("loading the private verifier…");
+@@ -396,9 +454,25 @@
+   }
+   $("title").textContent = data.challenge.song;
+   $("cancel").hidden = false;
++  at("signin");
+   status("connecting to SEGA sign-in…");
+   const page = await api.openLogin();
+-  if (!loginPage(page)) await list();
++  if (!loginPage(page)) { claimSession(); await list(); }
+ }
+ $("retry-load").onclick = () => void run(prepare);
++$("copy-report").onclick = async () => {
++  const text = $("report-text").textContent ?? "";
++  try {
++    await navigator.clipboard.writeText(text);
++    $("copy-report").textContent = "copied";
++  } catch {
++    // Older browsers: select the text so the player can copy it by hand.
++    const range = document.createRange();
++    range.selectNodeContents($("report-text"));
++    const selection = getSelection();
++    selection?.removeAllRanges();
++    selection?.addRange(range);
++    $("copy-report").textContent = "selected, copy it now";
++  }
++};
+ void run(prepare);
+diff -ruN '--exclude=node_modules' '--exclude=dist' diagnostics.js4ayoe0/packages/browser/src/proof-progress.ts session-hotfix.1811/packages/browser/src/proof-progress.ts
+--- diagnostics.js4ayoe0/packages/browser/src/proof-progress.ts	2026-12-14 00:48:22.928927127 +0700
++++ session-hotfix.1811/packages/browser/src/proof-progress.ts	2026-12-15 00:11:46.362247731 +0700
+@@ -2,7 +2,7 @@
+ export type ProofRole = "account" | "rating" | "record";
+ export type ProofPhase = "connecting" | "setup" | "request" | "prepare" | "reveal" | "checking" | "complete";
+ export type ProofProgress = { role: ProofRole; phase: ProofPhase; sentBytes?: number }
+-  | { role: ProofRole; phase: "failed"; reason: "timeout" | "connection" | "rejected" | "unavailable" | "expired" };
++  | { role: ProofRole; phase: "failed"; reason: "timeout" | "connection" | "rejected" | "unavailable" | "expired"; code?: string };
+ export const proofRoles: readonly ProofRole[] = ["account", "rating", "record"];
+ export const proofLabels: Record<ProofRole, string> = {
+   account: "account", rating: "rating", record: "score",
+diff -ruN '--exclude=node_modules' '--exclude=dist' diagnostics.js4ayoe0/packages/browser/src/prover.worker.ts session-hotfix.1811/packages/browser/src/prover.worker.ts
+--- diagnostics.js4ayoe0/packages/browser/src/prover.worker.ts	2026-12-14 15:43:59.212541503 +0700
++++ session-hotfix.1811/packages/browser/src/prover.worker.ts	2026-12-15 00:11:46.361633719 +0700
+@@ -43,7 +43,71 @@
+ async function relay(host: string) {
+   return socket(websocketUrl(origin, '/browser-relay'), { ticket, host });
+ }
+-async function request(
++// Say what actually failed. Only SEGA-side and network failures stay
++// "unavailable", so a scan can skip one record. Our own limits stop the run.
++function relayFailure(error: unknown): Error {
++  const code = (error as { code?: unknown } | null)?.code;
++  switch (code) {
++    case 'limit': return Error('This verification link has used up its SEGA connections. Return to maiqueue and start the verification again. (code R-LIMIT)');
++    case 'expired': return Error('Challenge link expired. Return to maiqueue and start again. (code R-EXPIRED)');
++    case 'done': return Error('This verification has already finished. Return to maiqueue to see the result. (code R-DONE)');
++    case 'invalid': case 'policy': case 'rejected':
++      return Error('The verifier refused the connection to SEGA. Return to maiqueue and try again. (code R-REFUSED)');
++    case 'busy': return unavailable('The verifier is busy right now. Wait a minute and try again. (code R-BUSY)');
++    case 'timeout': return unavailable('The verifier took too long to open the SEGA connection. Try again. (code R-TIMEOUT)');
++    case 'sega': return unavailable('SEGA could not be reached. It may be under maintenance or temporarily unavailable. Please try again later. (code R-SEGA)');
++    case 'net': return unavailable('Your connection to the verifier dropped. Check your connection and try again. (code R-NET)');
++    default: return unavailable('The connection to SEGA failed partway through. Check your connection and try again. (code R-TLS)');
++  }
++}
++const codeOf = (error: unknown) =>
++  /\(code ([A-Z0-9-]+)\)\s*$/.exec(error instanceof Error ? error.message : '')?.[1];
++const AUTH_ORIGIN = 'https://lng-tgk-aime-gw.am-all.net';
++const DISPLACED = 'SEGA signed this verification out because your account signed in somewhere else. Close other verification tabs and maimai DX NET or CHUNITHM-NET, then try again.';
++let reauths = 0;
++// SEGA keeps one game-site session per account. A newer sign-in sends this
++// session to the game's /error/ page. The current verification takes priority:
++// sign back in with SEGA's remember-me cookie, then repeat the request once.
++function displaced(url: string) {
++  try {
++    const u = new URL(url);
++    return u.hostname === GAMES[game].host && /^\/(?:maimai-mobile|mobile)\/error\/?$/.test(u.pathname);
++  } catch { return false; }
++}
++async function reauthenticate() {
++  if (reauths >= 2) throw Error(DISPLACED);
++  reauths++;
++  // Keep only the SEGA ID cookies. Stale game-site cookies lead back to /error/.
++  const fresh = new CookieJar();
++  for (const cookie of await jar.getCookies(AUTH_ORIGIN + '/common_auth/'))
++    await fresh.setCookie(cookie, AUTH_ORIGIN + '/common_auth/');
++  jar = fresh;
++  current = '';
++  const page = await requestOnce(`https://${GAMES[game].host}${GAMES[game].home}`);
++  if (displaced(page.url) || new URL(page.url).hostname !== GAMES[game].host || /id="sidForm"/.test(page.html))
++    throw Error(DISPLACED);
++}
++async function request(url: string, method = 'GET', body?: string) {
++  let page = await requestOnce(url, method, body);
++  if (displaced(page.url) && !displaced(url)) {
++    await reauthenticate();
++    // CHUNITHM play forms carry the session's _t cookie as a CSRF token. A
++    // stale token after re-sign-in silently redirects to /mobile/home/.
++    if (body && method === 'POST') {
++      const fields = new URLSearchParams(body);
++      if (fields.has('token')) {
++        const fresh = (await jar.getCookies(url)).find(cookie => cookie.key === '_t')?.value;
++        if (!fresh) throw Error(DISPLACED);
++        fields.set('token', fresh);
++        body = fields.toString();
++      }
++    }
++    page = await requestOnce(url, method, body);
++    if (displaced(page.url)) throw Error(DISPLACED);
++  }
++  return page;
++}
++async function requestOnce(
+   url: string,
+   method = 'GET',
+   body?: string,
+@@ -67,8 +131,8 @@
+       } finally {
+         await io.close();
+       }
+-    } catch {
+-      throw unavailable();
++    } catch (error) {
++      throw relayFailure(error);
+     }
+     for (const [name, value] of response.headers as [string, string][])
+       if (name === 'set-cookie') await jar.setCookie(value, url);
+@@ -97,7 +161,7 @@
+     current = url;
+     return { url, status: response.status, html: response.body };
+   }
+-  throw Error('Game login redirected too many times');
++  throw Error('SEGA kept redirecting this sign-in. Close other verification tabs and maimai DX NET or CHUNITHM-NET, then try again.');
+ }
+ async function init(token: string, verifier: string, progress: LoadProgress, diagnostics?: ReportDiagnostic) {
+   if (!self.crossOriginIsolated)
+@@ -108,6 +172,7 @@
+   origin = verifier;
+   selectedError = undefined;
+   jar = new CookieJar();
++  reauths = 0;
+   blinder = crypto.getRandomValues(new Uint8Array(16));
+   const response = await fetch(new URL('/challenge/ticket', origin), {
+     method: 'POST',
+@@ -140,7 +205,8 @@
+     new URL(url).pathname !== '/common_auth/login/sid'
+   )
+     throw Error('Unsupported login form');
+-  return request(url, 'POST', new URLSearchParams(fields).toString());
++  // Never replay credentials. A displaced session is handled after sign-in.
++  return requestOnce(url, 'POST', new URLSearchParams(fields).toString());
+ }
+ async function records() {
+   return request(`https://${GAMES[game].host}${GAMES[game].records}`);
+@@ -242,11 +308,11 @@
+         progress({ role, phase: 'failed', reason });
+         reject(Error('Verification interrupted'));
+       }
+-      // The verifier bounds an active proof to ten minutes. Allow time for
+-      // its response, but never start a new proof after the ticket expires.
++      // The verifier bounds an active proof to thirty minutes and the ticket's
++      // expiry. Allow time for its response after a full-length proof.
+       const remaining = expiresAt - Date.now();
+-      proofTimer = setTimeout(() => fail(remaining <= 630_000 ? 'expired' : 'timeout'),
+-        Math.max(0, Math.min(630_000, remaining)));
++      proofTimer = setTimeout(() => fail(remaining <= 1_830_000 ? 'expired' : 'timeout'),
++        Math.max(0, Math.min(1_830_000, remaining)));
+       control.onmessage = (e) => {
+         if (settled) return;
+         try {
+@@ -285,7 +351,8 @@
+     await prover.setup(io);
+     clearInterval(update);
+     report("request");
+-    const server = await relay(parsed.host);
++    let server: Awaited<ReturnType<typeof relay>>;
++    try { server = await relay(parsed.host); } catch (error) { throw relayFailure(error); }
+     let response: any;
+     try {
+       response = await prover.send_request(server, {
+@@ -306,7 +373,11 @@
+     // No additional transcript bytes are revealed for this availability check.
+     if ([301, 302, 303, 307, 308].includes(response.status)) {
+       const location = (response.headers as [string, number[]][]).find(([name]) => name.toLowerCase() === 'location')?.[1];
+-      if (location) requireAvailable({ url: new URL(new TextDecoder().decode(Uint8Array.from(location)), url).href, status: 200, html: '' });
++      if (location) {
++        const target = new URL(new TextDecoder().decode(Uint8Array.from(location)), url).href;
++        requireAvailable({ url: target, status: 200, html: '' });
++        if (displaced(target)) throw Error(DISPLACED);
++      }
+       throw Error('Game login expired. Sign in again.');
+     }
+     if (response.status !== 200)
+@@ -339,7 +410,7 @@
+     report("complete");
+   } catch (error) {
+     reportFailure('proof', error);
+-    if (isUnavailable(error)) progress({ role, phase: "failed", reason: "unavailable" });
++    if (isUnavailable(error)) progress({ role, phase: "failed", reason: "unavailable", code: codeOf(error) });
+     throw error;
+   } finally {
+     settled = true;
+@@ -356,6 +427,8 @@
+   if (u.host !== cfg.host || !/\/record\/playlogDetail\/$/.test(u.pathname))
+     throw Error('Select a game play first');
+   if (selectedError) throw selectedError;
++  // Re-establish a displaced session before all three proofs share its cookies.
++  await request(`https://${cfg.host}${cfg.home}home/`);
+   privateHeader = canonicalCookies(await jar.getCookieString(url), game);
+   try {
+     await proveOne(`https://${cfg.host}${cfg.account}`, 'account', progress);
+diff -ruN '--exclude=node_modules' '--exclude=dist' diagnostics.js4ayoe0/packages/browser/src/style.css session-hotfix.1811/packages/browser/src/style.css
+--- diagnostics.js4ayoe0/packages/browser/src/style.css	2026-12-14 00:48:22.929343457 +0700
++++ session-hotfix.1811/packages/browser/src/style.css	2026-12-15 00:12:13.582636027 +0700
+@@ -319,3 +319,16 @@
+   #activity[aria-busy="true"] .activity-spinner { animation: activity-spin .9s linear infinite; }
+   @keyframes activity-spin { to { transform: rotate(360deg); } }
+ }
++
++#report { margin: 0.5rem 0 1rem; }
++#report summary { cursor: pointer; }
++#report pre {
++  white-space: pre-wrap;
++  overflow-wrap: anywhere;
++  max-height: 40vh;
++  overflow: auto;
++  font-size: 0.75rem;
++  padding: 0.5rem;
++  border: 1px solid currentColor;
++  border-radius: 4px;
++}
+diff -ruN '--exclude=node_modules' '--exclude=dist' diagnostics.js4ayoe0/packages/browser/src/transport.test.ts session-hotfix.1811/packages/browser/src/transport.test.ts
+--- diagnostics.js4ayoe0/packages/browser/src/transport.test.ts	1970-01-01 08:00:00.000000000 +0800
++++ session-hotfix.1811/packages/browser/src/transport.test.ts	2026-12-15 00:13:15.953850612 +0700
+@@ -0,0 +1,33 @@
++import { afterEach, expect, it, vi } from "vitest";
++import { socket } from "./transport";
++
++function stubRelay(reply: string | null) {
++  vi.stubGlobal("WebSocket", class {
++    static OPEN = 1;
++    readyState = 1;
++    bufferedAmount = 0;
++    binaryType = "";
++    onopen?: () => void;
++    onmessage?: (event: { data: string }) => void;
++    onerror?: () => void;
++    onclose?: () => void;
++    constructor() { queueMicrotask(() => this.onopen?.()); }
++    send() {
++      queueMicrotask(() => reply === null ? this.onerror?.() : this.onmessage?.({ data: reply }));
++    }
++    close() {}
++  });
++}
++afterEach(() => vi.unstubAllGlobals());
++
++it("keeps the relay's reason code on a refused registration", async () => {
++  stubRelay(JSON.stringify({ error: "Browser connection rejected", code: "limit" }));
++  await expect(socket("wss://example.test/browser-relay", { ticket: "t", host: "h" }))
++    .rejects.toMatchObject({ message: "Browser connection rejected", code: "limit" });
++});
++it("marks malformed refusals and network failures without trusting server text", async () => {
++  stubRelay(JSON.stringify({ error: "x", code: "<script>" }));
++  await expect(socket("wss://example.test/browser-relay", {})).rejects.toMatchObject({ code: "rejected" });
++  stubRelay(null);
++  await expect(socket("wss://example.test/browser-relay", {})).rejects.toMatchObject({ code: "net" });
++});
+diff -ruN '--exclude=node_modules' '--exclude=dist' diagnostics.js4ayoe0/packages/browser/src/transport.ts session-hotfix.1811/packages/browser/src/transport.ts
+--- diagnostics.js4ayoe0/packages/browser/src/transport.ts	2026-12-14 00:48:22.929405597 +0700
++++ session-hotfix.1811/packages/browser/src/transport.ts	2026-12-15 00:11:29.209624812 +0700
+@@ -23,8 +23,10 @@
+     let waiting: ((bytes: Uint8Array | null) => void) | null = null;
+     let ended = false;
+     let connected = false;
++    // The relay's short reason code survives so the page can say what failed.
++    const failed = (message: string, code: string) => Object.assign(Error(message), { code });
+     const timer = setTimeout(() => {
+-      reject(Error('Connection timed out'));
++      reject(failed('Connection timed out', 'net'));
+       ws.close();
+     }, 15_000);
+     function ready() {
+@@ -37,7 +39,7 @@
+       waiting?.(null);
+       waiting = null;
+       clearTimeout(timer);
+-      if (!connected) reject(Error('Connection closed before setup completed'));
++      if (!connected) reject(failed('Connection closed before setup completed', 'net'));
+     }
+     async function drain() {
+       let previous = ws.bufferedAmount;
+@@ -79,13 +81,15 @@
+     ws.onmessage = (event) => {
+       if (ended) return;
+       if (!connected) {
+-        try {
+-          if (JSON.parse(event.data).ready !== true) throw Error();
++        let reply: { ready?: unknown; code?: unknown } | undefined;
++        try { reply = JSON.parse(event.data); } catch { /* Not a registration reply. */ }
++        if (reply?.ready === true) {
+           ready();
+-        } catch {
+-          reject(Error('Browser connection rejected'));
+-          ws.close();
++          return;
+         }
++        const code = typeof reply?.code === 'string' && /^[a-z]{1,16}$/.test(reply.code) ? reply.code : 'rejected';
++        reject(failed('Browser connection rejected', code));
++        ws.close();
+         return;
+       }
+       if (!(event.data instanceof ArrayBuffer) || !event.data.byteLength || queued + event.data.byteLength > MAX_QUEUED) {
+@@ -104,7 +108,7 @@
+       }
+     };
+     ws.onerror = () => {
+-      reject(Error('Could not reach verification service'));
++      reject(failed('Could not reach verification service', 'net'));
+       finish();
+     };
+     ws.onclose = finish;

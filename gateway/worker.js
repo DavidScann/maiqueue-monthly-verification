@@ -118,11 +118,39 @@ async function diagnostic(env, body) {
   return new Response(null, { status });
 }
 
+// Failure reports carry short codes only: never page text, cookies or the
+// SEGA login. The ticket authorizes one bounded report stream per session.
+const failureSteps = new Set(['load', 'signin', 'scan', 'select', 'proof', 'save', 'other']);
+const failureFields = {
+  seq: v => Number.isSafeInteger(v) && v >= 1 && v <= 20,
+  code: v => typeof v === 'string' && /^[A-Z0-9][A-Z0-9-]{1,47}$/.test(v),
+  step: v => failureSteps.has(v),
+  role: v => v === '' || ['account', 'rating', 'record'].includes(v),
+  phase: v => typeof v === 'string' && /^[a-z]{0,16}$/.test(v),
+  elapsedMs: v => Number.isSafeInteger(v) && v >= 0 && v <= 7200000,
+  relays: v => Number.isSafeInteger(v) && v >= 0 && v <= 4096,
+  online: v => typeof v === 'boolean',
+  net: v => ['', 'slow-2g', '2g', '3g', '4g'].includes(v),
+  browser: v => typeof v === 'string' && /^[\w .()/:;,+-]{0,96}$/.test(v),
+  build: v => typeof v === 'string' && /^[\w-]{0,32}$/.test(v),
+};
+async function failure(env, body) {
+  const { ticket, ...report } = body;
+  if (!/^[A-Za-z0-9_-]+\.[a-f0-9]{64}$/.test(ticket)) return reject(403);
+  const keys = Object.keys(failureFields);
+  if (Object.keys(report).length !== keys.length || !keys.every(k => failureFields[k](report[k]))) return reject(400);
+  const response = await policy(env, '/failure', { ticket, ...report });
+  await response.body?.cancel();
+  const status = [200, 400, 401, 403, 409, 413, 429].includes(response.status) ? response.status : 503;
+  return new Response(null, { status });
+}
+
 async function challenge(request, env, ctx, path) {
   let body;
   try { body = await boundedJson(request, 10000); } catch { return reject(400); }
   if (!validTicket(body?.ticket)) return reject(403);
   if (path === '/diagnostic') return diagnostic(env, body);
+  if (path === '/failure') return failure(env, body);
   const response = await policy(env, path === '/status' ? '/status' : '/ticket', { ticket: body.ticket });
   if (response.status !== 200) {
     await response.body?.cancel();
@@ -164,31 +192,48 @@ function relay(env) {
     if (socket) void socket.close().catch(() => {});
     try { ws.close(1000); } catch { /* client already disconnected */ }
   }
-  function denied() {
+  // A short reason lets the page say what actually failed. It carries no
+  // ticket, host response or page data.
+  function denied(code = 'rejected') {
     if (closed) return;
-    try { ws.send(JSON.stringify({error: 'Browser connection rejected'})); } catch { /* disconnected */ }
+    try { ws.send(JSON.stringify({error: 'Browser connection rejected', code})); } catch { /* disconnected */ }
     close();
+  }
+  const relayCodes = {401: 'expired', 403: 'expired', 409: 'done', 429: 'limit'};
+  // Slow phones can spend minutes inside one proof's TLS session. Close only
+  // an idle relay, and never keep one longer than a whole ticket.
+  const idleMs = 300000, lifetimeMs = 1800000;
+  let opened = 0;
+  function activity() {
+    clearTimeout(timer);
+    timer = setTimeout(close, Math.max(0, Math.min(idleMs, opened + lifetimeMs - Date.now())));
   }
   async function start(data) {
     if (typeof data !== 'string' || data.length > 10000) return denied();
     const {ticket,host} = JSON.parse(data);
-    if (!hosts.has(host) || !validTicket(ticket) || active >= 8) return denied();
+    if (!hosts.has(host) || !validTicket(ticket)) return denied('invalid');
+    if (active >= 8) return denied('busy');
     clearTimeout(timer);
-    timer = setTimeout(denied, 14000);
+    timer = setTimeout(() => denied('timeout'), 14000);
     // Edge verifies the ticket, its exact game hostname and the per-ticket limit.
     const response = await policy(env, '/relay', {ticket,host});
-    if (response.status !== 200 || (await boundedJson(response, 1024))?.ready !== true) return denied();
-    if (closed || active >= 8) return denied();
+    if (response.status !== 200) {
+      await response.body?.cancel();
+      return denied(relayCodes[response.status] ?? 'policy');
+    }
+    if ((await boundedJson(response, 1024))?.ready !== true) return denied('policy');
+    if (closed) return;
+    if (active >= 8) return denied('busy');
     registering--;
     active++;
     admitted = true;
     // The browser owns TLS and validates the certificate. Forward ciphertext unchanged.
     socket = connect({ hostname: host, port: 443 }, { secureTransport: 'off', allowHalfOpen: false });
     void socket.closed.catch(close);
-    await socket.opened;
+    try { await socket.opened; } catch { return denied('sega'); }
     if (closed) return;
-    clearTimeout(timer);
-    timer = setTimeout(close, 120000);
+    opened = Date.now();
+    activity();
     writer = socket.writable.getWriter();
     ws.send(JSON.stringify({ ready: true }));
     const reader = socket.readable.getReader();
@@ -196,6 +241,7 @@ function relay(env) {
       while (!closed) {
         const {done, value} = await reader.read();
         if (done || (received += value.byteLength) > maxTraffic) break;
+        activity();
         ws.send(value);
       }
     } finally { close(); }
@@ -206,11 +252,12 @@ function relay(env) {
     if (closed) return;
     if (!started) {
       started = true;
-      void start(data).catch(denied);
+      void start(data).catch(() => denied());
     } else if (!writer || !(data instanceof ArrayBuffer) || !data.byteLength || (sent += data.byteLength) > maxTraffic) {
       close();
     } else {
       // The stream serializes writes. Total queued input is bounded by maxTraffic.
+      activity();
       void writer.write(new Uint8Array(data)).catch(close);
     }
   });
@@ -240,7 +287,7 @@ async function route(request, env, ctx, url) {
     await upstream.body?.cancel();
     return reject(503);
   }
-  if (request.method === 'POST' && ['/challenge/ticket', '/challenge/ready', '/challenge/status', '/challenge/diagnostic'].includes(path)) {
+  if (request.method === 'POST' && ['/challenge/ticket', '/challenge/ready', '/challenge/status', '/challenge/diagnostic', '/challenge/failure'].includes(path)) {
     return challenge(request, env, ctx, path.slice('/challenge'.length));
   }
   if (request.method !== 'GET' && request.method !== 'HEAD') return reject(404);

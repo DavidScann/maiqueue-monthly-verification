@@ -12,6 +12,7 @@ import {
   admit,
   authenticate,
   Denied,
+  failure,
   type Entry,
   key,
   type Part,
@@ -562,4 +563,28 @@ Deno.test("only a new account can restart a partial with no account yet", async 
   admit(entry, "account", retry.proofId);
   await record(t, entry, retry, signingKey, now);
   deepStrictEqual(entry.parts, { account: retry });
+});
+
+Deno.test("failure reports accept bounded codes only, and expired tickets only with grace", async () => {
+  const { t } = fixture();
+  const token = signed(t);
+  const late = t.expiresAt + 60_000;
+  await rejects(ticket(token, signingKey, origin, late), denied());
+  deepStrictEqual(await ticket(token, signingKey, origin, late, 7_200_000), t);
+  await rejects(ticket(token, signingKey, origin, t.expiresAt + 7_200_001, 7_200_000), denied());
+  const report = {
+    ticket: token, seq: 1, code: "P-RATING-REQUEST-CONNECTION", step: "proof",
+    role: "rating", phase: "request", elapsedMs: 41_000, relays: 14, online: true,
+    net: "4g", browser: "Chrome 126 (Android 14)", build: "pxUqgme8",
+  };
+  const { ticket: _, ...stored } = report;
+  deepStrictEqual(failure(report), stored);
+  for (const patch of [
+    { seq: 0 }, { seq: 21 }, { code: "p-rating" }, { code: "<script>" }, { step: "page" },
+    { role: "admin" }, { phase: "Request" }, { elapsedMs: -1 }, { elapsedMs: 7_200_001 },
+    { relays: 1.5 }, { online: "true" }, { net: "5g" }, { browser: "a".repeat(97) },
+    { browser: "Cookie=\"x\"" }, { build: "../x" }, { page: "<html>" },
+  ]) throws(() => failure({ ...report, ...patch }), denied(400), JSON.stringify(patch));
+  const { build: _b, ...missing } = report;
+  throws(() => failure(missing), denied(400));
 });
