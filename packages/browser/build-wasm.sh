@@ -28,4 +28,4 @@ wasm_flags=(
 )
 printf -v wasm_encoded_flags '%s\037' "${wasm_flags[@]}"
 export CARGO_ENCODED_RUSTFLAGS="${wasm_encoded_flags%$'\037'}"
-wasm-pack build --profile wasm --target web --no-opt . --locked
+wasm-pack build --profile wasm --target web --no-opt . --locked --no-default-features --features browser-prover

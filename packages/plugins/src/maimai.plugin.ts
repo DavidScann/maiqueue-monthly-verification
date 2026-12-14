@@ -39,6 +39,7 @@ const difficultyRegex =
 const typeRegex = 'src="https://maimaidx-eng\\.com/maimai-mobile/img/music_(?:dx|standard)\\.png"';
 const achievementRegex =
   '<div\\s+class="playlog_achievement_txt t_r">\\d+<span\\s+class="f_20">\\.\\d{4}%</span></div>';
+const dxScoreRegex = '<img\\s+src="https://maimaidx-eng\\.com/maimai-mobile/img/playlog/deluxscore\\.png"[^>]*>\\s*<div\\s+class="white p_r_5 f_15 f_r">[0-9,]+\\s*/\\s*[0-9,]+</div>';
 const playedRegex = '<span\\s+class="v_b">\\d{4}/\\d{2}/\\d{2} \\d{2}:\\d{2}</span>';
 
 const reveal = (regex: string): Handler => ({
@@ -105,6 +106,7 @@ const onClick = async (): Promise<void> => {
           reveal(difficultyRegex),
           reveal(typeRegex),
           reveal(achievementRegex),
+          reveal(dxScoreRegex),
           reveal(playedRegex),
         ] satisfies Handler[],
       },
@@ -114,6 +116,7 @@ const onClick = async (): Promise<void> => {
       difficultyRegex,
       typeRegex,
       achievementRegex,
+      dxScoreRegex,
       playedRegex,
     ]);
     doneWithOverlay(
