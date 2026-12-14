@@ -27,17 +27,23 @@ async function run() {
   const roles = ['account', 'rating', 'record'];
   const game = self.name;
   if (!['maimai', 'chunithm'].includes(game)) throw Error('Unknown game');
+  // The original profile lets TLSNotary derive both record limits.
+  const limits = profile === 'Latency'
+    ? { max_sent_data: 512, max_recv_data_online: 32 }
+    : {
+        max_sent_data: game === 'chunithm' ? 512 : 384,
+        max_sent_records: 4,
+        max_recv_records_online: 3,
+        max_recv_data_online: 0,
+      };
   async function prepare(role) {
     const prover = new Prover({
       mode: 'Mpc',
       server_name: 'test-server.io',
       root_certs: [ca],
-      max_sent_data: game === 'chunithm' ? 512 : 384,
+      ...limits,
       max_recv_data: 65536,
       network: profile,
-      max_sent_records: 4,
-      max_recv_records_online: 3,
-      max_recv_data_online: 0,
       defer_decryption_from_start: true,
     });
     const io = await connect('/peer/' + role);
