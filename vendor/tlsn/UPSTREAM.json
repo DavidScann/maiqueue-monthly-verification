@@ -141,7 +141,7 @@
     {
       "path": "crates/tlsn/src/prover.rs",
       "upstreamSha256": "45fb94c833a182bd08149d71a8106eaa8e051b2b4de36f9a73bbc701e6532384",
-      "sha256": "ddf1c6b5dc3c02314c087d566e797c723939bfd7bc95c25107a6a4bbc4a00960"
+      "sha256": "8a0b389e854769aa7ca410be70d81e6c9e56c3a435d5be2d1d079ebdfe628b50"
     },
     {
       "path": "crates/tlsn/src/prover/client/proxy/mod.rs",
@@ -154,6 +154,11 @@
       "sha256": "7c14667d2082fa5f8409ba285df0be0d081118d208da3cda1a4f9f8fdff5d2de"
     },
     {
+      "path": "crates/tlsn/src/prover/state.rs",
+      "upstreamSha256": "182044bbf1bcaf298c449a41e68c3929bf9068f268839700ea30cefa3f9cd974",
+      "sha256": "98d32bab26424176c2fcbddb8963bde0b8ed1ece2fb0b5a270412c153554ea1e"
+    },
+    {
       "path": "crates/tlsn/src/session.rs",
       "upstreamSha256": "31eb0694180427ea5226109f058411fdc4a39aa30ded9e90513721acbefea620",
       "sha256": "bf0c2e4b51f3d06c01d6130b7c3bd2995ff4369b8d78e5700e14ab618c72e190"
@@ -162,6 +167,11 @@
       "path": "crates/tlsn/src/transcript_internal/commit/hash.rs",
       "upstreamSha256": "efc67754ca6bf7ca1feb9573f26baf07c7d4e2a3d948c62d721af59457e15769",
       "sha256": "92d26a50fec1465cdea422181952b5d4715ac400c17590ec62ced511b378910a"
+    },
+    {
+      "path": "crates/tlsn/src/verifier.rs",
+      "upstreamSha256": "b961bae73d0bcc9409b4bb29b7b2bb4562cc2cd349b3f78f312b9ac515b8797f",
+      "sha256": "16c4f50f0bc582e046ee4e590ebe7024c0b8c8d2c8fb4f8789fd005a1ab424e3"
     },
     {
       "path": "crates/wasm/Cargo.toml",

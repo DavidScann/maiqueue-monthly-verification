@@ -46,6 +46,7 @@ pin_project_lite::pin_project! {
         #[pin]
         pub(crate) server_to_client: DuplexStream,
         pub(crate) client_closed: bool,
+        pub(crate) proxy_eof_pending: bool,
         pub(crate) server_closed: bool
     }
 }

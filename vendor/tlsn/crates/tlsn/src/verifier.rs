@@ -349,7 +349,7 @@ impl Verifier<state::CommitAccepted<Proxy>> {
 
         let conn_time = prover_reader
             .first_read()
-            .expect("connection time should have been set");
+            .ok_or_else(|| Error::io().with_msg("proxy closed before TLS handshake"))?;
 
         let (mut ctx, mut vm, output, cf_vd_check, sf_vd_check) =
             verifier.finalize(&sent_buf, &recv_buf, conn_time).await?;
