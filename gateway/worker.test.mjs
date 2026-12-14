@@ -12,6 +12,8 @@ const compute = 'https://compute.example';
 const edge = 'https://edge.example/functions/v1/verify';
 const requests = [];
 let warming = false;
+let relayRefusal;
+const registrations = [];
 let mf;
 const fetchLocal = (path, opts) => mf.dispatchFetch(origin + path, opts);
 const post = (path, data, headers = {}) =>
@@ -37,6 +39,28 @@ async function upstream(req) {
     }
     return Response.json({ mode: 'managed-compute', ok: true });
   }
+  // Fake only the registration and binary echo contract. Real ticket, host,
+  // and byte limits are enforced by the managed relay and its Edge policy.
+  if (req.url === compute + '/browser-relay' && req.headers.get('Upgrade') === 'websocket') {
+    if (relayRefusal) return new Response('private', { status: relayRefusal });
+    const { 0: client, 1: server } = new WebSocketPair();
+    server.accept();
+    let registered = false;
+    server.addEventListener('message', ({data}) => {
+      if (registered) return server.send(data);
+      const registration = JSON.parse(data);
+      registrations.push(registration);
+      if (registration.ticket !== ticket) {
+        server.send(JSON.stringify({error: 'Browser connection rejected', code: registration.ticket}));
+        server.close();
+        return;
+      }
+      registered = true;
+      server.send(JSON.stringify({ ready: true }));
+    });
+    return new Response(null, { status: 101, webSocket: client,
+      headers: {'Set-Cookie': 'private=1', 'X-Private': 'private'} });
+  }
   if (req.url.startsWith(compute + '/') && req.headers.get('Upgrade') === 'websocket') {
     const { 0: client, 1: server } = new WebSocketPair();
     server.accept();
@@ -54,24 +78,17 @@ async function upstream(req) {
   }
   if (req.url === edge + '/failure')
     return new Response('private upstream data', { status: body.ticket === signedTicket ? 200 : 403 });
-  if (req.url === edge + '/relay' && body?.ticket === 'limited') return new Response(null, { status: 429 });
   if (body?.ticket !== ticket) return new Response(null, { status: 403 });
   if (req.url === edge + '/ticket')
     return Response.json({ managedCompute: true, browserAvailable: true, challenge: { game: 'maimai' } });
-  if (req.url === edge + '/relay') return Response.json({ ready: body.host === 'maimaidx-eng.com' });
   if (req.url === edge + '/status') return Response.json({ state: 'pending' });
   return new Response(null, { status: 404 });
 }
 before(async () => {
-  // Local duplex echo stream, without opening a network connection.
-  const source = (await readFile(join(dir, 'worker.js'), 'utf8')).replace(
-    "import { connect } from 'cloudflare:sockets';",
-    'function connect({hostname, port}, {secureTransport}) { if(hostname !== "maimaidx-eng.com" || port !== 443 || secureTransport !== "off") throw Error(); const {readable,writable} = new TransformStream(); return {opened:Promise.resolve(),closed:Promise.resolve(),readable,writable,close:async()=>{}}; }',
-  );
   mf = new Miniflare({
     compatibilityDate: '2026-06-01',
     modules: true,
-    script: source,
+    script: await readFile(join(dir, 'worker.js'), 'utf8'),
     bindings: { EDGE_URL: edge, COMPUTE_URL: compute },
     outboundService: upstream,
     assets: {
@@ -123,8 +140,11 @@ test('staging origin handles launch, WASM and browser files with isolation heade
 test('versioned browser assets negotiate compression and assemble into a valid module', async () => {
   const wasm = '/browser/tlsn-wasm/';
   const versions = (await readdir(join(dir, 'dist', wasm))).filter((v) => /^[a-f0-9]{16}$/.test(v));
-  assert.equal(versions.length, 1);
-  const base = wasm + versions[0] + '/';
+  assert.ok(versions.length > 0);
+  for (const version of versions) await checkWasmVersion(wasm, version);
+});
+async function checkWasmVersion(wasm, version) {
+  const base = wasm + version + '/';
   const loader = base + 'tlsn_wasm.js';
   const js = await (await fetchLocal(loader)).text();
   assert.match(js, /web_spawn_start_worker/);
@@ -173,7 +193,7 @@ test('versioned browser assets negotiate compression and assemble into a valid m
     assert.equal((await fetchLocal(path)).status, 400, path);
   }
   assert.equal((await fetchLocal(loader + '?retry=1', { method: 'POST' })).status, 400);
-});
+}
 test('ticket authorization precedes warm-up and protects status and readiness', async () => {
   for (const path of ['ticket', 'status', 'ready'])
     assert.equal((await post(path, { ticket: 'bad' })).status, 403);
@@ -189,9 +209,11 @@ test('ticket authorization precedes warm-up and protects status and readiness', 
   assert.equal(requests.at(-1).url, compute + '/health');
   assert.equal(requests.filter((r) => r.url.startsWith(compute)).length, 1);
   assert.deepEqual(await (await post('status', { ticket })).json(), { state: 'pending' });
+  const beginWakeup = requests.length;
   warming = true;
   const ready = await post('ready', { ticket });
   assert.deepEqual(await ready.json(), { ready: true });
+  assert.deepEqual(requests.slice(beginWakeup).map(r => r.url), [edge + '/ticket', compute + '/health', compute + '/health']);
   assert.equal(requests.filter((r) => r.url.startsWith(compute)).length, 3);
   for (const req of requests)
     for (const key of Object.keys(credentials)) assert.equal(req.headers.has(key), false);
@@ -256,10 +278,14 @@ function recv(ws) {
   });
 }
 test('WebSocket upgrades require same origin and route-specific parameters', async () => {
+  const before = requests.length;
+  assert.equal((await upgrade('/browser-relay-alt')).status, 404);
+  assert.equal((await fetchLocal('/browser-relay')).status, 404);
   for (const path of ['/session', '/verifier', '/browser-relay'])
     assert.equal((await upgrade(path, { Origin: 'https://other.example' })).status, 403);
   for (const path of ['/session?x=1', '/verifier', '/verifier?sessionId=bogus', '/browser-relay?ticket=test'])
     assert.equal((await upgrade(path)).status, 400);
+  assert.equal(requests.length, before);
   for (const path of ['/session', '/verifier?sessionId=00000000-0000-4000-8000-000000000001']) {
     const { webSocket: ws, status } = await upgrade(path, { Origin: origin, ...credentials });
     assert.equal(status, 101);
@@ -272,59 +298,67 @@ test('WebSocket upgrades require same origin and route-specific parameters', asy
     ws.close();
   }
 });
-test('relay requires validated game and ticket, then passes binary traffic only', async () => {
-  for (const [host, token, ok, code] of [
-    ['evil.example', ticket, false, 'invalid'],
-    ['chunithm-net-eng.com', ticket, false, 'policy'],
-    ['maimaidx-eng.com', 'bad', false, 'expired'],
-    ['maimaidx-eng.com', 'limited', false, 'limit'],
-    ['maimaidx-eng.com', ticket, true],
-  ]) {
-    const before = requests.length;
-    const { webSocket: ws, status } = await upgrade('/browser-relay');
-    assert.equal(status, 101);
-    ws.accept();
-    const msg = recv(ws);
-    ws.send(JSON.stringify({ host, ticket: token }));
-    const reply = JSON.parse(await msg);
-    if (host === 'evil.example') assert.equal(requests.length, before);
-    else assert.equal(requests.at(-1).url, edge + '/relay');
-    if (!ok) {
-      assert.ok(reply.error);
-      assert.equal(reply.code, code);
-      ws.close();
-      continue;
+async function openRelay(registration) {
+  const headers = { Origin: origin, ...credentials, 'X-Compute-Signature': 'private' };
+  const result = await upgrade('/browser-relay', headers);
+  assert.equal(result.status, 101);
+  assert.equal(result.headers.has('Set-Cookie'), false);
+  assert.equal(result.headers.has('X-Private'), false);
+  const ws = result.webSocket;
+  ws.accept();
+  const message = recv(ws);
+  ws.send(JSON.stringify(registration));
+  return { ws, reply: JSON.parse(await message) };
+}
+
+test('concurrent browser relays each register once with compute and forward binary traffic', async () => {
+  const before = requests.length;
+  const previous = registrations.length;
+  const inputs = ['maimaidx-eng.com', 'chunithm-net-eng.com'].map(host => ({ ticket, host }));
+  const sockets = await Promise.all(inputs.map(openRelay));
+  try {
+    assert.equal(registrations.length - previous, inputs.length);
+    for (const input of inputs) assert.ok(registrations.slice(previous).some(r => r.ticket === input.ticket && r.host === input.host));
+    assert.equal(requests.length - before, inputs.length);
+    for (const req of requests.slice(before)) {
+      assert.equal(req.url, compute + '/browser-relay');
+      for (const key of ['Origin', ...Object.keys(credentials), 'X-Compute-Signature'])
+        assert.equal(req.headers.has(key), false, key);
     }
-    assert.equal(reply.ready, true);
-    const data = recv(ws);
-    ws.send(new Uint8Array([22, 3, 1]));
-    assert.deepEqual([...new Uint8Array(await data)], [22, 3, 1]);
-    const closed = new Promise((resolve) => ws.addEventListener('close', resolve, { once: true }));
-    ws.send('unexpected');
-    await closed;
-    ws.close();
+    await Promise.all(sockets.map(async ({ ws, reply }, n) => {
+      assert.deepEqual(reply, { ready: true });
+      for (const bytes of [[22, 3, n], [23, 3, 0, 255, n]]) {
+        const echo = recv(ws);
+        ws.send(new Uint8Array(bytes));
+        assert.deepEqual([...new Uint8Array(await echo)], bytes);
+      }
+    }));
+  } finally {
+    for (const { ws } of sockets) ws.close();
   }
 });
 
-test('relay enforces cumulative limits across multiple frames', async () => {
-  const { webSocket: ws } = await upgrade('/browser-relay');
-  ws.accept();
-  const reply = recv(ws);
-  ws.send(JSON.stringify({ host: 'maimaidx-eng.com', ticket }));
-  assert.equal(JSON.parse(await reply).ready, true);
-  const block = new Uint8Array(256 * 1024);
-  for (let n = 0; n < 16; n++) {
-    const echo = recv(ws);
-    ws.send(block);
-    assert.equal((await echo).byteLength, block.byteLength);
+test('the gateway preserves managed registration errors without retrying or charging Edge again', async () => {
+  for (const code of ['invalid', 'expired', 'limit', 'done', 'busy', 'timeout', 'sega', 'policy']) {
+    const before = requests.length;
+    const { ws, reply } = await openRelay({host: 'maimaidx-eng.com', ticket: code});
+    ws.close();
+    assert.deepEqual(reply, {error: 'Browser connection rejected', code});
+    assert.deepEqual(requests.slice(before).map(r => r.url), [compute + '/browser-relay']);
   }
-  const closed = new Promise((resolve, reject) => {
-    ws.addEventListener('close', resolve, { once: true });
-    ws.addEventListener('message', () => reject(Error('unexpected relay payload')), { once: true });
-  });
-  ws.send(new Uint8Array(1));
-  await closed;
-  ws.close();
+});
+
+test('failed relay upgrades stop at compute and discard upstream response data', async () => {
+  for (const status of [429, 503, 403, 307, 200]) {
+    const before = requests.length;
+    relayRefusal = status;
+    try {
+      const response = await upgrade('/browser-relay');
+      assert.equal(response.status, status === 429 ? 429 : 503);
+      assert.equal(await response.text(), '');
+      assert.deepEqual(requests.slice(before).map(r => r.url), [compute + '/browser-relay']);
+    } finally { relayRefusal = undefined; }
+  }
 });
 
 const failureReport = {

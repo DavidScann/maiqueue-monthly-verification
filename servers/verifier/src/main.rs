@@ -112,6 +112,8 @@ async fn main() {
         core.route("/health", get(|| async {
             axum::Json(serde_json::json!({"mode":"managed-compute", "ok":true}))
         }))
+        // Managed private TLS and proof connections share this authorized relay.
+        .route("/browser-relay", get(browser::managed_relay))
     } else {
         core.route("/browser-relay", get(browser::relay))
             .route("/challenge", get(challenge::landing_handler))
@@ -327,7 +329,7 @@ pub(crate) struct SessionData {
 pub(crate) struct AppState {
     pub(crate) sessions: Arc<Mutex<HashMap<String, SessionData>>>,
     pub(crate) config: Arc<Config>,
-    compute: Option<Arc<compute::Compute>>,
+    pub(crate) compute: Option<Arc<compute::Compute>>,
 }
 
 // Query parameters for verifier WebSocket connection
@@ -1080,8 +1082,6 @@ pub(crate) async fn proxy_ws_handler(
 
 // Handle the proxy WebSocket connection by bridging to TCP
 async fn handle_proxy_connection(ws: TungsteniteStream, host: String) {
-    use futures_util::StreamExt;
-
     let proxy_id = Uuid::new_v4().to_string();
     info!(
         "[{}] Proxy WebSocket connected for host: {}",
@@ -1118,6 +1118,12 @@ async fn handle_proxy_connection(ws: TungsteniteStream, host: String) {
             return;
         }
     };
+    pump_proxy(ws, tcp_stream, proxy_id).await;
+}
+
+/// Forward ciphertext both ways until either side closes. Bounded to 4 MB each way.
+pub(crate) async fn pump_proxy(ws: TungsteniteStream, tcp_stream: tokio::net::TcpStream, proxy_id: String) {
+    use futures_util::StreamExt;
     if let Err(err) = tcp_stream.set_nodelay(true) {
         warn!(
             "[{}] failed to set TCP_NODELAY on outbound proxy connection: {}",

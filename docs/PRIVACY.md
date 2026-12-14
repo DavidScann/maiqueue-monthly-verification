@@ -21,13 +21,30 @@
   saving the immutable account association. Achievement percentage ranks first;
   authenticated DX score breaks maimai ties. Results that improve neither are rejected.
 - **Native companion** uses a WebView and OS cookie storage for game sign-in.
-  Native cookie retention is controlled by that WebView/platform; it is not the
-  browser worker's memory-only session. Do not claim no device cookie persistence
-  for the native app. Native login can load the game/provider's own resources.
+  The WebView and platform control native cookie retention. Native login can load the game/provider's own resources.
 
 ## Managed verification
 
-Cloudflare serves the browser and relays encrypted game traffic. The gateway
+### Same-tab recovery
+
+After selecting a play, the managed verifier can save one encrypted entry in
+this tab's session storage. It contains the selected game's cookies, play
+selector and displayed summary. It excludes the password, login-host cookies,
+proof secrets and game pages. The worker uses AES-GCM with a key derived from
+the current signed ticket and checks the ticket expiry. Anyone with both the
+ticket and the stored entry, including code running on this origin, could read
+it. Keep verification links private.
+
+A reload consumes the entry, checks the game session, rating and selected play
+again and asks for approval. A rescan, cancellation, superseding verification
+or completion of the proofs clears the entry. A timer also clears it at ticket
+expiry while the page is running. Suspended or restored tabs may retain the
+encrypted bytes longer. Expired tickets cannot resume. Use **clear login and
+leave** on shared devices. A lost game session can require signing in again.
+
+### Managed services
+
+Cloudflare serves the browser and forwards encrypted game connections to the Render relay. The gateway
 also handles launch tickets, status responses and proof connections. Sign-in HTML
 uses `no-store, no-transform` and a same-origin script policy. Only versioned
 public assets are cached long term. Avoid logging ticket bodies, WebSocket

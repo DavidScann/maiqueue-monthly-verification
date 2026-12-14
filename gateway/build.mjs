@@ -1,10 +1,11 @@
 // Stage only public launcher files and the matching, complete browser build.
-import { access, cp, mkdir, readdir, rm } from 'node:fs/promises';
+import { access, cp, readdir, rm, mkdtemp, rename } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 
 const root = resolve(import.meta.dirname, '..');
 const dist = join(import.meta.dirname, 'dist');
-const browser = join(root, 'packages/browser/dist');
+const source = process.argv[2] === '--managed' ? resolve(process.argv[3]) : root;
+const browser = join(source, 'packages/browser/dist');
 const launch = join(root, 'servers/verifier/src');
 const wasm = join(browser, 'tlsn-wasm');
 const versions = (await readdir(wasm, { withFileTypes: true }))
@@ -15,7 +16,7 @@ const [version] = versions;
 const assets = [
   [join(launch, 'challenge.html'), 'challenge.html'],
   [join(launch, 'launcher.js'), 'challenge/launcher.js'],
-  [join(root, 'packages/browser/src/style.css'), 'challenge/style.css'],
+  [join(source, 'packages/browser/src/style.css'), 'challenge/style.css'],
   ...['index.html', 'THIRD_PARTY_NOTICES.txt', 'assets'].map((file) => [
     join(browser, file), 'browser/' + file,
   ]),
@@ -39,6 +40,27 @@ if (files.includes('tlsn_wasm_bg.wasm')) {
   }
 }
 await Promise.all(assets.map(([file]) => access(file)));
-await rm(dist, { recursive: true, force: true });
-await mkdir(dist, { recursive: true });
-for (const [file, name] of assets) await cp(file, join(dist, name), { recursive: true });
+// An older tab can still request immutable chunks after a new build ships.
+// Carry forward only hashed assets, never unversioned files or aliases.
+const stage = await mkdtemp(join(import.meta.dirname, '.dist-'));
+try {
+  for (const name of ['assets', 'tlsn-wasm']) {
+    const prior = join(dist, 'browser', name);
+    const entries = await readdir(prior, { withFileTypes: true }).catch(error => {
+      if (error.code === 'ENOENT') return [];
+      throw error;
+    });
+    for (const entry of entries) {
+      if (name === 'assets'
+        ? entry.isFile() && /^[\w.-]+-[\w-]+\.(?:js|css)(?:\.br|\.gz)?$/.test(entry.name)
+        : entry.isDirectory() && /^[a-f0-9]{16}$/.test(entry.name)) {
+        await cp(join(prior, entry.name), join(stage, 'browser', name, entry.name), { recursive: true });
+      }
+    }
+  }
+  for (const [file, name] of assets) await cp(file, join(stage, name), { recursive: true });
+  await rm(dist, { recursive: true, force: true });
+  await rename(stage, dist);
+} finally {
+  await rm(stage, { recursive: true, force: true });
+}

@@ -1,9 +1,11 @@
 //! Optional browser transport. Only TLS ciphertext crosses this bounded relay.
-use crate::{challenge, handle_proxy_connection, ws::WsUpgrade};
+use crate::{challenge, handle_proxy_connection, pump_proxy, ws::WsUpgrade, AppState};
 use axum::{
+    extract::State,
     http::StatusCode,
     response::{IntoResponse, Response},
 };
+use std::sync::Arc;
 use futures_util::StreamExt;
 use serde::Deserialize;
 use std::{path::Path, sync::OnceLock, time::Duration};
@@ -17,6 +19,83 @@ fn allowed_host(ticket: &challenge::Ticket, host: &str) -> bool {
     challenge::host(&ticket.challenge.game).is_ok_and(|game| game == host)
         || host == "lng-tgk-aime-gw.am-all.net"
 }
+const SEGA_HOSTS: [&str; 3] = ["maimaidx-eng.com", "chunithm-net-eng.com", "lng-tgk-aime-gw.am-all.net"];
+
+/// Managed SEGA relay. Same contract as the gateway's /browser-relay: one text
+/// registration {ticket, host}, then {ready:true} or {error, code}, then
+/// ciphertext only. The browser owns TLS; this never sees plaintext.
+pub async fn managed_relay(ws: WsUpgrade, State(state): State<Arc<AppState>>) -> Response {
+    let Some(edge) = state.compute.clone() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    static REGISTRATION: Semaphore = Semaphore::const_new(32);
+    static CAPACITY: Semaphore = Semaphore::const_new(16);
+    let Ok(registration) = REGISTRATION.try_acquire() else {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    };
+    ws.on_upgrade(move |mut socket| async move {
+        let deny = |code: &'static str| {
+            async_tungstenite::tungstenite::Message::Text(
+                format!("{{\"error\":\"Browser connection rejected\",\"code\":\"{code}\"}}").into(),
+            )
+        };
+        let outcome: Result<(tokio::net::TcpStream, _), &'static str> = async {
+            let Ok(Some(Ok(async_tungstenite::tungstenite::Message::Text(text)))) =
+                tokio::time::timeout(Duration::from_secs(10), socket.next()).await
+            else {
+                return Err("timeout");
+            };
+            if text.len() > 10000 {
+                return Err("invalid");
+            }
+            let request: Connect = serde_json::from_str(&text).map_err(|_| "invalid")?;
+            if !SEGA_HOSTS.contains(&request.host.as_str()) || request.ticket.is_empty() || request.ticket.len() > 8192 {
+                return Err("invalid");
+            }
+            let permit = CAPACITY.try_acquire().map_err(|_| "busy")?;
+            match tokio::time::timeout(Duration::from_secs(12), edge.relay(&request.ticket, &request.host)).await {
+                Ok(Ok(200)) => {}
+                Ok(Ok(401 | 403)) => return Err("expired"),
+                Ok(Ok(409)) => return Err("done"),
+                Ok(Ok(429)) => return Err("limit"),
+                Ok(_) => return Err("policy"),
+                Err(_) => return Err("timeout"),
+            }
+            let tcp = tokio::time::timeout(
+                Duration::from_secs(10),
+                tokio::net::TcpStream::connect((request.host.as_str(), 443)),
+            )
+            .await
+            .map_err(|_| "sega")?
+            .map_err(|_| "sega")?;
+            Ok((tcp, permit))
+        }
+        .await;
+        drop(registration);
+        match outcome {
+            Ok((tcp, _permit)) => {
+                if socket
+                    .send(async_tungstenite::tungstenite::Message::Text("{\"ready\":true}".into()))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                // A whole ticket is the longest a proof's TLS session can need.
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(1800),
+                    pump_proxy(socket, tcp, uuid::Uuid::new_v4().to_string()),
+                )
+                .await;
+            }
+            Err(code) => {
+                let _ = socket.send(deny(code)).await;
+                let _ = socket.close(None).await;
+            }
+        }
+    })
+}
+
 pub async fn relay(ws: WsUpgrade) -> Response {
     if std::env::var("TLSN_BROWSER_ENABLED").as_deref() != Ok("true") {
         return StatusCode::NOT_FOUND.into_response();
