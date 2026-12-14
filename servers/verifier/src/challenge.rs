@@ -427,7 +427,8 @@ pub struct Play {
 }
 fn single(pattern: &str, text: &str) -> Result<String> {
     let re = regex::Regex::new(pattern)?;
-    let mut values = re.captures_iter(text);
+    // A wildcard such as [^>]* must never match across a disclosure gap.
+    let mut values = text.split('\0').flat_map(|run| re.captures_iter(run));
     let value = values
         .next()
         .and_then(|v| v.get(1))
@@ -458,27 +459,48 @@ fn authenticated_text(transcript: &PartialTranscript) -> Result<String> {
         .position(|w| w == b"\r\n\r\n")
         .ok_or_else(|| eyre!("HTTP header boundary missing"))?
         + 4;
-    let mut offset = 0;
+    let mut offset = status.len();
     let mut length = None;
     let mut chunked = false;
-    for line in bytes[..header_end].split_inclusive(|b| *b == b'\n') {
+    for line in bytes[offset..header_end].split_inclusive(|b| *b == b'\n') {
         let end = offset + line.len();
-        if line.starts_with(b"Set-Cookie: ") || line.starts_with(b"set-cookie: ") {
-            if !public(offset..offset + 12) || !public(end - 2..end) {
-                return Err(eyre!("unbound response header"));
-            }
-        } else if !public(offset..end) {
+        let header = line
+            .strip_suffix(b"\r\n")
+            .ok_or_else(|| eyre!("invalid response header"))?;
+        if !public(end - 2..end) {
             return Err(eyre!("hidden response framing"));
         }
-        let line = String::from_utf8_lossy(line).to_ascii_lowercase();
-        if let Some(value) = line.strip_prefix("content-length: ") {
-            if length.is_some() {
-                return Err(eyre!("duplicate response length"));
-            }
-            length = Some(value.trim().parse::<usize>()?);
+        if header.is_empty() {
+            break;
         }
-        if let Some(value) = line.strip_prefix("transfer-encoding: ") {
-            if chunked || value.trim() != "chunked" {
+        let colon = header
+            .iter()
+            .position(|&b| b == b':')
+            .ok_or_else(|| eyre!("invalid response header"))?;
+        if !public(offset..offset + colon + 1) {
+            return Err(eyre!("unbound response header"));
+        }
+        let name = http::HeaderName::from_bytes(&header[..colon])?;
+        let value = &header[colon + 1..];
+        for (i, &byte) in value.iter().enumerate() {
+            if !transcript.received_authed().contains(&(offset + colon + 1 + i)) {
+                if name != http::header::SET_COOKIE {
+                    return Err(eyre!("hidden response framing"));
+                }
+            } else if (byte < 0x20 && byte != b'\t') || byte == 0x7f {
+                return Err(eyre!("invalid response header value"));
+            }
+        }
+        if name == http::header::CONTENT_LENGTH {
+            let value = std::str::from_utf8(value)?.trim_matches([' ', '\t']);
+            if length.is_some() || value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(eyre!("invalid or duplicate response length"));
+            }
+            length = Some(value.parse::<usize>()?);
+        }
+        if name == http::header::TRANSFER_ENCODING {
+            let value = std::str::from_utf8(value)?.trim_matches([' ', '\t']);
+            if chunked || !value.eq_ignore_ascii_case("chunked") {
                 return Err(eyre!("unsupported response transfer encoding"));
             }
             chunked = true;
@@ -502,11 +524,14 @@ fn authenticated_text(transcript: &PartialTranscript) -> Result<String> {
             if !public(at..end + 2) {
                 return Err(eyre!("hidden chunk size"));
             }
+            if at == end || !bytes[at..end].iter().all(u8::is_ascii_hexdigit) {
+                return Err(eyre!("invalid chunk size"));
+            }
             let size = usize::from_str_radix(std::str::from_utf8(&bytes[at..end])?, 16)?;
             at = end + 2;
             let end = at
                 .checked_add(size)
-                .filter(|end| end + 2 <= bytes.len())
+                .filter(|&end| end <= bytes.len() - 2)
                 .ok_or_else(|| eyre!("invalid chunk size"))?;
             if bytes.get(end..end + 2) != Some(b"\r\n") || !public(end..end + 2) {
                 return Err(eyre!("hidden chunk boundary"));
@@ -527,18 +552,17 @@ fn authenticated_text(transcript: &PartialTranscript) -> Result<String> {
         }
         bodies.push(header_end..bytes.len());
     }
-    let mut text = String::new();
-    for body in bodies {
-        for range in transcript.received_authed().iter() {
-            let start = range.start.max(body.start);
-            let end = range.end.min(body.end);
-            if start < end {
-                text.push_str(std::str::from_utf8(&bytes[start..end])?);
-                text.push('\0');
-            }
+    // The chunk framing above is authenticated. Only missing payload bytes
+    // separate runs. A UTF-8 code point can itself straddle a chunk boundary.
+    let mut text = Vec::new();
+    for at in bodies.into_iter().flatten() {
+        if transcript.received_authed().contains(&at) {
+            text.push(bytes[at]);
+        } else if text.last() != Some(&0) {
+            text.push(0);
         }
     }
-    Ok(text)
+    Ok(String::from_utf8(text)?)
 }
 pub fn account_id(transcript: &PartialTranscript, game: &str) -> Result<String> {
     let text = authenticated_text(transcript)?;
@@ -605,7 +629,7 @@ pub fn parse_play(transcript: &PartialTranscript, ticket: &Ticket) -> Result<Pla
     let mai = ticket.challenge.game == "maimai";
     let song = if mai {
         single(
-            r#"<div\s+class="basic_block m_5 m_t_17 m_r_60 p_5 p_l_10 f_13 break">[^\x00]{0,500}?</div>\s*</div>\s*([^<>\x00]+)</div>"#,
+            r#"<div\s+class="basic_block m_5 m_t_17 m_r_60 p_5 p_l_10 f_13 break">(?:[^\x00]{0,500}?</div>\s*</div>)?\s*([^<>\x00]+)</div>"#,
             &text,
         )?
     } else {
@@ -646,7 +670,7 @@ pub fn parse_play(transcript: &PartialTranscript, ticket: &Ticket) -> Result<Pla
     };
     let date = if mai {
         single(
-            r#"<span\s+class="v_b">(\d{4}/\d{2}/\d{2} \d{2}:\d{2})</span>"#,
+            r#"<span\s+class="v_b">\s*(\d{4}/\d{2}/\d{2} \d{2}:\d{2})\s*</span>"#,
             &text,
         )?
     } else {
@@ -676,14 +700,14 @@ pub fn parse_play(transcript: &PartialTranscript, ticket: &Ticket) -> Result<Pla
         return Err(eyre!("play does not match challenge"));
     }
     let (achievement, score) = if mai {
-        let raw = single(
-            r#"<div\s+class="playlog_achievement_txt t_r">(\d{1,3})<span\s+class="f_20">\.\d{4}%</span></div>"#,
+        // The page can render a plain percentage or style the fraction separately.
+        // Match one whole element before extracting its two numeric components.
+        let achievement = single(
+            r#"(<div\s+class="playlog_achievement_txt t_r">\s*\d{1,3}\s*<span\s+class="f_20">\s*\.\d{4}%\s*</span>\s*</div>|<div\s+class="playlog_achievement_txt(?: t_r)?">\s*\d{1,3}\.\d{4}%\s*</div>)"#,
             &text,
         )?;
-        let fraction = single(
-            r#"<div\s+class="playlog_achievement_txt t_r">\d{1,3}<span\s+class="f_20">\.(\d{4})%</span></div>"#,
-            &text,
-        )?;
+        let raw = single(r#">\s*(\d{1,3})\s*[<.]"#, &achievement)?;
+        let fraction = single(r"\.(\d{4})%", &achievement)?;
         let value = format!("{raw}.{fraction}");
         if raw.parse::<u32>()? * 10000 + fraction.parse::<u32>()? > 1010000 {
             return Err(eyre!("score out of bounds"));
@@ -701,8 +725,8 @@ pub fn parse_play(transcript: &PartialTranscript, ticket: &Ticket) -> Result<Pla
         (None, Some(raw))
     };
     let dx_score = if mai {
-        let raw = single(r#"<img\s+src="https://maimaidx-eng\.com/maimai-mobile/img/playlog/deluxscore\.png"[^>]*>\s*<div\s+class="white p_r_5 f_15 f_r">([0-9,]+)\s*/\s*[0-9,]+</div>"#, &text)?.replace(',', "");
-        let maximum = single(r#"<img\s+src="https://maimaidx-eng\.com/maimai-mobile/img/playlog/deluxscore\.png"[^>]*>\s*<div\s+class="white p_r_5 f_15 f_r">[0-9,]+\s*/\s*([0-9,]+)</div>"#, &text)?.replace(',', "");
+        let raw = single(r#"<img\s+(?:class="[\w -]+"\s+)?src="https://maimaidx-eng\.com/maimai-mobile/img/playlog/deluxscore\.png"[^<>]*>\s*<div\s+class="white p_r_5 f_15 f_r">\s*([0-9,]+)\s*/\s*[0-9,]+\s*</div>"#, &text)?.replace(',', "");
+        let maximum = single(r#"<img\s+(?:class="[\w -]+"\s+)?src="https://maimaidx-eng\.com/maimai-mobile/img/playlog/deluxscore\.png"[^<>]*>\s*<div\s+class="white p_r_5 f_15 f_r">\s*[0-9,]+\s*/\s*([0-9,]+)\s*</div>"#, &text)?.replace(',', "");
         let value: u32 = raw.parse()?;
         let maximum: u32 = maximum.parse()?;
         if maximum == 0 || maximum > 9_999_999 || value > maximum { return Err(eyre!("DX score out of bounds")); }
@@ -1192,6 +1216,161 @@ mod policy_tests {
             &Subsequence::new((0..chunked.len()).into(), chunked.as_bytes().to_vec()).unwrap(),
         );
         assert_eq!(account_id(&t, "chunithm").unwrap(), "8075509420941");
+    }
+    #[test]
+    fn standard_master_accepts_formatted_fields_across_chunks() {
+        let mut t = ticket();
+        t.challenge.song = "Calamity Fortune".into();
+        t.challenge.chart_type = "STD".into();
+        let body = concat!(
+            r#"<div class="basic_block m_5 m_t_17 m_r_60 p_5 p_l_10 f_13 break">Calamity Fortune</div>"#,
+            r#"<img src="https://maimaidx-eng.com/maimai-mobile/img/diff_master.png">"#,
+            r#"<img src="https://maimaidx-eng.com/maimai-mobile/img/music_standard.png">"#,
+            r#"<span class="v_b"> 2026/12/08 23:34 </span>"#,
+            r#"<div class="playlog_achievement_txt t_r"> 99 <span class="f_20">.7376%</span> </div>"#,
+            r#"<img class="score_icon" src="https://maimaidx-eng.com/maimai-mobile/img/playlog/deluxscore.png" alt="DX">"#,
+            r#"<div class="white p_r_5 f_15 f_r"> 2,458 / 2,781 </div>"#,
+        );
+        let parse = |html: &str| {
+            let wire = chunked_wire(&html.as_bytes().chunks(7).collect::<Vec<_>>());
+            parse_play(&received(&wire, None), &t)
+        };
+        let play = parse(body).unwrap();
+        assert_eq!(play.song, t.challenge.song);
+        assert_eq!(play.achievement.as_deref(), Some("99.7376"));
+        assert_eq!(play.dx_score.as_deref(), Some("2458"));
+        let plain = r#"<div class="playlog_achievement_txt">99.7376%</div>"#;
+        let styled = r#"<div class="playlog_achievement_txt t_r"> 99 <span class="f_20">.7376%</span> </div>"#;
+        let flat = parse(&body.replace(styled, plain)).unwrap();
+        assert_eq!(flat.achievement, play.achievement);
+        assert!(parse(&format!("{body}{plain}")).is_err());
+        assert!(parse(&body.replace("music_standard", "music_dx")).is_err());
+        assert!(parse(&body.replace("2,458", "2,999")).is_err());
+        assert!(parse(&body.replace(" 99 ", " 102 ")).is_err());
+        assert!(parse(&format!("{body}{body}")).is_err());
+    }
+    fn received(wire: &[u8], hidden: Option<usize>) -> PartialTranscript {
+        let mut t = PartialTranscript::new(0, wire.len());
+        let gap = hidden.map_or(wire.len()..wire.len(), |i| i..i + 1);
+        for r in [0..gap.start, gap.end..wire.len()] {
+            if !r.is_empty() {
+                t.union_subsequence(
+                    Direction::Received,
+                    &Subsequence::new(r.clone().into(), wire[r].to_vec()).unwrap(),
+                );
+            }
+        }
+        t
+    }
+    fn chunked_wire(chunks: &[&[u8]]) -> Vec<u8> {
+        let mut wire = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        for chunk in chunks {
+            wire.extend_from_slice(format!("{:x}\r\n", chunk.len()).as_bytes());
+            wire.extend_from_slice(chunk);
+            wire.extend_from_slice(b"\r\n");
+        }
+        wire.extend_from_slice(b"0\r\n\r\n");
+        wire
+    }
+    #[test]
+    fn joins_authenticated_chunks_before_decoding_and_matching() {
+        let mut t = ticket();
+        t.challenge.song = "音楽".into();
+        let body = concat!(
+            r#"<div class="basic_block m_5 m_t_17 m_r_60 p_5 p_l_10 f_13 break"><div><div>14</div></div>音楽</div>"#,
+            r#"<img src="https://maimaidx-eng.com/maimai-mobile/img/diff_master.png">"#,
+            r#"<img src="https://maimaidx-eng.com/maimai-mobile/img/music_dx.png">"#,
+            r#"<span class="v_b">2026/12/08 23:34</span>"#,
+            r#"<div class="playlog_achievement_txt t_r">99<span class="f_20">.7376%</span></div>"#,
+            r#"<img src="https://maimaidx-eng.com/maimai-mobile/img/playlog/deluxscore.png" alt="DX">"#,
+            r#"<div class="white p_r_5 f_15 f_r">2,458 / 2,781</div>"#,
+        );
+        // Split inside a UTF-8 character, achievement and DX score.
+        let song = body.find('音').unwrap() + 1;
+        let achievement = body.find("7376").unwrap() + 2;
+        let dx = body.find("2,458").unwrap() + 3;
+        let b = body.as_bytes();
+        let wire = chunked_wire(&[
+            &b[..song],
+            &b[song..achievement],
+            &b[achievement..dx],
+            &b[dx..],
+        ]);
+        let play = parse_play(&received(&wire, None), &t).unwrap();
+        assert_eq!(play.song, "音楽");
+        assert_eq!(play.achievement.as_deref(), Some("99.7376"));
+        assert_eq!(play.dx_score.as_deref(), Some("2458"));
+        let attr = wire.windows(2).position(|w| w == b"DX").unwrap();
+        assert!(parse_play(&received(&wire, Some(attr)), &t).is_err());
+    }
+    #[test]
+    fn partial_chunked_chunithm_fields_and_rating_keep_private_gaps() {
+        let mut t = ticket();
+        t.challenge.game = "chunithm".into();
+        t.challenge.chart_type = "STD".into();
+        let sparse = |fields: &[&str]| {
+            let html = format!("~{}~", fields.join("~"));
+            let wire = chunked_wire(&html.as_bytes().chunks(5).collect::<Vec<_>>());
+            let mut result = PartialTranscript::new(0, wire.len());
+            let mut start = 0;
+            for i in (0..wire.len()).filter(|&i| wire[i] == b'~').chain(std::iter::once(wire.len())) {
+                if start < i {
+                    let seq = Subsequence::new((start..i).into(), wire[start..i].to_vec()).unwrap();
+                    result.union_subsequence(Direction::Received, &seq);
+                }
+                start = i + 1;
+            }
+            result
+        };
+        let rating = chuni_rating("15", "80");
+        assert_eq!(player_rating(&sparse(&[&rating]), &t).unwrap(), "15.80");
+        let record = sparse(&[
+            r#"<div class="play_musicdata_title">Test &amp; Song</div>"#,
+            r#"src="https://chunithm-net-eng.com/mobile/images/musiclevel_master.png""#,
+            r#"<div class="play_musicdata_score_text">1,007,235</div>"#,
+            r#"<div class="box01 w420"><div class="box_inner01">2026/12/08 23:34</div>"#,
+        ]);
+        assert_eq!(parse_play(&record, &t).unwrap().score.as_deref(), Some("1007235"));
+    }
+    #[test]
+    fn preserves_hidden_payload_gaps_and_rejects_duplicate_fields() {
+        let wire = chunked_wire(&[b"Your Friend Code: 123456", b"x", b"7890123"]);
+        let gap = wire.iter().position(|&b| b == b'x').unwrap();
+        let t = received(&wire, Some(gap));
+        assert!(account_id(&t, "chunithm").is_err());
+        let wire = chunked_wire(&[
+            b"Your Friend Code: 1234567890123",
+            b"x",
+            b"Your Friend Code: 1234",
+            b"567890123",
+        ]);
+        let gap = wire.iter().position(|&b| b == b'x').unwrap();
+        let error = account_id(&received(&wire, Some(gap)), "chunithm").unwrap_err();
+        assert_eq!(error.to_string(), "ambiguous game field");
+    }
+    #[test]
+    fn rejects_hidden_or_invalid_chunk_framing() {
+        let wire = chunked_wire(&[b"a", b"b"]);
+        let header_end = wire.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        for (i, b) in wire.iter().enumerate() {
+            if i < header_end || !matches!(b, b'a' | b'b') {
+                assert!(authenticated_text(&received(&wire, Some(i))).is_err());
+            }
+        }
+        let text = String::from_utf8(wire).unwrap();
+        for invalid in [
+            text.replace("chunked", "chunked\r\nContent-Length:2"),
+            text.replace("chunked", "chunked\r\nTransfer-Encoding:\tchunked"),
+            text.replace("chunked", "chunked\r\nContent-Length : 2"),
+            text.replace("1\r\n", "+1\r\n"),
+            text.replace("1\r\n", "1;foo\r\n"),
+            text.replace("1\r\n", "ffffffffffffffff\r\n"),
+            text.replace("b\r\n", "b\n"),
+            text.replace("0\r\n\r\n", "0\r\nTrailer: data\r\n\r\n"),
+            format!("{text}{text}"),
+        ] {
+            assert!(authenticated_text(&received(invalid.as_bytes(), None)).is_err());
+        }
     }
     #[test]
     fn equality_hash_reuses_blinder_without_revealing_it() {
