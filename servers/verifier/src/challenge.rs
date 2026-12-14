@@ -725,8 +725,16 @@ pub fn parse_play(transcript: &PartialTranscript, ticket: &Ticket) -> Result<Pla
         (None, Some(raw))
     };
     let dx_score = if mai {
-        let raw = single(r#"<img\s+(?:class="[\w -]+"\s+)?src="https://maimaidx-eng\.com/maimai-mobile/img/playlog/deluxscore\.png"[^<>]*>\s*<div\s+class="white p_r_5 f_15 f_r">\s*([0-9,]+)\s*/\s*[0-9,]+\s*</div>"#, &text)?.replace(',', "");
-        let maximum = single(r#"<img\s+(?:class="[\w -]+"\s+)?src="https://maimaidx-eng\.com/maimai-mobile/img/playlog/deluxscore\.png"[^<>]*>\s*<div\s+class="white p_r_5 f_15 f_r">\s*[0-9,]+\s*/\s*([0-9,]+)\s*</div>"#, &text)?.replace(',', "");
+        // New personal bests have one optional SEGA badge between the label and score.
+        // Match the pair together so the numerator and limit come from the same field.
+        let pair = single(concat!(
+            r#"<img\s+(?:class="[\w -]+"\s+)?src="https://maimaidx-eng\.com/maimai-mobile/img/playlog/deluxscore\.png"[^<>]*>\s*"#,
+            r#"(?:<img\s+src="https://maimaidx-eng\.com/maimai-mobile/img/playlog/newrecord\.png"(?:\s+class="[a-zA-Z0-9_ -]+")?\s*/?>\s*)?"#,
+            r#"<div\s+class="white p_r_5 f_15 f_r">\s*([0-9,]+\s*/\s*[0-9,]+)\s*</div>"#,
+        ), &text)?;
+        let (raw, maximum) = pair.split_once('/').ok_or_else(|| eyre!("missing DX score"))?;
+        let raw = raw.trim().replace(',', "");
+        let maximum = maximum.trim().replace(',', "");
         let value: u32 = raw.parse()?;
         let maximum: u32 = maximum.parse()?;
         if maximum == 0 || maximum > 9_999_999 || value > maximum { return Err(eyre!("DX score out of bounds")); }
@@ -1239,6 +1247,17 @@ mod policy_tests {
         assert_eq!(play.song, t.challenge.song);
         assert_eq!(play.achievement.as_deref(), Some("99.7376"));
         assert_eq!(play.dx_score.as_deref(), Some("2458"));
+        let badge = r#"<img src="https://maimaidx-eng.com/maimai-mobile/img/playlog/newrecord.png" class="f_r p_r_5">"#;
+        let score = r#"<div class="white p_r_5 f_15 f_r">"#;
+        let marked = body.replace(score, &format!("{badge}\n{score}"));
+        assert_eq!(parse(&marked).unwrap().dx_score, play.dx_score);
+        assert!(parse(&marked.replace("newrecord.png", "unrelated.png")).is_err());
+        assert!(parse(&marked.replace(badge, &badge.repeat(2))).is_err());
+        assert!(parse(&marked.replace("2,458", "2,999")).is_err());
+        let badge_offset = marked.find("newrecord.png").unwrap();
+        let wire = chunked_wire(&[marked.as_bytes()]);
+        let start = wire.windows(marked.len()).position(|w| w == marked.as_bytes()).unwrap();
+        assert!(parse_play(&received(&wire, Some(start + badge_offset)), &t).is_err());
         let plain = r#"<div class="playlog_achievement_txt">99.7376%</div>"#;
         let styled = r#"<div class="playlog_achievement_txt t_r"> 99 <span class="f_20">.7376%</span> </div>"#;
         let flat = parse(&body.replace(styled, plain)).unwrap();
