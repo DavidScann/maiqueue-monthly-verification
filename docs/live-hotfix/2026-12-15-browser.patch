@@ -14,6 +14,49 @@ diff -ruN '--exclude=node_modules' '--exclude=dist' diagnostics.js4ayoe0/package
        <button id="retry-load" hidden>retry loading the verifier</button>
        <button id="cancel" class="secondary" hidden>
          clear login and leave
+diff -ruN '--exclude=node_modules' '--exclude=dist' diagnostics.js4ayoe0/packages/browser/src/auto-record.test.ts session-hotfix.1811/packages/browser/src/auto-record.test.ts
+--- diagnostics.js4ayoe0/packages/browser/src/auto-record.test.ts	2026-12-14 00:48:22.928061436 +0700
++++ session-hotfix.1811/packages/browser/src/auto-record.test.ts	2026-12-15 01:00:05.482968285 +0700
+@@ -250,3 +250,24 @@
+       expect(output).not.toContain(value);
+   });
+ });
++
++describe("request budget", () => {
++  const chuni = {
++    game: "chunithm" as const, song: "Test Song", difficulty: "MASTER", chartType: "STD", tier: "MASTER" as const,
++    startsAt: "2026-12-01T00:00:00+09:00", endsAt: "2027-01-01T00:00:00+09:00",
++  };
++  const entry = (idx: string, level: string, date: string) =>
++    `<div class="frame02 w400"><div class="play_musicdata_title">Test Song</div>` +
++    `<img src="https://chunithm-net-eng.com/mobile/images/musiclevel_${level}.png"><span>${date}</span>` +
++    `<form action="https://chunithm-net-eng.com/mobile/record/playlog/sendPlaylogDetail/" method="post">` +
++    `<input name="idx" value="${idx}"><input name="token" value="t"></form></div>`;
++  it("opens only list entries that can match the chart and month", async () => {
++    const page = { status: 200, url: "https://chunithm-net-eng.com/mobile/record/playlog/", html:
++      entry("1", "expert", "2026/12/10 20:00") + entry("2", "master", "2026/11/30 20:00") +
++      entry("3", "master", "2026/12/10 20:00") + `<div class="frame02 w400"><div>Test Song 2026/12/11 20:00</div>` +
++      `<form action="https://chunithm-net-eng.com/mobile/record/playlog/sendPlaylogDetail/" method="post"><input name="idx" value="4"><input name="token" value="t"></form></div>` };
++    const ids = recordCandidates(page, chuni).map((c) => c.fields.idx);
++    // Wrong difficulty and last month are skipped. An entry without list markup stays.
++    expect(ids).toEqual(["3", "4"]);
++  });
++});
+diff -ruN '--exclude=node_modules' '--exclude=dist' diagnostics.js4ayoe0/packages/browser/src/diagnostics.test.ts session-hotfix.1811/packages/browser/src/diagnostics.test.ts
+--- diagnostics.js4ayoe0/packages/browser/src/diagnostics.test.ts	2026-12-14 16:12:39.557458367 +0700
++++ session-hotfix.1811/packages/browser/src/diagnostics.test.ts	2026-12-15 01:00:05.478602675 +0700
+@@ -71,8 +71,9 @@
+ 
+ it('captures a new failure on restore, while ordinary exclusions and missing history stay quiet', async () => {
+   const report = vi.fn();
+-  const pages = [good.replace('Fixture song','Wrong'), good.replace('master','expert'),
+-    good.replace('2026/12','2026/10'), good, good + title];
++  // The winner is opened first, so restoring it needs a fresh request.
++  const pages = [good, good.replace('Fixture song','Wrong'), good.replace('master','expert'),
++    good.replace('2026/12','2026/10'), good + title];
+   await expect(findBestPlay({challenge, page: list(4), now, report,
+     fetchDetail: async () => detail(pages.shift()!)})).rejects.toThrow('changed');
+   await expect(findBestPlay({challenge, page: list(0), now, report,
 diff -ruN '--exclude=node_modules' '--exclude=dist' diagnostics.js4ayoe0/packages/browser/src/failure-report.test.ts session-hotfix.1811/packages/browser/src/failure-report.test.ts
 --- diagnostics.js4ayoe0/packages/browser/src/failure-report.test.ts	1970-01-01 08:00:00.000000000 +0800
 +++ session-hotfix.1811/packages/browser/src/failure-report.test.ts	2026-12-15 00:32:19.482665431 +0700
@@ -209,6 +252,19 @@ diff -ruN '--exclude=node_modules' '--exclude=dist' diagnostics.js4ayoe0/package
 +    }
 +  })().catch(() => {});
 +}
+diff -ruN '--exclude=node_modules' '--exclude=dist' diagnostics.js4ayoe0/packages/browser/src/maimai-chart.test.ts session-hotfix.1811/packages/browser/src/maimai-chart.test.ts
+--- diagnostics.js4ayoe0/packages/browser/src/maimai-chart.test.ts	2026-12-14 00:48:22.928507056 +0700
++++ session-hotfix.1811/packages/browser/src/maimai-chart.test.ts	2026-12-15 01:00:05.478178813 +0700
+@@ -30,7 +30,8 @@
+   const best = await findBestPlay({ challenge, now, page, fetchDetail, onEvent: e => events.push(e.reason || e.kind) });
+   expect(events).toEqual(['checking', 'eligible', 'restoring', 'selected']);
+   expect(best).toMatchObject({ raw: 997376, dxScore: 2458, checked: 1 });
+-  expect(fetchDetail).toHaveBeenCalledTimes(2);
++  // The winner was the last play opened, so SEGA is not asked for it again.
++  expect(fetchDetail).toHaveBeenCalledTimes(1);
+ });
+ 
+ it('rejects a matching secondary chart or a conflict in the header', () => {
 diff -ruN '--exclude=node_modules' '--exclude=dist' diagnostics.js4ayoe0/packages/browser/src/main.test.ts session-hotfix.1811/packages/browser/src/main.test.ts
 --- diagnostics.js4ayoe0/packages/browser/src/main.test.ts	2026-12-14 00:48:22.928566816 +0700
 +++ session-hotfix.1811/packages/browser/src/main.test.ts	2026-12-15 00:12:52.414272419 +0700
@@ -509,7 +565,7 @@ diff -ruN '--exclude=node_modules' '--exclude=dist' diagnostics.js4ayoe0/package
    account: "account", rating: "rating", record: "score",
 diff -ruN '--exclude=node_modules' '--exclude=dist' diagnostics.js4ayoe0/packages/browser/src/prover.worker.ts session-hotfix.1811/packages/browser/src/prover.worker.ts
 --- diagnostics.js4ayoe0/packages/browser/src/prover.worker.ts	2026-12-14 15:43:59.212541503 +0700
-+++ session-hotfix.1811/packages/browser/src/prover.worker.ts	2026-12-15 00:34:42.072539031 +0700
++++ session-hotfix.1811/packages/browser/src/prover.worker.ts	2026-12-15 00:59:44.087730763 +0700
 @@ -33,6 +33,7 @@
  const UA =
    'Mozilla/5.0 (Linux; Android 14; Pixel 8 Build/UQ1A.240205.004) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.6478.122 Mobile Safari/537.36';
@@ -518,7 +574,7 @@ diff -ruN '--exclude=node_modules' '--exclude=dist' diagnostics.js4ayoe0/package
  let selectedError: Error | undefined;
  let reportDiagnostic: ReportDiagnostic | undefined;
  function reportFailure(stage: 'proof' | 'preflight', error: unknown) {
-@@ -43,7 +44,92 @@
+@@ -43,7 +44,102 @@
  async function relay(host: string) {
    return socket(websocketUrl(origin, '/browser-relay'), { ticket, host });
  }
@@ -549,6 +605,12 @@ diff -ruN '--exclude=node_modules' '--exclude=dist' diagnostics.js4ayoe0/package
 +// restart the proofs, within the per-ticket proof budget.
 +const MAX_REAUTHS = 8;
 +const MAX_PROOF_RESTARTS = 3;
++// SEGA rate-limits the shared egress address. Never retry back to back:
++// wait 2, 4, 8… seconds (capped at 20) before each extra sign-in or restart.
++const backoff = (attempt: number) =>
++  new Promise(resolve => setTimeout(resolve, Math.min(20_000, 2_000 * 2 ** Math.max(0, attempt - 1))));
++// When the session answered normally moments ago, skip a separate check.
++let lastGamePage = 0;
 +let reauths = 0;
 +let segaError = '';
 +// SEGA's error page prints its own numeric code. It identifies the cause
@@ -573,6 +635,7 @@ diff -ruN '--exclude=node_modules' '--exclude=dist' diagnostics.js4ayoe0/package
 +async function reauthenticate() {
 +  if (reauths >= MAX_REAUTHS) throw displacedError();
 +  reauths++;
++  if (reauths > 1) await backoff(reauths - 1);
 +  // Keep only the SEGA ID cookies. Stale game-site cookies lead back to /error/.
 +  const fresh = new CookieJar();
 +  for (const cookie of await jar.getCookies(AUTH_ORIGIN + '/common_auth/'))
@@ -606,13 +669,16 @@ diff -ruN '--exclude=node_modules' '--exclude=dist' diagnostics.js4ayoe0/package
 +      throw displacedError();
 +    }
 +  }
++  if (page.status === 200 && !displaced(page.url) && new URL(page.url).hostname === GAMES[game].host &&
++      !/id="sidForm"/.test(page.html))
++    lastGamePage = Date.now();
 +  return page;
 +}
 +async function requestOnce(
    url: string,
    method = 'GET',
    body?: string,
-@@ -67,8 +153,8 @@
+@@ -67,8 +163,8 @@
        } finally {
          await io.close();
        }
@@ -623,7 +689,7 @@ diff -ruN '--exclude=node_modules' '--exclude=dist' diagnostics.js4ayoe0/package
      }
      for (const [name, value] of response.headers as [string, string][])
        if (name === 'set-cookie') await jar.setCookie(value, url);
-@@ -97,7 +183,7 @@
+@@ -97,7 +193,7 @@
      current = url;
      return { url, status: response.status, html: response.body };
    }
@@ -632,18 +698,19 @@ diff -ruN '--exclude=node_modules' '--exclude=dist' diagnostics.js4ayoe0/package
  }
  async function init(token: string, verifier: string, progress: LoadProgress, diagnostics?: ReportDiagnostic) {
    if (!self.crossOriginIsolated)
-@@ -107,7 +193,10 @@
+@@ -107,7 +203,11 @@
    ticket = token;
    origin = verifier;
    selectedError = undefined;
 +  lastSelection = null;
 +  segaError = '';
++  lastGamePage = 0;
    jar = new CookieJar();
 +  reauths = 0;
    blinder = crypto.getRandomValues(new Uint8Array(16));
    const response = await fetch(new URL('/challenge/ticket', origin), {
      method: 'POST',
-@@ -140,7 +229,8 @@
+@@ -140,7 +240,8 @@
      new URL(url).pathname !== '/common_auth/login/sid'
    )
      throw Error('Unsupported login form');
@@ -653,7 +720,7 @@ diff -ruN '--exclude=node_modules' '--exclude=dist' diagnostics.js4ayoe0/package
  }
  async function records() {
    return request(`https://${GAMES[game].host}${GAMES[game].records}`);
-@@ -158,6 +248,7 @@
+@@ -158,6 +259,7 @@
      )
    )
      throw Error('Unsupported play selection');
@@ -661,7 +728,7 @@ diff -ruN '--exclude=node_modules' '--exclude=dist' diagnostics.js4ayoe0/package
    const page = await (method === 'POST'
      ? request(url, 'POST', new URLSearchParams(fields).toString())
      : request(new URL(url).href));
-@@ -172,6 +263,17 @@
+@@ -172,6 +274,17 @@
    }
    return page;
  }
@@ -679,7 +746,7 @@ diff -ruN '--exclude=node_modules' '--exclude=dist' diagnostics.js4ayoe0/package
  async function proveOne(
    url: string,
    role: ProofRole,
-@@ -242,11 +344,11 @@
+@@ -242,11 +355,11 @@
          progress({ role, phase: 'failed', reason });
          reject(Error('Verification interrupted'));
        }
@@ -695,7 +762,7 @@ diff -ruN '--exclude=node_modules' '--exclude=dist' diagnostics.js4ayoe0/package
        control.onmessage = (e) => {
          if (settled) return;
          try {
-@@ -285,7 +387,8 @@
+@@ -285,7 +398,8 @@
      await prover.setup(io);
      clearInterval(update);
      report("request");
@@ -705,7 +772,7 @@ diff -ruN '--exclude=node_modules' '--exclude=dist' diagnostics.js4ayoe0/package
      let response: any;
      try {
        response = await prover.send_request(server, {
-@@ -306,8 +409,14 @@
+@@ -306,8 +420,14 @@
      // No additional transcript bytes are revealed for this availability check.
      if ([301, 302, 303, 307, 308].includes(response.status)) {
        const location = (response.headers as [string, number[]][]).find(([name]) => name.toLowerCase() === 'location')?.[1];
@@ -722,7 +789,7 @@ diff -ruN '--exclude=node_modules' '--exclude=dist' diagnostics.js4ayoe0/package
      }
      if (response.status !== 200)
        requireAvailable({ url, status: response.status, html: new TextDecoder().decode(recv) });
-@@ -339,7 +448,7 @@
+@@ -339,7 +459,7 @@
      report("complete");
    } catch (error) {
      reportFailure('proof', error);
@@ -731,7 +798,7 @@ diff -ruN '--exclude=node_modules' '--exclude=dist' diagnostics.js4ayoe0/package
      throw error;
    } finally {
      settled = true;
-@@ -356,13 +465,34 @@
+@@ -356,13 +476,36 @@
    if (u.host !== cfg.host || !/\/record\/playlogDetail\/$/.test(u.pathname))
      throw Error('Select a game play first');
    if (selectedError) throw selectedError;
@@ -744,7 +811,8 @@ diff -ruN '--exclude=node_modules' '--exclude=dist' diagnostics.js4ayoe0/package
 -    privateHeader = '';
 +  for (let attempt = 0; ; attempt++) {
 +    // Re-establish a displaced session before all three proofs share its cookies.
-+    await request(`https://${cfg.host}${cfg.home}home/`);
++    // Skip the extra request when SEGA served a game page in the last minute.
++    if (Date.now() - lastGamePage > 60_000) await request(`https://${cfg.host}${cfg.home}home/`);
 +    privateHeader = canonicalCookies(await jar.getCookieString(url), game);
 +    try {
 +      await proveOne(`https://${cfg.host}${cfg.account}`, 'account', progress);
@@ -756,6 +824,7 @@ diff -ruN '--exclude=node_modules' '--exclude=dist' diagnostics.js4ayoe0/package
 +      // in, reopen the selected play and start again from the account proof.
 +      progress({ role: 'account', phase: 'connecting' });
 +      if (attempt >= MAX_PROOF_RESTARTS || !isDisplaced(error)) throw error;
++      await backoff(attempt + 1);
 +      await reauthenticate();
 +      if (lastSelection) {
 +        const fields = { ...lastSelection.fields };
@@ -773,12 +842,13 @@ diff -ruN '--exclude=node_modules' '--exclude=dist' diagnostics.js4ayoe0/package
    }
  }
  async function eligibility() {
-@@ -379,6 +509,8 @@
+@@ -379,6 +522,9 @@
  function clear() {
    reportDiagnostic = undefined;
    selectedError = undefined;
 +  lastSelection = null;
 +  segaError = '';
++  lastGamePage = 0;
    jar = new CookieJar();
    ticket = '';
    expiresAt = 0;
@@ -893,3 +963,83 @@ diff -ruN '--exclude=node_modules' '--exclude=dist' diagnostics.js4ayoe0/package
        finish();
      };
      ws.onclose = finish;
+diff -ruN '--exclude=node_modules' '--exclude=dist' diagnostics.js4ayoe0/packages/plugins/src/auto-record.ts session-hotfix.1811/packages/plugins/src/auto-record.ts
+--- diagnostics.js4ayoe0/packages/plugins/src/auto-record.ts	2026-12-14 15:43:59.184291278 +0700
++++ session-hotfix.1811/packages/plugins/src/auto-record.ts	2026-12-15 01:00:43.495789673 +0700
+@@ -85,6 +85,35 @@
+   return url;
+ }
+ const clean = (text: string) => text.replace(/\s+/g, " ").trim();
++function listShowsIneligible(block: Element, challenge: AutoChallenge): boolean {
++  const mai = challenge.game === "maimai";
++  const sources = [...block.querySelectorAll("img")].map((img) => img.getAttribute("src") ?? "");
++  const one = (pattern: RegExp) => {
++    const found = new Set(sources.map((src) => pattern.exec(src)?.[1]).filter(Boolean));
++    return found.size === 1 ? [...found][0]! : null;
++  };
++  const difficulty = one(mai
++    ? /\/diff_(basic|advanced|expert|master|remaster)\.png$/
++    : /\/musiclevel_(basic|advanced|expert|master|ultima|worldsend)\.png$/);
++  if (difficulty && (difficulty === "remaster" ? "Re:MASTER" : difficulty.toUpperCase()) !== challenge.difficulty)
++    return true;
++  if (mai) {
++    const kind = one(/\/music_(dx|standard)\.png$/);
++    if (kind && (kind === "dx" ? "DX" : "STD") !== challenge.chartType) return true;
++  }
++  // textContent runs adjacent elements together ("Song2026/12/01"), which
++  // would hide the date from the word-bounded time pattern.
++  const words: string[] = [];
++  const walk = (node: Node) => {
++    if (node.nodeType === 3) words.push(node.textContent ?? "");
++    else node.childNodes.forEach(walk);
++  };
++  walk(block);
++  const playedAt = sourceTime(words.join(" "));
++  const starts = Date.parse(challenge.startsAt), ends = Date.parse(challenge.endsAt);
++  return typeof playedAt === "number" && Number.isFinite(starts) && Number.isFinite(ends) &&
++    (playedAt < starts || playedAt >= ends);
++}
+ export function recordCandidates(
+   page: PrivatePage,
+   challenge: AutoChallenge,
+@@ -113,6 +142,10 @@
+     }
+     if (!clean(block.textContent || "").includes(clean(challenge.song)))
+       continue;
++    // Each detail costs SEGA requests, and SEGA rate-limits shared egress.
++    // Skip plays the list itself shows as the wrong chart or month. Keep any
++    // entry whose list markup is unclear; the detail check stays authoritative.
++    if (listShowsIneligible(block, challenge)) continue;
+     const fields: Record<string, string> = {};
+     for (const input of form.querySelectorAll<HTMLInputElement>(
+       "input[name]",
+@@ -284,6 +317,7 @@
+   const candidates = recordCandidates(options.page, options.challenge, options.report),
+     now = options.now ?? Date.now();
+   let bestCandidate: RecordCandidate | null = null;
++  let lastCandidate: RecordCandidate | null = null, lastPage: PrivatePage | null = null;
+   let best: ReturnType<typeof eligiblePlay> = null,
+     checked = 0,
+     unavailable = 0;
+@@ -310,6 +344,8 @@
+       continue;
+     }
+     requireAvailable(page);
++    lastCandidate = candidate;
++    lastPage = page;
+     const play = eligiblePlay(page, options.challenge, now, (reason) =>
+       options.onEvent?.({
+         kind: "skipped",
+@@ -350,7 +386,11 @@
+     index: checked,
+     total: candidates.length,
+   });
+-  const restoredPage = await options.fetchDetail(bestCandidate!);
++  // If the winner was the last play opened, SEGA's session already shows it.
++  // Reuse that page instead of spending two more requests.
++  const restoredPage = lastCandidate === bestCandidate && lastPage
++    ? lastPage
++    : await options.fetchDetail(bestCandidate!);
+   requireAvailable(restoredPage);
+   const restored = eligiblePlay(
+     restoredPage,
