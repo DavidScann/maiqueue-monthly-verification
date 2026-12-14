@@ -3,29 +3,6 @@ use super::*;
 use serde_json::json;
 use tokio::net::TcpListener;
 
-const CHUNI_PATHS: [&str; 3] = [
-    "/mobile/index.php/friend/search/",
-    "/mobile/home/",
-    "/mobile/record/playlogDetail/",
-];
-const CHUNI_FIELDS: [&str; 3] = [
-    "Your Friend Code： 1234567890123",
-    concat!(
-        r#"<div class="player_rating_num_block">"#,
-        r#"<img src="https://chunithm-net-eng.com/mobile/images/rating/rating_silver_01.png">"#,
-        r#"<img src="https://chunithm-net-eng.com/mobile/images/rating/rating_silver_05.png">"#,
-        r#"<div class="player_rating_comma"><img src="https://chunithm-net-eng.com/mobile/images/rating/rating_silver_comma.png"></div>"#,
-        r#"<img src="https://chunithm-net-eng.com/mobile/images/rating/rating_silver_09.png">"#,
-        r#"<img src="https://chunithm-net-eng.com/mobile/images/rating/rating_silver_08.png"></div>"#
-    ),
-    concat!(
-        r#"<div class="play_musicdata_title">Synthetic song</div>"#,
-        r#"<img src="https://chunithm-net-eng.com/mobile/images/musiclevel_master.png">"#,
-        r#"<div class="play_musicdata_score_text">1,007,235</div>"#,
-        r#"<div class="box01 w420"><div class="box_inner01">2022/01/21 23:09</div></div>"#
-    ),
-];
-
 fn check_request(
     bytes: &[u8],
     path: &str,
@@ -83,17 +60,8 @@ async fn browser_peer() {
             Fixture::new(i..i + 1, RequestShape::Mobile),
         ),
         "chunithm" => {
-            // Keep the full synthetic friend list. The longest GET on this
-            // fixture host leaves exactly 32 bytes of headroom.
-            let cookie = format!("friendCodeList={}; {COOKIE}", "x".repeat(181));
-            let f = Fixture::for_game(
-                i..i + 1,
-                RequestShape::Mobile,
-                &CHUNI_PATHS,
-                &CHUNI_FIELDS,
-                &cookie,
-                "235",
-            );
+            let (f, cookie) = Fixture::chunithm(i..i + 1, RequestShape::Mobile);
+            // The longest GET on this fixture host leaves 32 bytes of headroom.
             assert_eq!(f.sent.len(), [480, 461, 477][i]);
             (CHUNI_PATHS[i], cookie, 512, f)
         }

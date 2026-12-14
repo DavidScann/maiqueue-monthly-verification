@@ -179,7 +179,16 @@ async fn managed_verifier_refuses_proxy_and_oversized_commitments_before_setup()
             .max_recv_records_online(3)
             .max_recv_data_online(0)
     };
-    let attempts: [(TlsCommitConfig, usize, &str); 8] = [
+    let attempts: [(TlsCommitConfig, usize, &str); 9] = [
+        (
+            compact()
+                .network(tlsn::config::tls_commit::mpc::NetworkSetting::CompactV3)
+                .build()
+                .unwrap()
+                .into(),
+            512,
+            "Unsupported challenge MPC parameters",
+        ),
         (
             ProxyTlsConfig::builder()
                 .server_name("localhost".try_into().unwrap())

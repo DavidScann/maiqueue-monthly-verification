@@ -28,6 +28,7 @@ jobs:
         run: |
           npm run build:deps
           npm test
+          node --test scripts/setup-stream-sizes.test.mjs
           npm run typecheck
       - name: Rust toolchains
         run: |

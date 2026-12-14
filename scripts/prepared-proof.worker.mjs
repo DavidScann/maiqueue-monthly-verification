@@ -8,20 +8,26 @@ import { MOBILE_AGENT } from '../packages/browser/src/proof-size';
 
 const start = performance.now();
 const profile = __FIXTURE_PROFILE__;
+const serial = __FIXTURE_SERIAL__;
 const report = (event, details) =>
-  postMessage({ event, profile, ms: Math.round(performance.now() - start), ...details });
+  postMessage({ event, profile, serial, ms: Math.round(performance.now() - start), ...details });
 const connect = (path) => socket('ws://' + location.host + path);
 const get = (path) => fetch(path).then((r) => r.arrayBuffer());
 async function run() {
+  // Restrict both the MPZ executor and Rayon in this synthetic worker only.
+  if (__FIXTURE_SINGLE_CORE__) Object.defineProperty(self.navigator, 'hardwareConcurrency', { value: 1 });
+  const cores = self.navigator.hardwareConcurrency;
+  const rayon = __FIXTURE_SINGLE_CORE__ ? 1 : 2;
+  report('workers', { cores, rayon });
   const instance = await init({ module_or_path: await get('/module.wasm') });
-  await initialize({ level: 'Off' }, 2);
+  await initialize({ level: 'Off' }, rayon);
+  report('initialized', { memory: instance.memory.buffer.byteLength });
   if (!supports_compact_mpc_v2()) throw Error('Rebuild the browser prover');
   const ca = [...new Uint8Array(await get('/ca.der'))];
   const roles = ['account', 'rating', 'record'];
   const game = self.name;
   if (!['maimai', 'chunithm'].includes(game)) throw Error('Unknown game');
-  const sessions = [];
-  for (const role of roles) {
+  async function prepare(role) {
     const prover = new Prover({
       mode: 'Mpc',
       server_name: 'test-server.io',
@@ -36,10 +42,12 @@ async function run() {
     });
     const io = await connect('/peer/' + role);
     await prover.setup(io);
-    sessions.push({ role, prover, io });
     report('prepared', { role, sent: io.sentBytes, memory: instance.memory.buffer.byteLength });
+    return { prover, io };
   }
-  // The local harness issues a fresh session ID only after setup has finished.
+  // Serial runs include all setup inside the timer and only hold one prover.
+  const sessions = new Map();
+  if (!serial) for (const role of roles) sessions.set(role, await prepare(role));
   const { session, cookie, paths } = await fetch('/begin', { method: 'POST' }).then((r) => r.json());
   if (canonicalCookies(cookie, game) !== cookie) throw Error('Unexpected proof cookie');
   const blinder = crypto.getRandomValues(new Uint8Array(16));
@@ -48,7 +56,9 @@ async function run() {
     await crypto.subtle.digest('SHA-256', new Uint8Array([...bytes(cookie), ...blinder])),
   );
   const binding = Array.from(digest, (b) => b.toString(16).padStart(2, '0')).join('');
-  for (const { role, prover, io } of sessions) {
+  for (const role of roles) {
+    const { prover, io } = serial ? await prepare(role) : sessions.get(role);
+    sessions.delete(role);
     const server = proofTlsRelay(await connect('/origin/' + role));
     const headers = {
       Host: 'test-server.io',
@@ -65,11 +75,13 @@ async function run() {
     });
     await server.close();
     if (response.status !== 200) throw Error('fixture failed');
+    report('received', { role, memory: instance.memory.buffer.byteLength });
     const { sent, recv } = prover.transcript();
     const page = proofResponse(Uint8Array.from(recv));
     const { reveal, commit } = bindingPlan(Uint8Array.from(sent), page);
     reveal.recv.push(...proofFields(page, game, role));
     const proof = await prover.reveal_with_blinder(reveal, commit, blinder);
+    report('revealed', { role, memory: instance.memory.buffer.byteLength });
     if (proof.sent.length !== 1) throw Error('missing binding');
     // Wait for the independent native verifier before starting another proof.
     const accepted = await fetch('/check/' + role, { method: 'POST', body: binding });
