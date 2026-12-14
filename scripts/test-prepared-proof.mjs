@@ -17,6 +17,7 @@ import { WebSocketServer } from 'ws';
 const slow = process.argv.includes('--slow');
 const sizes = process.argv.includes('--sizes');
 const zstd = process.argv.includes('--zstd');
+const profile = process.argv.includes('--v3') ? 'CompactV3' : 'CompactV2';
 const game = process.argv.includes('--chunithm') ? 'chunithm' : 'maimai';
 const roles = ['account', 'rating', 'record'];
 const root = resolve(import.meta.dirname, '..');
@@ -26,6 +27,7 @@ const wasm = 'packages/browser/public/tlsn-wasm/' + version + '/';
 const worker = await build({
   entryPoints: [resolve(import.meta.dirname, 'prepared-proof.worker.mjs')],
   bundle: true,
+  define: { __FIXTURE_PROFILE__: JSON.stringify(profile) },
   external: ['/tlsn_wasm.js'],
   format: 'esm',
   write: false,
@@ -84,7 +86,7 @@ const children = [],
   peers = {},
   results = {},
   routes = new Map();
-const report = (data) => console.log(JSON.stringify(data));
+const report = (data) => console.log(JSON.stringify({ ...data, profile }));
 
 // Synthetic loopback peer only. Count bytes by mux stream across arbitrary
 // WebSocket boundaries. Keep only the 14-byte frame header and byte counts.
@@ -160,7 +162,12 @@ async function startPeer(role, i) {
     ['tests::mpc_upload::browser::browser_peer', '--ignored', '--exact', '--nocapture'],
     {
       cwd: root,
-      env: { ...process.env, TLSN_FIXTURE_ROLE: String(i), TLSN_FIXTURE_GAME: game },
+      env: {
+        ...process.env,
+        TLSN_FIXTURE_ROLE: String(i),
+        TLSN_FIXTURE_GAME: game,
+        TLSN_FIXTURE_PROFILE: profile,
+      },
       stdio: ['ignore', 'pipe', 'inherit'],
     },
   );

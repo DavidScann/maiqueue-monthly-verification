@@ -1,5 +1,6 @@
 //! Computes some hashes of the PRF locally.
 
+#[cfg(feature = "experimental-mpc-v3")]
 mod folded;
 mod schedule;
 use std::collections::VecDeque;
@@ -275,6 +276,7 @@ impl PrfFunction {
 enum InnerInput {
     Digest(Array<U8, 32>),
     Expanded(schedule::Schedule),
+    #[cfg(feature = "experimental-mpc-v3")]
     Folded(schedule::Schedule),
 }
 
@@ -289,14 +291,20 @@ impl InnerInput {
                 let input = vm.alloc().map_err(PrfError::vm)?;
                 Ok((Self::Digest(input), hmac_sha256(vm, outer.clone(), input)?))
             }
-            NetworkMode::PublicSchedule | NetworkMode::FoldedSchedule => {
+            NetworkMode::PublicSchedule => {
                 let input = vm.alloc().map_err(PrfError::vm)?;
-                let (kind, circuit) = if matches!(network, NetworkMode::FoldedSchedule) {
-                    (Self::Folded(input), folded::CIRCUIT.clone())
-                } else {
-                    (Self::Expanded(input), schedule::circuit())
-                };
-                Ok((kind, schedule::outer(vm, outer, input, circuit)?))
+                Ok((
+                    Self::Expanded(input),
+                    schedule::outer(vm, outer, input, schedule::circuit())?,
+                ))
+            }
+            #[cfg(feature = "experimental-mpc-v3")]
+            NetworkMode::FoldedSchedule => {
+                let input = vm.alloc().map_err(PrfError::vm)?;
+                Ok((
+                    Self::Folded(input),
+                    schedule::outer(vm, outer, input, folded::CIRCUIT.clone())?,
+                ))
             }
             NetworkMode::Normal => Err(PrfError::config("expected a reduced PRF mode")),
         }
@@ -318,14 +326,17 @@ fn assign_inner_local(
             vm.assign(input, digest).map_err(PrfError::vm)?;
             vm.commit(input).map_err(PrfError::vm)?;
         }
-        InnerInput::Expanded(input) | InnerInput::Folded(input) => {
-            let words = if matches!(inner_local, InnerInput::Folded(_)) {
-                folded::expand(digest)
-            } else {
-                schedule::expand(digest)
-            };
+        InnerInput::Expanded(input) => {
             vm.mark_public(input).map_err(PrfError::vm)?;
-            vm.assign(input, words).map_err(PrfError::vm)?;
+            vm.assign(input, schedule::expand(digest))
+                .map_err(PrfError::vm)?;
+            vm.commit(input).map_err(PrfError::vm)?;
+        }
+        #[cfg(feature = "experimental-mpc-v3")]
+        InnerInput::Folded(input) => {
+            vm.mark_public(input).map_err(PrfError::vm)?;
+            vm.assign(input, folded::expand(digest))
+                .map_err(PrfError::vm)?;
             vm.commit(input).map_err(PrfError::vm)?;
         }
     }

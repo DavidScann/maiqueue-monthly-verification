@@ -16,6 +16,7 @@ crate-type = ["cdylib", "rlib"]
 
 [features]
 default = ["tlsn-sdk-core/default"]
+experimental-mpc-v3 = ["tlsn-sdk-core/experimental-mpc-v3"]
 browser-prover = ["tracing/release_max_level_off"]
 no-bundler = ["web-spawn/no-bundler"]
 

@@ -65,6 +65,9 @@ pub struct Config {
     pub(crate) prf: NetworkMode,
     /// Only precompute powers needed for the negotiated online limits.
     pub(crate) bounded_ghash: bool,
+    #[cfg(feature = "experimental-mpc-v3")]
+    /// Share the invariant portion of outbound AES counter blocks.
+    pub(crate) short_writes: bool,
 }
 
 impl Config {
@@ -87,6 +90,7 @@ impl ConfigBuilder {
         self
     }
 
+    #[cfg(feature = "experimental-mpc-v3")]
     /// Fold the public SHA-256 round constants into the reduced-mode schedule.
     pub fn folded_schedule(&mut self) -> &mut Self {
         self.prf = Some(NetworkMode::FoldedSchedule);
@@ -127,6 +131,11 @@ impl ConfigBuilder {
 
         Ok(Config {
             bounded_ghash: self.bounded_ghash.unwrap_or(false),
+            // A counter starts at two. Larger profiles retain full inputs.
+            #[cfg(feature = "experimental-mpc-v3")]
+            short_writes: self.short_writes.unwrap_or(false)
+                && max_sent_records <= 256
+                && max_sent <= 254 * 16,
             defer_decryption,
             max_sent_records,
             max_sent,

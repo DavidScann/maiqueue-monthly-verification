@@ -8,6 +8,8 @@ use mpz_vm_core::{Call, Vm, prelude::*};
 use std::fmt::Debug;
 
 mod error;
+#[cfg(feature = "experimental-mpc-v3")]
+mod shared;
 
 pub use error::AesError;
 use error::ErrorKind;

@@ -14,6 +14,9 @@ workspace = true
 [lib]
 name = "hmac_sha256"
 
+[features]
+experimental-mpc-v3 = []
+
 [dependencies]
 mpz-vm-core = { workspace = true }
 mpz-core = { workspace = true }

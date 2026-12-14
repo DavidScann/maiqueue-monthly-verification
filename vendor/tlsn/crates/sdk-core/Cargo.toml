@@ -13,6 +13,7 @@ workspace = true
 
 [features]
 default = ["tlsn/hash-blake3"]
+experimental-mpc-v3 = ["tlsn/experimental-mpc-v3"]
 mozilla-certs = ["tlsn/mozilla-certs"]
 wasm = ["wasm-bindgen-futures", "tlsn/web"]
 

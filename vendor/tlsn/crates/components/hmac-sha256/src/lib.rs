@@ -95,6 +95,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "experimental-mpc-v3")]
     #[tokio::test]
     async fn test_prf_folded_schedule() {
         for mode in [MSMode::Standard, MSMode::Extended, MSMode::Direct] {

@@ -84,8 +84,12 @@ fn build_mpc_tls_config(config: &MpcTlsConfig) -> mpc_tls::Config {
         NetworkSetting::CompactV2 => {
             builder.public_schedule().bounded_ghash(true);
         }
+        #[cfg(feature = "experimental-mpc-v3")]
         NetworkSetting::CompactV3 => {
-            builder.folded_schedule().bounded_ghash(true);
+            builder
+                .folded_schedule()
+                .bounded_ghash(true)
+                .short_writes(true);
         }
         NetworkSetting::BoundedGhash => {
             builder.low_bandwidth().bounded_ghash(true);

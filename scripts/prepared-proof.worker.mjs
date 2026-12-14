@@ -7,8 +7,9 @@ import { proofResponse } from '../packages/plugins/src/proof-response';
 import { MOBILE_AGENT } from '../packages/browser/src/proof-size';
 
 const start = performance.now();
+const profile = __FIXTURE_PROFILE__;
 const report = (event, details) =>
-  postMessage({ event, ms: Math.round(performance.now() - start), ...details });
+  postMessage({ event, profile, ms: Math.round(performance.now() - start), ...details });
 const connect = (path) => socket('ws://' + location.host + path);
 const get = (path) => fetch(path).then((r) => r.arrayBuffer());
 async function run() {
@@ -27,7 +28,7 @@ async function run() {
       root_certs: [ca],
       max_sent_data: game === 'chunithm' ? 512 : 384,
       max_recv_data: 65536,
-      network: 'CompactV2',
+      network: profile,
       max_sent_records: 4,
       max_recv_records_online: 3,
       max_recv_data_online: 0,

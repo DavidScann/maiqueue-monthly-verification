@@ -74,6 +74,7 @@ async fn browser_peer() {
     };
     let i: usize = index.parse().unwrap();
     let game = std::env::var("TLSN_FIXTURE_GAME").unwrap_or_else(|_| "maimai".to_owned());
+    let profile = std::env::var("TLSN_FIXTURE_PROFILE").unwrap_or_else(|_| "CompactV2".to_owned());
     let (path, cookie, budget, f) = match game.as_str() {
         "maimai" => (
             PATHS[i],
@@ -119,10 +120,24 @@ async fn browser_peer() {
     let VerifierCommitStart::Mpc(v) = verifier.commit().await.unwrap() else {
         panic!("MPC required")
     };
-    assert!(supported_managed_mpc(v.config()));
-    assert_eq!(v.config().max_sent_data(), budget);
-    assert_eq!(v.config().max_recv_data(), LIMIT);
-    assert!(matches!(v.config().network(), NetworkSetting::CompactV2));
+    let config = v.config();
+    match profile.as_str() {
+        "CompactV2" => {
+            assert!(matches!(config.network(), NetworkSetting::CompactV2));
+            assert!(supported_managed_mpc(config));
+        }
+        "CompactV3" => {
+            assert!(matches!(config.network(), NetworkSetting::CompactV3));
+            assert!(!supported_managed_mpc(config));
+        }
+        _ => panic!("unknown fixture profile"),
+    }
+    assert_eq!(config.max_sent_data(), budget);
+    assert_eq!(config.max_recv_data(), LIMIT);
+    assert_eq!(config.max_sent_records(), Some(4));
+    assert_eq!(config.max_recv_records_online(), Some(3));
+    assert_eq!(config.max_recv_data_online(), 0);
+    assert!(config.defer_decryption_from_start());
     let verify = async {
         let v = v.accept().await.unwrap().run().await.unwrap();
         let (out, v) = v.verify().await.unwrap().accept().await.unwrap();
