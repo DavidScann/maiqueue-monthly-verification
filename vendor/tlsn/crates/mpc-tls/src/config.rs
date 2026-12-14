@@ -155,4 +155,26 @@ mod tests {
     fn test_default_record_count() {
         assert_eq!(default_record_count(1 << 15), 15);
     }
+
+    #[cfg(feature = "experimental-mpc-v3")]
+    #[test]
+    fn short_writes_reserve_protocol_bytes_and_fall_back_at_either_limit() {
+        let short = |enabled, data, records| {
+            Config::builder()
+                .max_sent(data)
+                .max_sent_records(records)
+                .max_recv(65536)
+                .max_recv_online(0)
+                .short_writes(enabled)
+                .build()
+                .unwrap()
+                .short_writes
+        };
+        // Counters 2..=255, record numbers 0..=255, plus TLS overhead.
+        let max_data = 254 * 16 - PROTOCOL_DATA_SENT;
+        assert!(short(true, max_data, 256));
+        assert!(!short(true, max_data + 1, 256));
+        assert!(!short(true, max_data, 257));
+        assert!(!short(false, 384, 4));
+    }
 }

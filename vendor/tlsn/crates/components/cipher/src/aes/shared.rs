@@ -2,7 +2,7 @@
 //! is static. The first call's result is secret VM memory under one key and IV.
 //! Every block still has separate public inputs and its own garbled suffix.
 use super::{Aes128, AesError, ErrorKind};
-use crate::{CtrBlock, Keystream};
+use crate::CtrBlock;
 use mpz_circuits::{AES128_POST_KS, Circuit, CircuitBuilder, Feed, Gate, GateType, Node};
 use mpz_memory_core::binary::{Binary, U8};
 use mpz_vm_core::{Call, Vm, prelude::*};
@@ -15,16 +15,20 @@ impl Aes128 {
     /// Allocate TLS write blocks with an eight-byte big-endian record number
     /// and four-byte big-endian counter, each in 0..=255. The high bytes are
     /// zero by construction. Callers must check the bounds before conversion.
-    pub fn alloc_short_keystream(
+    /// Allocate all tag and payload blocks together to share one prefix.
+    pub fn alloc_short_ctr_blocks(
         &mut self,
         vm: &mut dyn Vm<Binary>,
-        len: usize,
-    ) -> Result<Keystream<U8, U8, Block>, AesError> {
+        count: usize,
+    ) -> Result<Vec<CtrBlock<U8, U8, Block>>, AesError> {
         let iv = self
             .iv
             .ok_or_else(|| AesError::new(ErrorKind::Iv, "iv not set"))?;
         self.key
             .ok_or_else(|| AesError::new(ErrorKind::Key, "key not set"))?;
+        if count == 0 {
+            return Ok(Vec::new());
+        }
         if self.key_schedule.is_none() {
             self.key_schedule = Some(self.alloc_key_schedule(vm)?);
         }
@@ -39,8 +43,8 @@ impl Aes128 {
                     .expect("valid AES prefix"),
             )
             .map_err(vm_err)?;
-        let mut blocks = Vec::with_capacity(len.div_ceil(16));
-        for _ in 0..len.div_ceil(16) {
+        let mut blocks = Vec::with_capacity(count);
+        for _ in 0..count {
             let explicit_nonce: U8 = vm.alloc().map_err(vm_err)?;
             let counter: U8 = vm.alloc().map_err(vm_err)?;
             vm.mark_public(explicit_nonce).map_err(vm_err)?;
@@ -61,7 +65,7 @@ impl Aes128 {
                 output,
             });
         }
-        Ok(Keystream::new(&blocks))
+        Ok(blocks)
     }
 }
 
@@ -177,7 +181,14 @@ fn shared_prefix_matches_pinned_aes_and_rustcrypto() {
         let cipher = Aes128::new(&key.into());
         let ks: [u8; 176] = evaluate!(AES128_KS, key).unwrap();
         let shared: [u8; 180] = evaluate!(SPLIT.prefix, ks, iv).unwrap();
-        for (record, counter) in [(0u8, 2u8), (1, 3), (255, 255), (i, byte())] {
+        for (record, counter) in [
+            (0u8, 1u8),
+            (255, 1),
+            (0, 2),
+            (1, 3),
+            (255, 255),
+            (i, byte()),
+        ] {
             let mut input = [0u8; 16];
             input[..4].copy_from_slice(&iv);
             input[11] = record;

@@ -335,12 +335,12 @@
  use error::ErrorKind;
 --- /dev/null
 +++ b/crates/components/cipher/src/aes/shared.rs
-@@ -0,0 +1,193 @@
+@@ -0,0 +1,204 @@
 +//! Split the pinned AES circuit into two calls. Only the circuit *description*
 +//! is static. The first call's result is secret VM memory under one key and IV.
 +//! Every block still has separate public inputs and its own garbled suffix.
 +use super::{Aes128, AesError, ErrorKind};
-+use crate::{CtrBlock, Keystream};
++use crate::CtrBlock;
 +use mpz_circuits::{AES128_POST_KS, Circuit, CircuitBuilder, Feed, Gate, GateType, Node};
 +use mpz_memory_core::binary::{Binary, U8};
 +use mpz_vm_core::{Call, Vm, prelude::*};
@@ -353,16 +353,20 @@
 +    /// Allocate TLS write blocks with an eight-byte big-endian record number
 +    /// and four-byte big-endian counter, each in 0..=255. The high bytes are
 +    /// zero by construction. Callers must check the bounds before conversion.
-+    pub fn alloc_short_keystream(
++    /// Allocate all tag and payload blocks together to share one prefix.
++    pub fn alloc_short_ctr_blocks(
 +        &mut self,
 +        vm: &mut dyn Vm<Binary>,
-+        len: usize,
-+    ) -> Result<Keystream<U8, U8, Block>, AesError> {
++        count: usize,
++    ) -> Result<Vec<CtrBlock<U8, U8, Block>>, AesError> {
 +        let iv = self
 +            .iv
 +            .ok_or_else(|| AesError::new(ErrorKind::Iv, "iv not set"))?;
 +        self.key
 +            .ok_or_else(|| AesError::new(ErrorKind::Key, "key not set"))?;
++        if count == 0 {
++            return Ok(Vec::new());
++        }
 +        if self.key_schedule.is_none() {
 +            self.key_schedule = Some(self.alloc_key_schedule(vm)?);
 +        }
@@ -377,8 +381,8 @@
 +                    .expect("valid AES prefix"),
 +            )
 +            .map_err(vm_err)?;
-+        let mut blocks = Vec::with_capacity(len.div_ceil(16));
-+        for _ in 0..len.div_ceil(16) {
++        let mut blocks = Vec::with_capacity(count);
++        for _ in 0..count {
 +            let explicit_nonce: U8 = vm.alloc().map_err(vm_err)?;
 +            let counter: U8 = vm.alloc().map_err(vm_err)?;
 +            vm.mark_public(explicit_nonce).map_err(vm_err)?;
@@ -399,7 +403,7 @@
 +                output,
 +            });
 +        }
-+        Ok(Keystream::new(&blocks))
++        Ok(blocks)
 +    }
 +}
 +
@@ -515,7 +519,14 @@
 +        let cipher = Aes128::new(&key.into());
 +        let ks: [u8; 176] = evaluate!(AES128_KS, key).unwrap();
 +        let shared: [u8; 180] = evaluate!(SPLIT.prefix, ks, iv).unwrap();
-+        for (record, counter) in [(0u8, 2u8), (1, 3), (255, 255), (i, byte())] {
++        for (record, counter) in [
++            (0u8, 1u8),
++            (255, 1),
++            (0, 2),
++            (1, 3),
++            (255, 255),
++            (i, byte()),
++        ] {
 +            let mut input = [0u8; 16];
 +            input[..4].copy_from_slice(&iv);
 +            input[11] = record;
@@ -585,6 +596,59 @@
      async fn test_prf_normal() {
          test_prf(NetworkMode::Normal, MSMode::Standard).await;
      }
+--- a/crates/components/hmac-sha256/src/prf.rs
++++ b/crates/components/hmac-sha256/src/prf.rs
+@@ -15,6 +15,8 @@
+ use tracing::instrument;
+ 
+ mod function;
++#[cfg(feature = "experimental-mpc-v3")]
++mod key_pad;
+ use function::InnerPrf;
+ 
+ /// PRF for computing TLS 1.2 HMAC-SHA256 PRF.
+@@ -60,6 +62,19 @@
+         }
+     }
+ 
++    fn key_pad(
++        &self,
++        vm: &mut dyn Vm<Binary>,
++        key: Vector<U8>,
++        mask: [u8; 64],
++    ) -> Result<Sha256, PrfError> {
++        #[cfg(feature = "experimental-mpc-v3")]
++        if matches!(self.config.network, crate::NetworkMode::FoldedSchedule) {
++            return key_pad::partial(vm, key, mask);
++        }
++        compute_partial(vm, key, mask)
++    }
++
+     /// Allocates resources for the PRF, deriving the master secret from a
+     /// pre-master secret.
+     ///
+@@ -88,8 +103,8 @@
+ 
+         let pms: Vector<U8> = pms.into();
+ 
+-        let outer_partial_pms = compute_partial(vm, pms, OPAD)?;
+-        let inner_partial_pms = compute_partial(vm, pms, IPAD)?;
++        let outer_partial_pms = self.key_pad(vm, pms, OPAD)?;
++        let inner_partial_pms = self.key_pad(vm, pms, IPAD)?;
+ 
+         let master_secret =
+             InnerPrf::alloc_master_secret(self.config, vm, outer_partial_pms, inner_partial_pms)?;
+@@ -134,8 +149,8 @@
+         ms: Vector<U8>,
+         master_secret: Option<Box<InnerPrf>>,
+     ) -> Result<PrfOutput, PrfError> {
+-        let outer_partial_ms = compute_partial(vm, ms, OPAD)?;
+-        let inner_partial_ms = compute_partial(vm, ms, IPAD)?;
++        let outer_partial_ms = self.key_pad(vm, ms, OPAD)?;
++        let inner_partial_ms = self.key_pad(vm, ms, IPAD)?;
+ 
+         let key_expansion = InnerPrf::alloc_key_expansion(
+             self.config.network,
 --- a/crates/components/hmac-sha256/src/prf/function.rs
 +++ b/crates/components/hmac-sha256/src/prf/function.rs
 @@ -32,14 +32,15 @@
@@ -1189,6 +1253,140 @@
 +        assert_eq!(state_to_bytes(expected), actual);
 +    }
 +}
+--- /dev/null
++++ b/crates/components/hmac-sha256/src/prf/key_pad.rs
+@@ -0,0 +1,131 @@
++//! Specialize the pinned first compression of HMAC for the two TLS key lengths.
++//! Only the SHA-256 IV, the mask, and the zero padding are constants. The key
++//! remains a VM input. No intermediate state is decoded here.
++use crate::{
++    PrfError,
++    hmac::{IPAD, OPAD},
++};
++use mpz_circuits::{Circuit, CircuitBuilder, GateType, SHA256_COMPRESS};
++use mpz_hash::sha256::Sha256;
++use mpz_vm_core::{
++    Call, CallableExt, Vm,
++    memory::{
++        Array, Vector,
++        binary::{Binary, U8, U32},
++    },
++};
++use std::sync::{Arc, LazyLock};
++
++const IV: [u32; 8] = [
++    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
++];
++
++static PMS_INNER: LazyLock<Arc<Circuit>> = LazyLock::new(|| build(32, IPAD));
++static PMS_OUTER: LazyLock<Arc<Circuit>> = LazyLock::new(|| build(32, OPAD));
++static MS_INNER: LazyLock<Arc<Circuit>> = LazyLock::new(|| build(48, IPAD));
++static MS_OUTER: LazyLock<Arc<Circuit>> = LazyLock::new(|| build(48, OPAD));
++
++fn build(key_len: usize, mask: [u8; 64]) -> Arc<Circuit> {
++    let full = &*SHA256_COMPRESS;
++    assert_eq!(full.inputs(), 0..768);
++    let mut builder = CircuitBuilder::new();
++    let zero = builder.get_const_zero();
++    let one = builder.get_const_one();
++    let mut wires = vec![None; full.feed_count()];
++    for (i, slot) in wires[..512].iter_mut().enumerate() {
++        let bit = if i < 8 * key_len {
++            builder.add_input()
++        } else {
++            zero
++        };
++        *slot = Some(if mask[i / 8] >> (i % 8) & 1 == 1 {
++            builder.add_inv_gate(bit)
++        } else {
++            bit
++        });
++    }
++    for (i, slot) in wires[512..768].iter_mut().enumerate() {
++        *slot = Some(if IV[i / 32] >> (i % 32) & 1 == 1 {
++            one
++        } else {
++            zero
++        });
++    }
++    // CircuitBuilder simplifies gates with constant inputs. Each output gets
++    // a separate feed, preserving the little-endian state word layout.
++    for gate in full.gates() {
++        let x = wires[gate.x().id()].unwrap();
++        let y = gate.y().map(|n| wires[n.id()].unwrap());
++        wires[gate.z().id()] = Some(match gate.gate_type() {
++            GateType::And => builder.add_and_gate(x, y.unwrap()),
++            GateType::Xor => builder.add_xor_gate(x, y.unwrap()),
++            GateType::Inv => builder.add_inv_gate(x),
++            GateType::Id => builder.add_id_gate(x),
++        });
++    }
++    for wire in &wires[full.outputs()] {
++        let output = builder.add_id_gate(wire.unwrap());
++        builder.add_output(output);
++    }
++    Arc::new(builder.build().expect("valid HMAC key pad"))
++}
++
++pub(super) fn partial(
++    vm: &mut dyn Vm<Binary>,
++    key: Vector<U8>,
++    mask: [u8; 64],
++) -> Result<Sha256, PrfError> {
++    let circuit = match (key.len(), mask) {
++        (32, IPAD) => &*PMS_INNER,
++        (32, OPAD) => &*PMS_OUTER,
++        (48, IPAD) => &*MS_INNER,
++        (48, OPAD) => &*MS_OUTER,
++        _ => return Err(PrfError::config("unexpected TLS HMAC key pad")),
++    };
++    let call = Call::builder(circuit.clone())
++        .arg(key)
++        .build()
++        .map_err(PrfError::vm)?;
++    let state: Array<U32, 8> = vm.call(call).map_err(PrfError::vm)?;
++    Ok(Sha256::new_from_state(state, 1))
++}
++
++#[test]
++fn pads_match_reference_compressions() {
++    use mpz_circuits::evaluate;
++    use rand::{RngCore, SeedableRng, rngs::StdRng};
++    let mut rng = StdRng::seed_from_u64(0x84d2d690);
++    for (length, mask, circuit) in [
++        (32, IPAD, &*PMS_INNER),
++        (32, OPAD, &*PMS_OUTER),
++        (48, IPAD, &*MS_INNER),
++        (48, OPAD, &*MS_OUTER),
++    ] {
++        assert_eq!(circuit.inputs().len(), length * 8);
++        assert_eq!(circuit.outputs().len(), 256);
++        assert!(circuit.and_count() < SHA256_COMPRESS.and_count());
++        println!(
++            "key length {length}, mask {} uses {} ANDs",
++            mask[0],
++            circuit.and_count()
++        );
++        for i in 0..32 {
++            let mut key = vec![0u8; length];
++            match i {
++                0 => (),
++                1 => key.fill(255),
++                _ => rng.fill_bytes(&mut key),
++            }
++            let mut msg = mask;
++            for (b, k) in msg.iter_mut().zip(&key) {
++                *b ^= k;
++            }
++            let mut expected = IV;
++            sha2::compress256(&mut expected, &[msg.into()]);
++            let pinned: [u32; 8] = evaluate!(SHA256_COMPRESS, msg, IV).unwrap();
++            let actual: [u32; 8] = evaluate!(circuit, key).unwrap();
++            assert_eq!(expected, pinned);
++            assert_eq!(expected, actual);
++        }
++    }
++}
 --- a/crates/core/Cargo.toml
 +++ b/crates/core/Cargo.toml
 @@ -13,6 +13,7 @@
@@ -1340,6 +1538,33 @@
              defer_decryption,
              max_sent_records,
              max_sent,
+@@ -131,4 +155,26 @@
+     fn test_default_record_count() {
+         assert_eq!(default_record_count(1 << 15), 15);
+     }
++
++    #[cfg(feature = "experimental-mpc-v3")]
++    #[test]
++    fn short_writes_reserve_protocol_bytes_and_fall_back_at_either_limit() {
++        let short = |enabled, data, records| {
++            Config::builder()
++                .max_sent(data)
++                .max_sent_records(records)
++                .max_recv(65536)
++                .max_recv_online(0)
++                .short_writes(enabled)
++                .build()
++                .unwrap()
++                .short_writes
++        };
++        // Counters 2..=255, record numbers 0..=255, plus TLS overhead.
++        let max_data = 254 * 16 - PROTOCOL_DATA_SENT;
++        assert!(short(true, max_data, 256));
++        assert!(!short(true, max_data + 1, 256));
++        assert!(!short(true, max_data, 257));
++        assert!(!short(false, 384, 4));
++    }
+ }
 --- a/crates/mpc-tls/src/error.rs
 +++ b/crates/mpc-tls/src/error.rs
 @@ -61,7 +61,7 @@
@@ -1474,10 +1699,11 @@
              recv_otp,
 --- a/crates/mpc-tls/src/record_layer/aead/aes_gcm.rs
 +++ b/crates/mpc-tls/src/record_layer/aead/aes_gcm.rs
-@@ -25,6 +25,59 @@
+@@ -25,23 +25,83 @@
  
  const START_CTR: u32 = 2;
  
+-#[allow(clippy::type_complexity)]
 +// Only client writes use record numbers as nonces. The remote endpoint can
 +// send arbitrary explicit nonces, so reads always use the full AES circuit.
 +enum Stream {
@@ -1485,6 +1711,14 @@
 +    #[cfg(feature = "experimental-mpc-v3")]
 +    Short(Keystream<U8, U8, Block>),
 +}
++
++enum J0 {
++    Full(CtrBlock<Nonce, Ctr, Block>),
++    #[cfg(feature = "experimental-mpc-v3")]
++    Short(CtrBlock<U8, U8, Block>),
++}
++
++type TagPad = (J0, OneTimePadShared<[u8; 16]>);
 +
 +#[cfg(feature = "experimental-mpc-v3")]
 +fn short_record(nonce: [u8; 8], len: usize) -> Result<u8, AeadError> {
@@ -1531,28 +1765,30 @@
 +    }
 +}
 +
- #[allow(clippy::type_complexity)]
  enum State {
      Init {
-@@ -32,7 +85,7 @@
+         ghash: Box<dyn Ghash + Send + Sync>,
      },
      Setup {
          input: Vector<U8>,
 -        keystream: Keystream<Nonce, Ctr, Block>,
+-        j0s: Vec<(CtrBlock<Nonce, Ctr, Block>, OneTimePadShared<[u8; 16]>)>,
 +        keystream: Stream,
-         j0s: Vec<(CtrBlock<Nonce, Ctr, Block>, OneTimePadShared<[u8; 16]>)>,
++        j0s: Vec<TagPad>,
          ghash_key_share: OneTimePadShared<[u8; 16]>,
          ghash: Box<dyn Ghash + Send + Sync>,
-@@ -40,7 +93,7 @@
+         ghash_key: Array<U8, 16>,
      },
      Ready {
          input: Vector<U8>,
 -        keystream: Keystream<Nonce, Ctr, Block>,
+-        j0s: Vec<(CtrBlock<Nonce, Ctr, Block>, OneTimePadShared<[u8; 16]>)>,
 +        keystream: Stream,
-         j0s: Vec<(CtrBlock<Nonce, Ctr, Block>, OneTimePadShared<[u8; 16]>)>,
++        j0s: Vec<TagPad>,
          ghash: Arc<dyn Ghash + Send + Sync>,
          ghash_key: Array<U8, 16>,
-@@ -82,11 +135,15 @@
+     },
+@@ -82,11 +142,15 @@
      /// * `vm` - Virtual machine to allocate in.
      /// * `records` - Number of records to allocate.
      /// * `len` - Length of the input text in bytes.
@@ -1568,7 +1804,7 @@
      ) -> Result<(), AeadError> {
          let State::Init { mut ghash } = self.state.take() else {
              return Err(AeadError::state("must be in init state to allocate"));
-@@ -97,7 +154,7 @@
+@@ -97,17 +161,31 @@
          vm.assign(zero_block, [0u8; 16])?;
          vm.commit(zero_block)?;
  
@@ -1577,14 +1813,42 @@
          let ghash_key = self.aes.alloc_block(vm, zero_block)?;
          let ghash_key_share = OneTimePadShared::<[u8; 16]>::new(self.role, ghash_key, vm)?;
  
-@@ -125,7 +182,15 @@
+-        // Allocate J0 secret sharing for GHASH.
++        // Short writes share one key/IV prefix. Reserve a separate AES suffix
++        // and a fresh secret share for every tag, disjoint from the payload.
++        #[cfg(feature = "experimental-mpc-v3")]
++        let mut short_blocks = if short_writes {
++            self.aes
++                .alloc_short_ctr_blocks(vm, len.div_ceil(16) + records)?
++        } else {
++            Vec::new()
++        };
+         let mut j0s = Vec::with_capacity(records);
+         for _ in 0..records {
++            #[cfg(feature = "experimental-mpc-v3")]
++            if short_writes {
++                let j0 = short_blocks.pop().expect("one block reserved per record");
++                let share = OneTimePadShared::new(self.role, j0.output, vm)?;
++                j0s.push((J0::Short(j0), share));
++                continue;
++            }
+             let j0 = self.aes.alloc_ctr_block(vm)?;
+-            let j0_shared = OneTimePadShared::<[u8; 16]>::new(self.role, j0.output, vm)?;
+-
+-            j0s.push((j0, j0_shared));
++            let share = OneTimePadShared::new(self.role, j0.output, vm)?;
++            j0s.push((J0::Full(j0), share));
+         }
+ 
+         // Allocate encryption/decryption.
+@@ -125,7 +203,15 @@
              }
          }
  
 -        let keystream = self.aes.alloc_keystream(vm, len)?;
 +        #[cfg(feature = "experimental-mpc-v3")]
 +        let keystream = if short_writes {
-+            Stream::Short(self.aes.alloc_short_keystream(vm, len)?)
++            Stream::Short(Keystream::new(&short_blocks))
 +        } else {
 +            Stream::Full(self.aes.alloc_keystream(vm, len)?)
 +        };
@@ -1594,7 +1858,7 @@
  
          self.state = State::Setup {
              input,
-@@ -231,14 +296,7 @@
+@@ -231,14 +317,7 @@
          }
  
          let mut input = input.split_off(input.len() - padded_len);
@@ -1610,7 +1874,7 @@
  
          // Assign zeroes to the padding.
          if padding_len > 0 {
-@@ -295,15 +353,7 @@
+@@ -295,15 +374,7 @@
              )));
          }
  
@@ -1627,10 +1891,55 @@
      }
  
      /// Returns the VM reference to the GHASH key.
-@@ -462,6 +512,16 @@
+@@ -434,15 +505,22 @@
+     }
+ }
+ 
+-fn assign_j0(
+-    vm: &mut dyn Vm<Binary>,
+-    j0: CtrBlock<Nonce, Ctr, Block>,
+-    explicit_nonce: [u8; 8],
+-) -> Result<(), AeadError> {
+-    vm.assign(j0.explicit_nonce, explicit_nonce)?;
+-    vm.commit(j0.explicit_nonce)?;
+-    vm.assign(j0.counter, 1u32.to_be_bytes())?;
+-    vm.commit(j0.counter)?;
++fn assign_j0(vm: &mut dyn Vm<Binary>, j0: J0, explicit_nonce: [u8; 8]) -> Result<(), AeadError> {
++    match j0 {
++        J0::Full(block) => {
++            vm.assign(block.explicit_nonce, explicit_nonce)?;
++            vm.commit(block.explicit_nonce)?;
++            vm.assign(block.counter, 1u32.to_be_bytes())?;
++            vm.commit(block.counter)?;
++        }
++        #[cfg(feature = "experimental-mpc-v3")]
++        J0::Short(block) => {
++            vm.assign(block.explicit_nonce, short_record(explicit_nonce, 0)?)?;
++            vm.commit(block.explicit_nonce)?;
++            vm.assign(block.counter, 1u8)?;
++            vm.commit(block.counter)?;
++        }
++    }
+ 
+     Ok(())
+ }
+@@ -454,13 +532,39 @@
+         Aes128Gcm,
+         aead::{AeadInPlace, NewAead},
+     };
+-    use mpz_common::context::test_st_context;
++    use mpz_common::{Task, context::test_st_context};
+     use mpz_core::Block;
+     use mpz_ideal_vm::IdealVm;
+     use mpz_memory_core::binary::U8;
+     use mpz_share_conversion::ideal::ideal_share_convert;
      use rand::{SeedableRng, rngs::StdRng};
      use rstest::*;
- 
++    use tls_core::{
++        cipher::make_tls12_aad,
++        msgs::enums::{ContentType, ProtocolVersion},
++    };
++
 +    #[cfg(feature = "experimental-mpc-v3")]
 +    #[test]
 +    fn short_record_checks_both_limits_before_assignment() {
@@ -1641,10 +1950,21 @@
 +        assert!(short_record([0; 8], usize::MAX).is_err());
 +    }
 +
++    #[cfg(feature = "experimental-mpc-v3")]
++    #[test]
++    fn short_j0_rejects_overflow_before_committing_inputs() {
++        let ((mut vm, vars), _) = create_vm([42; 16], [7; 4]);
++        let mut aes = Aes128::default();
++        aes.set_key(vars.key);
++        aes.set_iv(vars.iv);
++        let block = aes.alloc_short_ctr_blocks(&mut vm, 1).unwrap()[0];
++        assert!(assign_j0(&mut vm, J0::Short(block), 256u64.to_be_bytes()).is_err());
++        assign_j0(&mut vm, J0::Short(block), 255u64.to_be_bytes()).unwrap();
++    }
+ 
      static SHORT_MSG: &[u8] = b"hello world";
      static LONG_MSG: &[u8] = b"this message exceeds one block in length";
- 
-@@ -478,6 +538,12 @@
+@@ -478,23 +582,54 @@
      #[case::long_multiple(LONG_MSG, 3)]
      #[tokio::test]
      async fn test_aes_gcm_encrypt(#[case] msg: &[u8], #[case] count: usize) {
@@ -1653,11 +1973,13 @@
 +        check_encrypt(msg, count, true).await;
 +    }
 +
-+    async fn check_encrypt(msg: &[u8], count: usize, _short: bool) {
++    async fn check_encrypt(msg: &[u8], count: usize, short: bool) {
          let (mut ctx_0, mut ctx_1) = test_st_context(8);
  
          let key = [42u8; 16];
-@@ -486,8 +552,26 @@
+-        let iv = [0u8; 4];
++        let iv = [1, 2, 3, 4];
+ 
          let ((mut vm_0, vars_0), (mut vm_1, vars_1)) = create_vm(key, iv);
          let (mut leader, mut follower) = create_pair(vars_0, vars_1);
  
@@ -1670,7 +1992,7 @@
 +                256,
 +                true,
 +                #[cfg(feature = "experimental-mpc-v3")]
-+                _short,
++                short,
 +            )
 +            .unwrap();
 +        follower
@@ -1680,13 +2002,65 @@
 +                256,
 +                true,
 +                #[cfg(feature = "experimental-mpc-v3")]
-+                _short,
++                short,
 +            )
 +            .unwrap();
  
          run_vms(&mut vm_0, &mut ctx_0, &mut vm_1, &mut ctx_1).await;
  
-@@ -536,8 +620,26 @@
+         tokio::try_join!(leader.setup(&mut ctx_0), follower.setup(&mut ctx_1)).unwrap();
+ 
++        // Exercise the largest permitted nonce on the last of several records.
++        let max_nonce = if short { 255 } else { u64::MAX };
+         for i in 0u64..count as u64 {
+-            let explicit_nonce = i.to_be_bytes().to_vec();
++            let seq = if i > 0 && i + 1 == count as u64 {
++                max_nonce
++            } else {
++                i
++            };
++            let explicit_nonce = seq.to_be_bytes().to_vec();
+             let (msg_0, ct_0) = leader
+                 .apply_keystream(&mut vm_0, explicit_nonce.clone(), msg.len())
+                 .unwrap();
+@@ -515,9 +650,33 @@
+             let ct_0 = ct_0.await.unwrap();
+             let ct_1 = ct_1.await.unwrap();
+ 
+-            let (expected, _) = expected(&key, &iv, &explicit_nonce, msg, &[]);
+-            assert_eq!(ct_0, expected);
+-            assert_eq!(ct_1, expected);
++            let aad = make_tls12_aad(
++                seq,
++                ContentType::ApplicationData,
++                ProtocolVersion::TLSv1_2,
++                msg.len(),
++            );
++            let (expected_ct, expected_tag) = expected(&key, &iv, &explicit_nonce, msg, &aad);
++            assert_eq!(ct_0, expected_ct);
++            assert_eq!(ct_1, expected_ct);
++
++            let data = || {
++                vec![TagData {
++                    explicit_nonce: explicit_nonce.clone(),
++                    aad: aad.to_vec(),
++                }]
++            };
++            let tags_0 = leader
++                .compute_tags(&mut vm_0, vec![std::future::ready(Ok(ct_0))], data())
++                .unwrap();
++            let tags_1 = follower
++                .compute_tags(&mut vm_1, vec![std::future::ready(Ok(ct_1))], data())
++                .unwrap();
++            run_vms(&mut vm_0, &mut ctx_0, &mut vm_1, &mut ctx_1).await;
++            let (tags, follower_tags) =
++                tokio::try_join!(tags_0.run(&mut ctx_0), tags_1.run(&mut ctx_1)).unwrap();
++            assert_eq!(tags.unwrap(), vec![expected_tag]);
++            assert!(follower_tags.is_none());
+         }
+     }
+ 
+@@ -536,8 +695,26 @@
          let ((mut vm_0, vars_0), (mut vm_1, vars_1)) = create_vm(key, iv);
          let (mut leader, mut follower) = create_pair(vars_0, vars_1);
  

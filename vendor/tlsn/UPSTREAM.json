@@ -51,7 +51,7 @@
     {
       "path": "crates/components/cipher/src/aes/shared.rs",
       "upstreamSha256": null,
-      "sha256": "55149e432d4f2c534ee2ba55f162dabfb656d25ccefc9d23b66d3a5a176d183e"
+      "sha256": "39772a1616272bc4eabefc570fdad8879ccc95660e6031549d2dfaf68e283710"
     },
     {
       "path": "crates/components/hmac-sha256/Cargo.toml",
@@ -67,6 +67,11 @@
       "path": "crates/components/hmac-sha256/src/lib.rs",
       "upstreamSha256": "9045b225fd5ca69c6c8ae9830301c40e8ee9c7826d85687228c88bf611faa776",
       "sha256": "90acb7f62ffccc2aa11ae95cce99b126854feb017aa66021dde20e265d182d6c"
+    },
+    {
+      "path": "crates/components/hmac-sha256/src/prf.rs",
+      "upstreamSha256": "ff2a35293bc9efb10a20a1e88281c224fc6f9e5db56ab8e0fc97de23784cba09",
+      "sha256": "7bdc3ff67c816836d7421cbd9f569122c19fad0d83cf54b6a98b895d7d1ec274"
     },
     {
       "path": "crates/components/hmac-sha256/src/prf/function.rs",
@@ -87,6 +92,11 @@
       "path": "crates/components/hmac-sha256/src/prf/function/reduced/schedule.rs",
       "upstreamSha256": null,
       "sha256": "57822e0eacf15dc994c27692483412b639c49ae122327eed15833eff1e29d6c2"
+    },
+    {
+      "path": "crates/components/hmac-sha256/src/prf/key_pad.rs",
+      "upstreamSha256": null,
+      "sha256": "d75e36f56371eeb89db4825df4bbbf1f8a5a01ead36ac7c4720b2a82bb9529c3"
     },
     {
       "path": "crates/core/Cargo.toml",
@@ -116,7 +126,7 @@
     {
       "path": "crates/mpc-tls/src/config.rs",
       "upstreamSha256": "554254b460dd780a9901b45d531d3d59deeb3009bbe2c2a747795396aad24eb4",
-      "sha256": "c760a7c6770a3416db566682ff75c9dffa7c34dcfe546bf0f6a6a5e6b6019b5c"
+      "sha256": "ba780c361050d83230f684215b5596fccd2d8ec0adec3371614437cb47380b7c"
     },
     {
       "path": "crates/mpc-tls/src/error.rs",
@@ -141,7 +151,7 @@
     {
       "path": "crates/mpc-tls/src/record_layer/aead/aes_gcm.rs",
       "upstreamSha256": "e399b4028af6c12f4b5fd2432d4a085c72c1fa03fd2d2efa12adb806e2c61084",
-      "sha256": "adfa99d153e2007cff608111342fe862eb34a0f53ced0366c59612bbd3bf35f8"
+      "sha256": "9a2dec9cac2af4d670ef458c4634c9b54628d3cb5636714f95d2524e93ae2a46"
     },
     {
       "path": "crates/mpc-tls/src/record_layer/aead/ghash.rs",

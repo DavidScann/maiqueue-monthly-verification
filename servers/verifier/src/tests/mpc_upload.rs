@@ -674,8 +674,14 @@ async fn compare_compact_v3() {
 // Probe just the fixed preprocessing cost. Neither party contacts a TLS
 // server or generates a proof. These settings cannot encode a game request.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "measures CompactV2 preprocessing without application traffic"]
+#[ignore = "compares preprocessing without application traffic"]
 async fn setup_only() {
+    let before = measure_setup(NetworkSetting::CompactV2).await;
+    let after = measure_setup(NetworkSetting::CompactV3).await;
+    assert!(after < before);
+}
+
+async fn measure_setup(network: NetworkSetting) -> usize {
     let (client, server) = tokio::io::duplex(2 << 23);
     let count = Arc::new(AtomicUsize::new(0));
     let bytes = count.clone();
@@ -698,7 +704,7 @@ async fn setup_only() {
     let pd = tokio::spawn(tokio::task::unconstrained(pd));
     let vd = tokio::spawn(tokio::task::unconstrained(vd));
     let cfg = MpcTlsConfig::builder()
-        .network(NetworkSetting::CompactV2)
+        .network(network)
         .max_sent_data(1)
         .max_recv_data(LIMIT)
         .max_recv_data_online(0)
@@ -719,12 +725,11 @@ async fn setup_only() {
     .await
     .expect("setup probe stalled");
     let _p = p.unwrap();
-    println!(
-        "SetupOnly allowance=1 setup={}",
-        count.load(Ordering::Relaxed)
-    );
+    let setup = count.load(Ordering::Relaxed);
+    println!("SetupOnly network={network:?} allowance=1 setup={setup}");
     ph.close();
     vh.close();
     pd.abort();
     vd.abort();
+    setup
 }
