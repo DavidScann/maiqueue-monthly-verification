@@ -74,3 +74,23 @@ export async function acceptedParts(origin: string, ticket: string, binding?: st
     throw Error('Could not check saved progress. Please retry.');
   return data;
 }
+
+// Proof completion can race the final Edge write. Never spend an admission
+// to recover an acknowledgement. A later retry starts with the same read.
+export async function confirmPart(origin: string, ticket: string, binding: string, role: ProofRole, end: number) {
+  const deadline = Math.min(Date.now() + 45_000, end);
+  for (let n = 0; n < 10 && Date.now() < deadline; n++) {
+    if (n) await new Promise(resolve => setTimeout(resolve, Math.min(500 * 2 ** n, 5000)));
+    if (Date.now() >= deadline) break;
+    let state: Progress;
+    try {
+      state = await acceptedParts(origin, ticket, binding);
+    } catch (error) {
+      if (error instanceof Error && error.message === 'Challenge link expired') throw error;
+      continue;
+    }
+    if (state.state !== 'pending' || state.delivering || state.completed?.includes(role)) return;
+  }
+  if (Date.now() >= end) throw Error('Challenge link expired');
+  throw Error('Could not confirm this proof. Retry to check saved progress.');
+}

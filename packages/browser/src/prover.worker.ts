@@ -1,4 +1,4 @@
-import { acceptedParts, commitment, restore, seal, selectionUrl } from './resume';
+import { acceptedParts, commitment, confirmPart, restore, seal, selectionUrl } from './resume';
 import { proofRoles } from './proof-progress';
 import { requireSimd } from './device';
 import { ProofFieldError, type ReportDiagnostic } from '../../plugins/src/diagnostics';
@@ -178,6 +178,7 @@ async function init(token: string, verifier: string, progress: LoadProgress, dia
   blinder = crypto.getRandomValues(new Uint8Array(16));
   const response = await fetch(new URL('/challenge/ticket', origin), {
     method: 'POST',
+    credentials: 'omit', redirect: 'error',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ ticket }),
     cache: 'no-store',
@@ -201,7 +202,7 @@ async function init(token: string, verifier: string, progress: LoadProgress, dia
     const binding = recovery ? await commitment(canonicalCookies(await jar.getCookieString(recovery), game), blinder) : undefined;
     const state = await acceptedParts(origin, ticket, binding);
     if (state.state !== 'pending' || state.delivering) return { ...data, delivery: state };
-    if (saved && state.exhausted?.length) throw Error('Proof attempt limit reached. Start a new challenge link after this one expires.');
+    if (state.exhausted?.length) throw Error('Proof attempt limit reached. Start a new challenge link after this one expires.');
     data.completed = state.completed;
     data.restored = !!saved;
   }
@@ -276,7 +277,7 @@ async function registerProof(role: ProofRole, maxSentData: number, report: (phas
     const control = new WebSocket(websocketUrl(origin, '/session'));
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      const registration = await new Promise<{ id: string; compact: boolean; compactV2: boolean } | null>((resolve, reject) => {
+      const registration = await new Promise<{ id: string; compact: boolean; compactV2: boolean; statusAck: boolean } | null>((resolve, reject) => {
         const failed = () => reject(Error('Verifier connection failed'));
         timer = setTimeout(() => reject(Error(remaining <= 15_000 ? expired : 'Proof registration timed out')),
           Math.min(remaining, 15_000));
@@ -284,7 +285,7 @@ async function registerProof(role: ProofRole, maxSentData: number, report: (phas
           if (Date.now() >= expiresAt) return reject(Error(expired));
           control.send(JSON.stringify({
             type: 'register', maxRecvData: 65536, maxSentData,
-            sessionData: { challengeTicket: ticket, role, ...(useProxy ? { protocol: 'proxy-tls-v1' } : {}) },
+            sessionData: { challengeTicket: ticket, role, ...(resumeEnabled ? { statusAckV1: 'true' } : {}), ...(useProxy ? { protocol: 'proxy-tls-v1' } : {}) },
           }));
         };
         control.onmessage = e => {
@@ -297,7 +298,8 @@ async function registerProof(role: ProofRole, maxSentData: number, report: (phas
                 return;
               }
               const compact = !useProxy && (maxSentData === 512 || maxSentData === 768) && m.compactMpcV1 === true;
-              resolve({ id, compact, compactV2: compact && m.compactMpcV2 === true });
+              resolve({ id, compact, compactV2: compact && m.compactMpcV2 === true,
+                statusAck: resumeEnabled && m.statusAckV1 === true });
             } else if (m.type === 'error' && m.message === busyMessage) resolve(null);
             else if (m.type === 'error') reject(Error(m.message));
             else failed();
@@ -350,10 +352,11 @@ async function proveOne(
   };
   const limit = proofRequestBudget(url, initialHeaders, game);
   let settled = false;
-  const { control, id, compact, compactV2 } = await registerProof(role, limit, report);
+  const { control, id, compact, compactV2, statusAck } = await registerProof(role, limit, report);
   let io: Awaited<ReturnType<typeof socket>> | undefined;
   let prover: any;
   let proofTimer: ReturnType<typeof setTimeout> | undefined;
+  let disclosureClose: ReturnType<typeof setTimeout> | undefined;
   let update: ReturnType<typeof setInterval> | undefined;
   try {
     const result = new Promise<void>((resolve, reject) => {
@@ -369,6 +372,12 @@ async function proveOne(
       const remaining = expiresAt - Date.now();
       proofTimer = setTimeout(() => fail(remaining <= 1_830_000 ? 'expired' : 'timeout'),
         Math.max(0, Math.min(1_830_000, remaining)));
+      if (statusAck) {
+        // A managed peer can finish with just the proof socket. It authenticates
+        // the disclosure inside TLSN and publishes acceptance at /status.
+        control.close();
+        return;
+      }
       control.onmessage = (e) => {
         if (settled) return;
         try {
@@ -403,7 +412,16 @@ async function proveOne(
       // Older Wasm or servers must keep the original preprocessing layout.
       network: useCompact && compactV2 && wasm.supports_compact_mpc_v2?.() === true ? 'CompactV2' : 'Latency',
     });
-    io = await socket(websocketUrl(origin, `/verifier?sessionId=${id}`));
+    // A failed mux can leave a pending Wasm operation waiting for input.
+    // A clean close during disclosure can race acceptance, so let the status
+    // check settle that case without prematurely tearing down the worker.
+    let disclosing = false, checking = false;
+    io = await socket(websocketUrl(origin, `/verifier?sessionId=${id}`), undefined, () => {
+      if (settled || checking) return;
+      const interrupted = () => progress({ role, phase: 'failed', reason: 'connection' });
+      if (disclosing) disclosureClose = setTimeout(interrupted, 5000);
+      else interrupted();
+    });
     const channel = io;
     let last = 0, received = 0, settingUp = true;
     update = setInterval(() => {
@@ -463,7 +481,7 @@ async function proveOne(
       end,
       handler: { type, part: 'ALL', action },
     });
-    control.send(
+    if (!statusAck) control.send(
       JSON.stringify({
         type: 'reveal_config',
         sent: [
@@ -476,10 +494,15 @@ async function proveOne(
       }),
     );
     report("reveal");
+    disclosing = true;
     await prover.reveal_with_blinder(plan.reveal, plan.commit, blinder);
+    checking = true;
+    clearTimeout(disclosureClose);
     clearInterval(update);
     report("checking");
-    await result;
+    if (statusAck) {
+      await Promise.race([confirmPart(origin, ticket, await commitment(cookie, blinder), role, expiresAt), result]);
+    } else await result;
     report("complete");
   } catch (error) {
     reportFailure('proof', error);
@@ -487,6 +510,7 @@ async function proveOne(
     throw error;
   } finally {
     settled = true;
+    clearTimeout(disclosureClose);
     clearTimeout(proofTimer);
     clearInterval(update);
     control.close();

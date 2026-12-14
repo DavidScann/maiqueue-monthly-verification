@@ -388,6 +388,8 @@ enum ServerMessage {
         compact_mpc_v2: Option<bool>,
         #[serde(rename = "proxyTlsV1", skip_serializing_if = "Option::is_none")]
         proxy_tls_v1: Option<bool>,
+        #[serde(rename = "statusAckV1", skip_serializing_if = "Option::is_none")]
+        status_ack_v1: Option<bool>,
     },
     /// Session completed with results
     SessionCompleted { results: Vec<HandlerResult> },
@@ -745,7 +747,14 @@ async fn handle_session_websocket(mut socket: TungsteniteStream, state: Arc<AppS
     static ADMIT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
     let mut admitting = None;
     let mut proxy = None;
-    let requested_proxy = session_data.get("protocol").map(String::as_str) == Some("proxy-tls-v1");
+    let requested_proxy = match session_data.get("protocol").map(String::as_str) {
+        None => false,
+        Some("proxy-tls-v1") => true,
+        _ => {
+            send_error(&mut socket, "Unsupported proof protocol").await;
+            return;
+        }
+    };
     if requested_proxy && (state.compute.is_none() || std::env::var("TLSN_PROXY_TLS").as_deref() != Ok("true")) {
         send_error(&mut socket, "Proxy verification unavailable").await;
         return;
@@ -846,6 +855,8 @@ async fn handle_session_websocket(mut socket: TungsteniteStream, state: Arc<AppS
     // Publish the session only after the data socket can attach.
     // The upper bound includes legacy request headers. The negotiated GET
     // still has to fit 384 or 512 bytes for compact preprocessing.
+    let status_ack = state.compute.is_some()
+        && session_data.get("statusAckV1").map(String::as_str) == Some("true");
     let compact = (proxy.is_none() && expires.is_some() && matches!(max_sent_data, 512 | 768)).then_some(true);
     if !send_server_message(
         &mut socket,
@@ -856,6 +867,7 @@ async fn handle_session_websocket(mut socket: TungsteniteStream, state: Arc<AppS
             compact_mpc_v1: compact,
             compact_mpc_v2: compact,
             proxy_tls_v1: proxy.map(|_| true),
+            status_ack_v1: status_ack.then_some(true),
         },
     )
     .await
@@ -886,6 +898,16 @@ async fn handle_session_websocket(mut socket: TungsteniteStream, state: Arc<AppS
         "[{}] Verifier task spawned, waiting for prover connection and reveal config",
         session_id
     );
+
+    if status_ack {
+        // Managed mode has no caller-selected handlers, receipts or webhook.
+        // The TLSN stream authenticates all actual disclosures and commitments.
+        // Empty handler metadata grants no authority to the client. Keep all
+        // request, binding, game and field checks in run_verifier_task.
+        let _ = reveal_config_tx.send(RevealConfig { sent: vec![], recv: vec![] });
+        let _ = timeout(Duration::from_secs(2), socket.close(None)).await;
+        return;
+    }
 
     // The proof can fail before reveal_config. Report that failure immediately
     // instead of leaving the phone waiting on the otherwise idle control socket.

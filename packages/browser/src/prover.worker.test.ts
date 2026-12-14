@@ -340,3 +340,73 @@ it('a lost acknowledgement and reload skip exactly the roles Edge accepted with 
   expect(modes).toEqual(['Proxy', 'Proxy', 'Proxy']);
   expect(relayCalls).toHaveLength(4); // Sign-in and the three private preflight GETs only.
 });
+
+it('closes the negotiated control channel and resumes at rating after a mid-setup data drop', async () => {
+  vi.useRealTimers();
+  expiresAt = Date.now() + 60_000;
+  const registered: string[] = [];
+  const closed = new Set<number>();
+  let checkpoint = '', accepted = '', role = '', binding = '';
+  let disconnect: () => void;
+  const events: ProofProgress[] = [];
+  const completed: string[] = [];
+  vi.stubGlobal('fetch', async (url: URL, opts: RequestInit) => {
+    if (url.pathname === '/challenge/ticket') return Response.json({
+      managedCompute: true, resumeV1: true, expiresAt, challenge: { game: 'maimai' },
+    });
+    expect(url.pathname).toBe('/challenge/status');
+    binding = JSON.parse(opts.body as string).binding;
+    return Response.json({ state: 'pending', completed: accepted && binding === accepted ? completed : [], exhausted: [], delivering: false });
+  });
+  vi.stubGlobal('WebSocket', class {
+    onopen!: () => void;
+    onmessage!: (event: { data: string }) => void;
+    id = registered.length;
+    constructor() { queueMicrotask(() => this.onopen()); }
+    send(text: string) {
+      const data = JSON.parse(text);
+      expect(data.type).toBe('register');
+      expect(data.sessionData.statusAckV1).toBe('true');
+      role = data.sessionData.role;
+      registered.push(role);
+      this.onmessage({ data: JSON.stringify({ type: 'session_registered', sessionId: 'fixture', statusAckV1: true }) });
+    }
+    close() { closed.add(this.id); }
+  });
+  socket.mockImplementation(async (_url, registration, onDisconnect) => {
+    if (!registration) disconnect = onDisconnect;
+    return { close: vi.fn(), sentBytes: 0, receivedBytes: 0 };
+  });
+  const encode = (text: string) => new TextEncoder().encode(text);
+  loadWasm.mockResolvedValue({
+    private_https_request: async () => ({ ...ok, headers: [['set-cookie', 'userId=fixture-session; Path=/']] }),
+    Prover: class {
+      async setup() {
+        expect(closed.has(registered.length - 1)).toBe(true);
+        if (registered.length === 2) { disconnect(); throw Error('socket lost'); }
+        if (role === 'record') throw Error('fixture finished');
+      }
+      async send_request() { return {status: 200}; }
+      transcript() {
+        const body = role === 'account' ? '<div class="see_through_block m_t_5 m_b_5 p_5 t_c f_15">1234567890123</div>' : '<div class="rating_block">15000</div>';
+        return {sent: encode('GET / HTTP/1.1\r\nCookie: userId=fixture-session\r\n\r\n'),
+          recv: encode('HTTP/1.1 200 OK\r\nContent-Length: ' + body.length + '\r\n\r\n' + body)};
+      }
+      async reveal_with_blinder() { accepted ||= binding; completed.push(role); }
+      free() {}
+    },
+  });
+  const start = () => api.init(ticket, 'https://verifier.test', vi.fn(), undefined, checkpoint,
+    data => { checkpoint = data; return true; });
+  await start();
+  await api.openLogin();
+  await expect(api.prove(detail, e => events.push(e))).rejects.toThrow('socket lost');
+  expect(events.at(-1)).toEqual({role: 'rating', phase: 'failed', reason: 'connection'});
+  vi.resetModules();
+  await import('./prover.worker');
+  api = expose.mock.calls.at(-1)![0];
+  expect(await start()).toMatchObject({ restored: true, completed: ['account'] });
+  await expect(api.prove(detail, vi.fn())).rejects.toThrow('fixture finished');
+  expect(registered).toEqual(['account', 'rating', 'rating', 'record']);
+  expect(completed).toEqual(['account', 'rating']);
+});

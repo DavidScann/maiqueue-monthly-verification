@@ -266,7 +266,7 @@ describe("verification progress", () => {
       expect($("scan-log").childElementCount).toBe(entries);
       expect(terminate).not.toHaveBeenCalled();
     }
-    await vi.advanceTimersByTimeAsync(165_000);
+    await vi.advanceTimersByTimeAsync(330_000);
     expect(terminate).toHaveBeenCalledOnce();
     expect($("error").textContent).toContain("timed out");
   });
@@ -361,7 +361,7 @@ describe("verification progress", () => {
     api.prove.mockImplementationOnce(() => new Promise(() => {}));
     vi.useFakeTimers();
     $("prove").click();
-    await vi.advanceTimersByTimeAsync(165000);
+    await vi.advanceTimersByTimeAsync(330_000);
     expect($("error").textContent).toContain("timed out");
     expect(terminate).toHaveBeenCalled();
     expect($("activity-spinner").hidden).toBe(true);

@@ -37,6 +37,19 @@ afterEach(() => {
 });
 
 describe('proof uploads', () => {
+  it('reports a dropped proof socket once, and ignores an intentional close', async () => {
+    const interrupted = vi.fn();
+    for (const drop of [false, true]) {
+      const ready = socket('wss://verifier.test/', undefined, interrupted);
+      ws.open();
+      const io = await ready;
+      const read = io.read();
+      if (drop) { ws.onerror(); ws.onclose(); }
+      else await io.close();
+      expect(await read).toBeNull();
+      expect(interrupted).toHaveBeenCalledTimes(drop ? 1 : 0);
+    }
+  });
   it('reports bytes drained from the browser and pauses writes between the watermarks', async () => {
     const io = await open();
     expect(io.write(new Uint8Array(high - 1))).toBeUndefined();
@@ -66,13 +79,13 @@ describe('proof uploads', () => {
     expect(ws.send).toHaveBeenCalledWith(Uint8Array.of(2, 3));
   });
 
-  it('allows a slow upload to progress beyond two minutes, then closes after two idle minutes', async () => {
+  it('allows a slow upload to progress beyond two minutes, then closes after five idle minutes', async () => {
     const io = await open();
     const read = io.read();
     const failed = expect(io.write(new Uint8Array(high))).rejects.toThrow('Upload stalled');
     await vi.advanceTimersByTimeAsync(110_000);
     ws.bufferedAmount -= 1024;
-    await vi.advanceTimersByTimeAsync(119_000);
+    await vi.advanceTimersByTimeAsync(299_000);
     expect(ws.readyState).toBe(TestSocket.OPEN);
     await vi.advanceTimersByTimeAsync(2_000);
     await failed;

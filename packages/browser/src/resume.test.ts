@@ -54,3 +54,18 @@ it('uses a real SIMD capability probe before downloads', () => {
   vi.spyOn(WebAssembly, 'validate').mockReturnValue(false);
   expect(requireSimd).toThrow(/SIMD.*iOS 16.4/);
 });
+
+it('recovers a lost acknowledgement without registering another proof', async () => {
+  const { confirmPart } = await import('./resume');
+  vi.useFakeTimers();
+  const pending = { state: 'pending', delivering: false, completed: [], exhausted: [] };
+  const fetcher = vi.fn().mockRejectedValueOnce(Error('offline'))
+    .mockResolvedValueOnce(Response.json(pending))
+    .mockResolvedValueOnce(Response.json({ ...pending, completed: ['account'] }));
+  vi.stubGlobal('fetch', fetcher);
+  const receipt = confirmPart('https://fixture.test', 'synthetic', 'a'.repeat(64), 'account', Date.now() + 60_000);
+  await vi.advanceTimersByTimeAsync(3000);
+  await receipt;
+  expect(fetcher).toHaveBeenCalledTimes(3);
+  for (const [url] of fetcher.mock.calls) expect(url.pathname).toBe('/challenge/status');
+});

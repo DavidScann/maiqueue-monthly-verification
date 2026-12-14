@@ -61,9 +61,9 @@ export function proofTlsRelay(io: Io): Io {
 const HIGH_WATER = 256 * 1024;
 const LOW_WATER = 64 * 1024;
 const MAX_QUEUED = 4 * 1024 * 1024;
-const MAX_STALL_MS = 120_000;
+const MAX_STALL_MS = 300_000;
 
-export async function socket(url: string, registration?: unknown): Promise<Io> {
+export async function socket(url: string, registration?: unknown, onDisconnect?: () => void): Promise<Io> {
   return new Promise((resolve, reject) => {
     const ws = new WebSocket(url);
     ws.binaryType = 'arraybuffer';
@@ -71,6 +71,7 @@ export async function socket(url: string, registration?: unknown): Promise<Io> {
     let queued = 0, written = 0, consumed = 0;
     let waiting: ((bytes: Uint8Array | null) => void) | null = null;
     let ended = false;
+    let closing = false;
     let connected = false;
     const timer = setTimeout(() => {
       reject(Error('Connection timed out'));
@@ -82,7 +83,9 @@ export async function socket(url: string, registration?: unknown): Promise<Io> {
       resolve(io);
     }
     function finish() {
+      if (ended) return;
       ended = true;
+      if (connected && !closing) onDisconnect?.();
       waiting?.(null);
       waiting = null;
       clearTimeout(timer);
@@ -126,7 +129,7 @@ export async function socket(url: string, registration?: unknown): Promise<Io> {
         written += bytes.byteLength;
         if (ws.bufferedAmount >= HIGH_WATER) return drain();
       },
-      async close() { ws.close(); },
+      async close() { closing = true; ws.close(); },
     };
     ws.onopen = () => {
       if (registration) ws.send(JSON.stringify(registration));

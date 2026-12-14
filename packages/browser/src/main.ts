@@ -38,7 +38,9 @@ const ticket = new URLSearchParams(location.hash.slice(1)).get("ticket") || "";
 // SEGA keeps one game-site session per account. The newest verification tab
 // takes priority: its sign-in stops older tabs for the same game, which would
 // otherwise keep signing each other out.
-const tabId = crypto.randomUUID();
+// A channel never echoes its own messages. Older devices may lack randomUUID
+// and still need to reach the SIMD error message below.
+const tabId = crypto.randomUUID?.() ?? crypto.getRandomValues(new Uint32Array(4)).join('-');
 let signedIn = false;
 let sessions: BroadcastChannel | undefined;
 try { sessions = new BroadcastChannel("maiqueue-sega-session"); } catch { /* Older browsers keep the server-side recovery. */ }
@@ -89,7 +91,7 @@ function tickActivity() {
     $("activity-wait").textContent = "waiting for this step to finish. keep Safari or your browser in the foreground; don’t refresh this tab.";
     $("activity-wait").hidden = false;
   }
-  if (Date.now() - activityUpdated >= 165000) stall?.();
+  if (Date.now() - activityUpdated >= (stopProof ? 330_000 : 165_000)) stall?.();
 }
 function proofProgress(event: ProofProgress) {
   if (stopped || !stopProof) return;
