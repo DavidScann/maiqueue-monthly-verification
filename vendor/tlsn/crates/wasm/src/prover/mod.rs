@@ -105,10 +105,7 @@ impl JsProver {
             (ProverMode::Mpc, None) => {
                 return Err(JsError::new("server_io is required in MPC mode"));
             }
-            #[cfg(not(feature = "browser-prover"))]
             (ProverMode::Proxy, None) => self.inner.send_request_proxy(core_request).await,
-            #[cfg(feature = "browser-prover")]
-            (ProverMode::Proxy, None) => return Err(JsError::new("Browser proofs require MPC")),
             (ProverMode::Proxy, Some(_)) => {
                 return Err(JsError::new("server_io must not be provided in proxy mode"));
             }
@@ -195,10 +192,7 @@ fn convert_prover_config(config: ProverConfig) -> Result<CoreProverConfig> {
 
     builder = builder.mode(match config.mode {
         crate::prover::config::ProverMode::Mpc => tlsn_sdk_core::ProverMode::Mpc,
-        #[cfg(not(feature = "browser-prover"))]
         crate::prover::config::ProverMode::Proxy => tlsn_sdk_core::ProverMode::Proxy,
-        #[cfg(feature = "browser-prover")]
-        crate::prover::config::ProverMode::Proxy => return Err(JsError::new("Browser proofs require MPC")),
     });
 
     if let Some(value) = config.max_sent_records {

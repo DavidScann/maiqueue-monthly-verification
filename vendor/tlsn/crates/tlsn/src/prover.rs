@@ -473,6 +473,8 @@ where
             .server_to_client
             .poll_read_to(cx, state.server_socket.as_mut())
         {
+            // A partial write into the proxy mux may be the last ready event.
+            Poll::Ready(Ok(n)) if n > 0 => cx.waker().wake_by_ref(),
             // do not attempt to write into closed sockets
             Poll::Ready(Err(err)) if matches!(err.kind(), std::io::ErrorKind::BrokenPipe) => {}
             Poll::Ready(Err(err)) if matches!(err.kind(), std::io::ErrorKind::ConnectionReset) => {}

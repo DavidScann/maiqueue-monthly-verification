@@ -216,6 +216,9 @@ impl TlsClient for ProxyTlsClient {
                         .with_msg("rustls error")
                         .with_source(err)
                 })?;
+                if self.server_closed && self.conn.is_handshaking() {
+                    return Poll::Ready(Err(TlsnError::io().with_msg("server closed during TLS handshake")));
+                }
                 if !self.conn.is_handshaking() {
                     let now = web_time::UNIX_EPOCH
                         .elapsed()
