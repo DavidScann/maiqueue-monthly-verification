@@ -33,3 +33,6 @@ artifacts/
 packages/browser/public/THIRD_PARTY_NOTICES.txt
 *.p12
 *.pfx
+
+# Local worktrees
+.worktrees/
