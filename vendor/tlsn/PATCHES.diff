@@ -2386,7 +2386,19 @@
  web = ["dep:web-spawn"]
 --- a/crates/tlsn/src/deps.rs
 +++ b/crates/tlsn/src/deps.rs
-@@ -76,8 +76,24 @@
+@@ -13,6 +13,11 @@
+ mod verifier;
+ pub(crate) use verifier::{VerifierMpcDeps, VerifierProxyDeps, VerifierZk};
+ 
++// Smaller consistency-check batches bound temporary proof memory. Both peers
++// must use the same target. Leave all existing wire profiles at MPZ defaults.
++#[cfg(feature = "experimental-mpc-v3")]
++const V3_CHECK_BATCH: usize = 32_768;
++
+ #[derive(Debug)]
+ pub(crate) enum ProverDeps {
+     Mpc(ProverMpcDeps),
+@@ -76,8 +81,24 @@
          builder.max_recv_records_online(max_recv_records_online);
      }
  
@@ -2413,6 +2425,46 @@
      }
  
      builder.build().unwrap()
+--- a/crates/tlsn/src/deps/prover.rs
++++ b/crates/tlsn/src/deps/prover.rs
+@@ -83,7 +83,16 @@
+ 
+         let zk = cfg_select! {
+             tlsn_insecure => { mpz_ideal_vm::IdealVm::new() }
+-            _ => { ProverZk::new(Default::default(), rcot_recv.clone()) }
++            _ => {{
++                let zk_config = mpz_zk::ProverConfig::default();
++                #[cfg(feature = "experimental-mpc-v3")]
++                let zk_config = if matches!(config.network(), super::NetworkSetting::CompactV3) {
++                    mpz_zk::ProverConfig::builder().batch_size(super::V3_CHECK_BATCH).build().unwrap()
++                } else {
++                    zk_config
++                };
++                ProverZk::new(zk_config, rcot_recv.clone())
++            }}
+         };
+ 
+         let vm = Arc::new(Mutex::new(Deap::new(tlsn_deap::Role::Leader, mpc, zk)));
+--- a/crates/tlsn/src/deps/verifier.rs
++++ b/crates/tlsn/src/deps/verifier.rs
+@@ -81,7 +81,16 @@
+ 
+         let zk = cfg_select! {
+             tlsn_insecure => { mpz_ideal_vm::IdealVm::new() }
+-            _ => { VerifierZk::new(Default::default(), delta, rcot_send.clone()) }
++            _ => {{
++                let zk_config = mpz_zk::VerifierConfig::default();
++                #[cfg(feature = "experimental-mpc-v3")]
++                let zk_config = if matches!(config.network(), super::NetworkSetting::CompactV3) {
++                    mpz_zk::VerifierConfig::builder().batch_size(super::V3_CHECK_BATCH).build().unwrap()
++                } else {
++                    zk_config
++                };
++                VerifierZk::new(zk_config, delta, rcot_send.clone())
++            }}
+         };
+ 
+         let vm = Arc::new(Mutex::new(Deap::new(tlsn_deap::Role::Follower, mpc, zk)));
 --- a/crates/tlsn/src/prover/prove.rs
 +++ b/crates/tlsn/src/prover/prove.rs
 @@ -87,6 +87,7 @@

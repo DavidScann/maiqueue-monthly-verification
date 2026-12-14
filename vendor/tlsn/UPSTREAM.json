@@ -181,7 +181,17 @@
     {
       "path": "crates/tlsn/src/deps.rs",
       "upstreamSha256": "2f26c23acb4439e5e3c0b3c66122e790aac5fc544d34b880f710a98c52723ab3",
-      "sha256": "770261da2f9b558166ba3367219fec6b7be725a218eb19e50ba384b92b89a948"
+      "sha256": "c1409d36a1fd342d582a9a38a2430896c414f805bdfc89c67317c0d7fe1b4b53"
+    },
+    {
+      "path": "crates/tlsn/src/deps/prover.rs",
+      "upstreamSha256": "4b783ccab276641eb9f8b20a9658e680f0cb4bc8ccd68a1da2c95092a71171ea",
+      "sha256": "7fa9224e6c87c507119b9f5eb93006b9a420d0a4e0c030e1eb02ad9889c452fe"
+    },
+    {
+      "path": "crates/tlsn/src/deps/verifier.rs",
+      "upstreamSha256": "b535ab21ba253ef7b117c0a06a1956f579cdd72163e0695102ac22aaf0d99574",
+      "sha256": "295271b0449c26b67144bb3d81647d6b8531a7b85697aa29da674283c5ca1e12"
     },
     {
       "path": "crates/tlsn/src/prover/prove.rs",

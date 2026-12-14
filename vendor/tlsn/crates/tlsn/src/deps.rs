@@ -13,6 +13,11 @@ pub(crate) use prover::{ProverMpc, ProverMpcDeps, ProverProxyDeps, ProverZk};
 mod verifier;
 pub(crate) use verifier::{VerifierMpcDeps, VerifierProxyDeps, VerifierZk};
 
+// Smaller consistency-check batches bound temporary proof memory. Both peers
+// must use the same target. Leave all existing wire profiles at MPZ defaults.
+#[cfg(feature = "experimental-mpc-v3")]
+const V3_CHECK_BATCH: usize = 32_768;
+
 #[derive(Debug)]
 pub(crate) enum ProverDeps {
     Mpc(ProverMpcDeps),
