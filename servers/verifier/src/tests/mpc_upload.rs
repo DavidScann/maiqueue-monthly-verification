@@ -332,6 +332,15 @@ enum Profile {
 }
 
 async fn measure(roles: Range<usize>, profile: Profile, blinder: [u8; 16]) -> Transfer {
+    measure_version(roles, profile, blinder, false).await
+}
+
+async fn measure_version(
+    roles: Range<usize>,
+    profile: Profile,
+    blinder: [u8; 16],
+    v3: bool,
+) -> Transfer {
     use std::future::IntoFuture;
     let shape = match profile {
         Profile::OriginBudget | Profile::OriginExact => {
@@ -359,7 +368,13 @@ async fn measure(roles: Range<usize>, profile: Profile, blinder: [u8; 16]) -> Tr
     let cfg = MpcTlsConfig::builder()
         .max_sent_data(allowance)
         .max_recv_data(LIMIT);
-    let cfg = if matches!(profile, Profile::Bounded | Profile::BoundedShort) {
+    let cfg = if v3 {
+        assert!(matches!(
+            profile,
+            Profile::V2 | Profile::V2Short | Profile::OriginBudget | Profile::OriginExact
+        ));
+        cfg.network(NetworkSetting::CompactV3)
+    } else if matches!(profile, Profile::Bounded | Profile::BoundedShort) {
         cfg.network(NetworkSetting::BoundedGhash)
     } else if matches!(
         profile,
@@ -486,7 +501,7 @@ async fn measure(roles: Range<usize>, profile: Profile, blinder: [u8; 16]) -> Tr
         // The GHASH-only comparator is a laboratory control.
         assert_eq!(
             supported_managed_mpc(v.config()),
-            single && !matches!(profile, Profile::Bounded | Profile::BoundedShort)
+            single && !v3 && !matches!(profile, Profile::Bounded | Profile::BoundedShort)
         );
         let v = v.accept().await.unwrap().run().await.unwrap();
         let (out, v) = v.verify().await.unwrap().accept().await.unwrap();
@@ -530,7 +545,7 @@ async fn measure(roles: Range<usize>, profile: Profile, blinder: [u8; 16]) -> Tr
         assert!(!matches_bindings(&f.cookies, &commitments[..2], &digest));
     }
     println!(
-        "{profile:?} roles={roles:?} request={} allowance={allowance} response={} setup={setup} total={total} download={download}",
+        "{profile:?} v3={v3} roles={roles:?} request={} allowance={allowance} response={} setup={setup} total={total} download={download}",
         f.sent.len(), f.received.len()
     );
     Transfer {
@@ -613,6 +628,44 @@ async fn compare_setup_and_full_upload() {
         assert!(combined.total < sums[&Short].total);
         assert!(exact.total < combined.total);
         assert!(short.total < exact.total);
+    })
+    .await
+    .unwrap();
+}
+
+// Compare identical HTTP and disclosure plans with fresh, independent sessions.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "runs paired local MPC proofs for the experimental setup profile"]
+async fn compare_compact_v3() {
+    use Profile::*;
+    tokio::time::timeout(Duration::from_secs(240), async {
+        for profile in [V2Short, V2, OriginBudget, OriginExact] {
+            let mut totals = [Transfer::default(), Transfer::default()];
+            for (index, sum) in totals.iter_mut().enumerate() {
+                let blinder = *uuid::Uuid::new_v4().as_bytes();
+                let requests = if matches!(profile, V2Short | V2) {
+                    vec![0..1, 1..2, 2..3]
+                } else {
+                    vec![0..3]
+                };
+                for roles in requests {
+                    let t = measure_version(roles, profile, blinder, index == 1).await;
+                    sum.setup += t.setup;
+                    sum.total += t.total;
+                    sum.download += t.download;
+                }
+                println!(
+                    "paired {profile:?} v3={} setup={} total={} download={}",
+                    index == 1,
+                    sum.setup,
+                    sum.total,
+                    sum.download
+                );
+            }
+            let [before, after] = totals;
+            assert!(after.setup < before.setup && after.total < before.total);
+            assert!(after.total + after.download < before.total + before.download);
+        }
     })
     .await
     .unwrap();

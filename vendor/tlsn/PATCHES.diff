@@ -323,24 +323,33 @@
  thiserror = { workspace = true }
 --- a/crates/components/hmac-sha256/src/config.rs
 +++ b/crates/components/hmac-sha256/src/config.rs
-@@ -5,6 +5,8 @@
+@@ -5,6 +5,10 @@
  pub enum NetworkMode {
      /// Computes some hashes locally.
      Reduced,
 +    /// Both peers expand the public HMAC message schedule locally.
 +    PublicSchedule,
++    /// Add each public SHA-256 round constant to the schedule before MPC.
++    FoldedSchedule,
      /// Computes the whole PRF in MPC.
      Normal,
  }
 --- a/crates/components/hmac-sha256/src/lib.rs
 +++ b/crates/components/hmac-sha256/src/lib.rs
-@@ -89,6 +89,13 @@
+@@ -89,6 +89,20 @@
      }
  
      #[tokio::test]
 +    async fn test_prf_public_schedule() {
 +        for mode in [MSMode::Standard, MSMode::Extended, MSMode::Direct] {
 +            test_prf(NetworkMode::PublicSchedule, mode).await;
++        }
++    }
++
++    #[tokio::test]
++    async fn test_prf_folded_schedule() {
++        for mode in [MSMode::Standard, MSMode::Extended, MSMode::Direct] {
++            test_prf(NetworkMode::FoldedSchedule, mode).await;
 +        }
 +    }
 +
@@ -360,10 +369,10 @@
 -                inner_partial,
 -                ms_mode,
 -            )?),
-+            NetworkMode::Reduced | NetworkMode::PublicSchedule => {
++            NetworkMode::Reduced | NetworkMode::PublicSchedule | NetworkMode::FoldedSchedule => {
 +                Self::Reduced(reduced::PrfFunction::alloc_master_secret(
 +                    vm,
-+                    matches!(network, NetworkMode::PublicSchedule),
++                    network,
 +                    outer_partial,
 +                    inner_partial,
 +                    ms_mode,
@@ -381,10 +390,10 @@
 -                outer_partial,
 -                inner_partial,
 -            )?),
-+            NetworkMode::Reduced | NetworkMode::PublicSchedule => {
++            NetworkMode::Reduced | NetworkMode::PublicSchedule | NetworkMode::FoldedSchedule => {
 +                Self::Reduced(reduced::PrfFunction::alloc_key_expansion(
 +                    vm,
-+                    matches!(network, NetworkMode::PublicSchedule),
++                    network,
 +                    outer_partial,
 +                    inner_partial,
 +                )?)
@@ -401,10 +410,10 @@
 -                outer_partial,
 -                inner_partial,
 -            )?),
-+            NetworkMode::Reduced | NetworkMode::PublicSchedule => {
++            NetworkMode::Reduced | NetworkMode::PublicSchedule | NetworkMode::FoldedSchedule => {
 +                Self::Reduced(reduced::PrfFunction::alloc_client_finished(
 +                    vm,
-+                    matches!(network, NetworkMode::PublicSchedule),
++                    network,
 +                    outer_partial,
 +                    inner_partial,
 +                )?)
@@ -421,10 +430,10 @@
 -                outer_partial,
 -                inner_partial,
 -            )?),
-+            NetworkMode::Reduced | NetworkMode::PublicSchedule => {
++            NetworkMode::Reduced | NetworkMode::PublicSchedule | NetworkMode::FoldedSchedule => {
 +                Self::Reduced(reduced::PrfFunction::alloc_server_finished(
 +                    vm,
-+                    matches!(network, NetworkMode::PublicSchedule),
++                    network,
 +                    outer_partial,
 +                    inner_partial,
 +                )?)
@@ -434,18 +443,23 @@
                  outer_partial,
 --- a/crates/components/hmac-sha256/src/prf/function/reduced.rs
 +++ b/crates/components/hmac-sha256/src/prf/function/reduced.rs
-@@ -1,5 +1,6 @@
+@@ -1,8 +1,10 @@
  //! Computes some hashes of the PRF locally.
  
++mod folded;
 +mod schedule;
  use std::collections::VecDeque;
  
- use crate::{MSMode, PrfError, hmac::hmac_sha256, sha256, state_to_bytes};
-@@ -52,13 +53,28 @@
+-use crate::{MSMode, PrfError, hmac::hmac_sha256, sha256, state_to_bytes};
++use crate::{MSMode, NetworkMode, PrfError, hmac::hmac_sha256, sha256, state_to_bytes};
+ use mpz_core::bitvec::BitVec;
+ use mpz_hash::sha256::Sha256;
+ use mpz_vm_core::{
+@@ -52,13 +54,28 @@
  
      pub(crate) fn alloc_master_secret(
          vm: &mut dyn Vm<Binary>,
-+        use_schedule: bool,
++        network: NetworkMode,
          outer_partial: Sha256,
          inner_partial: Sha256,
          ms_mode: MSMode,
@@ -455,7 +469,7 @@
 -            MSMode::Extended => Self::alloc(vm, Self::EMS_LABEL, outer_partial, inner_partial, 48),
 +            MSMode::Standard => Self::alloc(
 +                vm,
-+                use_schedule,
++                network,
 +                Self::MS_LABEL,
 +                outer_partial,
 +                inner_partial,
@@ -463,7 +477,7 @@
 +            ),
 +            MSMode::Extended => Self::alloc(
 +                vm,
-+                use_schedule,
++                network,
 +                Self::EMS_LABEL,
 +                outer_partial,
 +                inner_partial,
@@ -472,18 +486,18 @@
              MSMode::Direct => {
                  unreachable!("alloc_master_secret is never called in MSMode::Direct")
              }
-@@ -67,26 +83,50 @@
+@@ -67,26 +84,50 @@
  
      pub(crate) fn alloc_key_expansion(
          vm: &mut dyn Vm<Binary>,
-+        use_schedule: bool,
++        network: NetworkMode,
          outer_partial: Sha256,
          inner_partial: Sha256,
      ) -> Result<Self, PrfError> {
 -        Self::alloc(vm, Self::KEY_LABEL, outer_partial, inner_partial, 40)
 +        Self::alloc(
 +            vm,
-+            use_schedule,
++            network,
 +            Self::KEY_LABEL,
 +            outer_partial,
 +            inner_partial,
@@ -493,14 +507,14 @@
  
      pub(crate) fn alloc_client_finished(
          vm: &mut dyn Vm<Binary>,
-+        use_schedule: bool,
++        network: NetworkMode,
          outer_partial: Sha256,
          inner_partial: Sha256,
      ) -> Result<Self, PrfError> {
 -        Self::alloc(vm, Self::CF_LABEL, outer_partial, inner_partial, 12)
 +        Self::alloc(
 +            vm,
-+            use_schedule,
++            network,
 +            Self::CF_LABEL,
 +            outer_partial,
 +            inner_partial,
@@ -510,14 +524,14 @@
  
      pub(crate) fn alloc_server_finished(
          vm: &mut dyn Vm<Binary>,
-+        use_schedule: bool,
++        network: NetworkMode,
          outer_partial: Sha256,
          inner_partial: Sha256,
      ) -> Result<Self, PrfError> {
 -        Self::alloc(vm, Self::SF_LABEL, outer_partial, inner_partial, 12)
 +        Self::alloc(
 +            vm,
-+            use_schedule,
++            network,
 +            Self::SF_LABEL,
 +            outer_partial,
 +            inner_partial,
@@ -526,35 +540,35 @@
      }
  
      pub(crate) fn wants_flush(&self) -> bool {
-@@ -179,6 +219,7 @@
+@@ -179,6 +220,7 @@
  
      fn alloc(
          vm: &mut dyn Vm<Binary>,
-+        use_schedule: bool,
++        network: NetworkMode,
          label: &'static [u8],
          outer_partial: Sha256,
          inner_partial: Sha256,
-@@ -204,8 +245,7 @@
+@@ -204,8 +246,7 @@
  
          for _ in 0..iterations {
              // setup A[i]
 -            let inner_local: Array<U8, 32> = vm.alloc().map_err(PrfError::vm)?;
 -            let output = hmac_sha256(vm, outer_partial.clone(), inner_local)?;
-+            let (inner_local, output) = InnerInput::allocate(vm, &outer_partial, use_schedule)?;
++            let (inner_local, output) = InnerInput::allocate(vm, &outer_partial, network)?;
  
              let output = vm.decode(output).map_err(PrfError::vm)?;
              let a_hash = AHash {
-@@ -216,8 +256,7 @@
+@@ -216,8 +257,7 @@
              prf.a.push_front(a_hash);
  
              // setup P[i]
 -            let inner_local: Array<U8, 32> = vm.alloc().map_err(PrfError::vm)?;
 -            let output = hmac_sha256(vm, outer_partial.clone(), inner_local)?;
-+            let (inner_local, output) = InnerInput::allocate(vm, &outer_partial, use_schedule)?;
++            let (inner_local, output) = InnerInput::allocate(vm, &outer_partial, network)?;
              let p_hash = PHash {
                  inner_local,
                  output,
-@@ -229,18 +268,52 @@
+@@ -229,18 +269,66 @@
      }
  }
  
@@ -564,20 +578,30 @@
 +enum InnerInput {
 +    Digest(Array<U8, 32>),
 +    Expanded(schedule::Schedule),
++    Folded(schedule::Schedule),
 +}
 +
 +impl InnerInput {
 +    fn allocate(
 +        vm: &mut dyn Vm<Binary>,
 +        outer: &Sha256,
-+        use_schedule: bool,
++        network: NetworkMode,
 +    ) -> Result<(Self, Array<U8, 32>), PrfError> {
-+        if use_schedule {
-+            let input = vm.alloc().map_err(PrfError::vm)?;
-+            Ok((Self::Expanded(input), schedule::outer(vm, outer, input)?))
-+        } else {
-+            let input = vm.alloc().map_err(PrfError::vm)?;
-+            Ok((Self::Digest(input), hmac_sha256(vm, outer.clone(), input)?))
++        match network {
++            NetworkMode::Reduced => {
++                let input = vm.alloc().map_err(PrfError::vm)?;
++                Ok((Self::Digest(input), hmac_sha256(vm, outer.clone(), input)?))
++            }
++            NetworkMode::PublicSchedule | NetworkMode::FoldedSchedule => {
++                let input = vm.alloc().map_err(PrfError::vm)?;
++                let (kind, circuit) = if matches!(network, NetworkMode::FoldedSchedule) {
++                    (Self::Folded(input), folded::CIRCUIT.clone())
++                } else {
++                    (Self::Expanded(input), schedule::circuit())
++                };
++                Ok((kind, schedule::outer(vm, outer, input, circuit)?))
++            }
++            NetworkMode::Normal => Err(PrfError::config("expected a reduced PRF mode")),
 +        }
 +    }
 +}
@@ -602,17 +626,21 @@
 +            vm.assign(input, digest).map_err(PrfError::vm)?;
 +            vm.commit(input).map_err(PrfError::vm)?;
 +        }
-+        InnerInput::Expanded(input) => {
++        InnerInput::Expanded(input) | InnerInput::Folded(input) => {
++            let words = if matches!(inner_local, InnerInput::Folded(_)) {
++                folded::expand(digest)
++            } else {
++                schedule::expand(digest)
++            };
 +            vm.mark_public(input).map_err(PrfError::vm)?;
-+            vm.assign(input, schedule::expand(digest))
-+                .map_err(PrfError::vm)?;
++            vm.assign(input, words).map_err(PrfError::vm)?;
 +            vm.commit(input).map_err(PrfError::vm)?;
 +        }
 +    }
  
      Ok(())
  }
-@@ -249,12 +322,12 @@
+@@ -249,12 +337,12 @@
  /// reduced Prf we need to decode this output.
  #[derive(Debug)]
  struct AHash {
@@ -628,8 +656,140 @@
      output: Array<U8, 32>,
  }
 --- /dev/null
++++ b/crates/components/hmac-sha256/src/prf/function/reduced/folded.rs
+@@ -0,0 +1,129 @@
++//! SHA-256 final compression for reduced HMAC with a public W[t] + K[t].
++//! Both peers compute the schedule independently from the same inner digest.
++//! All processing of the outer state, including the feed-forward, stays in MPC.
++use super::schedule::padded;
++use mpz_circuits::{
++    Circuit, CircuitBuilder, Feed, Node,
++    ops::{and, wrapping_add, xor},
++};
++use std::{
++    array::from_fn,
++    sync::{Arc, LazyLock},
++};
++
++// SHA-256 round constants, FIPS 180-4 section 4.2.2.
++const K: [u32; 64] = [
++    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
++    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
++    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
++    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
++    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
++    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
++    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
++    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
++];
++
++pub(super) fn expand(inner: [u8; 32]) -> [u8; 256] {
++    let mut w = [0u32; 64];
++    for (word, bytes) in w.iter_mut().zip(padded(inner).chunks_exact(4)) {
++        *word = u32::from_be_bytes(bytes.try_into().unwrap());
++    }
++    for t in 16..64 {
++        let x = w[t - 15];
++        let y = w[t - 2];
++        let s0 = x.rotate_right(7) ^ x.rotate_right(18) ^ (x >> 3);
++        let s1 = y.rotate_right(17) ^ y.rotate_right(19) ^ (y >> 10);
++        w[t] = w[t - 16]
++            .wrapping_add(s0)
++            .wrapping_add(w[t - 7])
++            .wrapping_add(s1);
++    }
++    // Fold the constants only after all W[t] have been expanded. MPZ consumes
++    // each 32-bit word least significant bit first.
++    let mut out = [0; 256];
++    for ((word, k), bytes) in w.into_iter().zip(K).zip(out.chunks_exact_mut(4)) {
++        bytes.copy_from_slice(&word.wrapping_add(k).to_le_bytes());
++    }
++    out
++}
++
++type Word = [Node<Feed>; 32];
++
++fn add(builder: &mut CircuitBuilder, x: Word, y: Word) -> Word {
++    wrapping_add(builder, &x, &y).try_into().unwrap()
++}
++
++fn sigma(builder: &mut CircuitBuilder, x: Word, [a, b, c]: [usize; 3]) -> Word {
++    // In LSB-first order rotation to the right reads higher-index inputs.
++    from_fn(|i| {
++        let ab = builder.add_xor_gate(x[(i + a) % 32], x[(i + b) % 32]);
++        builder.add_xor_gate(ab, x[(i + c) % 32])
++    })
++}
++
++pub(super) static CIRCUIT: LazyLock<Arc<Circuit>> = LazyLock::new(|| {
++    let mut builder = CircuitBuilder::new();
++    let vm = &mut builder;
++    let schedule: [Word; 64] = from_fn(|_| from_fn(|_| vm.add_input()));
++    let initial: [Word; 8] = from_fn(|_| from_fn(|_| vm.add_input()));
++    let mut state = initial;
++    for wk in schedule {
++        let [a, b, c, d, e, f, g, h] = state;
++        // Ch(e,f,g) = g ^ (e & (f ^ g)).
++        let fg = xor(vm, f, g);
++        let select = and(vm, e, fg);
++        let ch = xor(vm, g, select);
++        let s1 = sigma(vm, e, [6, 11, 25]);
++        let t1 = add(vm, h, wk);
++        let t1 = add(vm, t1, s1);
++        let t1 = add(vm, t1, ch);
++
++        // Maj(a,b,c) = a ^ ((a ^ b) & (a ^ c)).
++        let ab = xor(vm, a, b);
++        let ac = xor(vm, a, c);
++        let flip = and(vm, ab, ac);
++        let maj = xor(vm, a, flip);
++        let s0 = sigma(vm, a, [2, 13, 22]);
++        let t2 = add(vm, s0, maj);
++        state = [add(vm, t1, t2), a, b, c, add(vm, d, t1), e, f, g];
++    }
++    for (original, result) in initial.into_iter().zip(state) {
++        let word = add(vm, original, result);
++        // Return the eight state words as a big-endian HMAC digest.
++        for byte in word.chunks_exact(8).rev() {
++            for &bit in byte {
++                vm.add_output(bit);
++            }
++        }
++    }
++    Arc::new(builder.build().expect("valid SHA-256 compression circuit"))
++});
++
++#[test]
++fn folded_schedule_matches_rustcrypto_and_pinned_circuit() {
++    use crate::state_to_bytes;
++    use mpz_circuits::{SHA256_COMPRESS, evaluate};
++    use rand::{Rng, SeedableRng, rngs::StdRng};
++
++    assert_eq!(CIRCUIT.inputs().len(), 2048 + 256);
++    assert_eq!(CIRCUIT.outputs().len(), 256);
++    // Six 31-carry adds, Ch and Maj per round, then eight final adds.
++    assert_eq!(CIRCUIT.and_count(), 64 * (6 * 31 + 2 * 32) + 8 * 31);
++    let mut rng = StdRng::seed_from_u64(0x215f_96ab);
++    for case in 0..128 {
++        let (inner, state): ([u8; 32], [u32; 8]) = match case {
++            0 => ([0; 32], [0; 8]),
++            1 => ([255; 32], [u32::MAX; 8]),
++            2 => (from_fn(|i| i as u8), from_fn(|i| 1u32 << (4 * i))),
++            _ => rng.random(),
++        };
++        let msg = padded(inner);
++        let mut expected = state;
++        sha2::compress256(&mut expected, &[msg.into()]);
++        let pinned: [u32; 8] = evaluate!(SHA256_COMPRESS, msg, state).unwrap();
++        let plan = expand(inner);
++        let actual: [u8; 32] = evaluate!(CIRCUIT, plan, state).unwrap();
++        assert_eq!(expected, pinned);
++        assert_eq!(state_to_bytes(expected), actual);
++    }
++}
+--- /dev/null
 +++ b/crates/components/hmac-sha256/src/prf/function/reduced/schedule.rs
-@@ -0,0 +1,168 @@
+@@ -0,0 +1,173 @@
 +//! Split only the already-public digest in the reduced HMAC final compression.
 +//! Each side computes the public inputs independently. The outer state and all
 +//! of its dependents remain in MPC.
@@ -651,6 +811,7 @@
 +    vm: &mut dyn Vm<Binary>,
 +    outer_partial: &Sha256,
 +    schedule: Schedule,
++    circuit: Arc<Circuit>,
 +) -> Result<Array<U8, 32>, PrfError> {
 +    let (state, blocks) = outer_partial
 +        .state()
@@ -658,7 +819,7 @@
 +    if blocks != 1 || !outer_partial.is_empty() {
 +        return Err(PrfError::state("expected one whole HMAC outer block"));
 +    }
-+    let call = Call::builder(SPLIT.circuit.clone())
++    let call = Call::builder(circuit)
 +        .arg(schedule)
 +        .arg(state)
 +        .build()
@@ -666,11 +827,15 @@
 +    vm.call(call).map_err(PrfError::vm)
 +}
 +
++pub(super) fn circuit() -> Arc<Circuit> {
++    SPLIT.circuit.clone()
++}
++
 +pub(super) fn expand(inner: [u8; 32]) -> [u8; 256] {
 +    SPLIT.evaluate_public(&padded(inner))
 +}
 +
-+fn padded(inner: [u8; 32]) -> [u8; 64] {
++pub(super) fn padded(inner: [u8; 32]) -> [u8; 64] {
 +    let mut msg = [0u8; 64];
 +    msg[..32].copy_from_slice(&inner);
 +    msg[32] = 0x80;
@@ -856,7 +1021,7 @@
              transcript_commit: self.transcript_commit,
 --- a/crates/core/src/config/tls_commit/mpc.rs
 +++ b/crates/core/src/config/tls_commit/mpc.rs
-@@ -194,6 +194,11 @@
+@@ -194,6 +194,13 @@
      /// round-trips.
      #[default]
      Latency,
@@ -865,6 +1030,8 @@
 +    BoundedGhash,
 +    /// Bounded GHASH plus public SHA-256 message expansion in the reduced PRF.
 +    CompactV2,
++    /// Experimental folded SHA-256 schedule and shared outbound AES gates.
++    CompactV3,
  }
  
  /// Error for [`MpcTlsConfig`].
@@ -890,7 +1057,7 @@
  }
  
  impl Config {
-@@ -79,6 +81,12 @@
+@@ -79,6 +81,18 @@
          self
      }
  
@@ -900,10 +1067,16 @@
 +        self
 +    }
 +
++    /// Fold the public SHA-256 round constants into the reduced-mode schedule.
++    pub fn folded_schedule(&mut self) -> &mut Self {
++        self.prf = Some(NetworkMode::FoldedSchedule);
++        self
++    }
++
      /// Builds the configuration.
      pub fn build(&self) -> Result<Config, ConfigBuilderError> {
          let defer_decryption = self.defer_decryption.unwrap_or(true);
-@@ -112,6 +120,7 @@
+@@ -112,6 +126,7 @@
          let prf = self.prf.unwrap_or(NetworkMode::Normal);
  
          Ok(Config {
@@ -924,7 +1097,20 @@
      Io(std::io::Error),
 --- a/crates/mpc-tls/src/follower.rs
 +++ b/crates/mpc-tls/src/follower.rs
-@@ -124,14 +124,7 @@
+@@ -30,7 +30,11 @@
+ use tracing::{debug, instrument};
+ 
+ // Maximum handshake time difference in seconds.
+-const MAX_TIME_DIFF: u64 = 5;
++// Maiqueue: phone clocks drift, and on slow mobile uplinks the prover's
++// StartHandshake timestamp can queue behind buffered setup data. Five seconds
++// rejected real players. The time only selects the certificate validity
++// instant, so five minutes of tolerance has no practical security cost.
++const MAX_TIME_DIFF: u64 = 300;
+ 
+ /// MPC-TLS follower.
+ #[derive(Debug)]
+@@ -124,14 +128,7 @@
              let cf_vd = vm.decode(cf_vd).map_err(MpcTlsError::alloc)?;
              let sf_vd = vm.decode(sf_vd).map_err(MpcTlsError::alloc)?;
  
@@ -1291,7 +1477,7 @@
  rustls-webpki = { workspace = true, features = ["ring"] }
 --- a/crates/sdk-core/src/config.rs
 +++ b/crates/sdk-core/src/config.rs
-@@ -270,6 +270,10 @@
+@@ -270,6 +270,12 @@
      /// Optimized for low latency connections.
      #[default]
      Latency,
@@ -1299,15 +1485,18 @@
 +    BoundedGhash,
 +    /// Bounded GHASH plus public SHA-256 message expansion in the reduced PRF.
 +    CompactV2,
++    /// Experimental folded SHA-256 schedule and shared outbound AES gates.
++    CompactV3,
  }
  
  impl From<NetworkSetting> for tlsn::config::tls_commit::mpc::NetworkSetting {
-@@ -277,6 +281,8 @@
+@@ -277,6 +283,9 @@
          match value {
              NetworkSetting::Bandwidth => Self::Bandwidth,
              NetworkSetting::Latency => Self::Latency,
 +            NetworkSetting::BoundedGhash => Self::BoundedGhash,
 +            NetworkSetting::CompactV2 => Self::CompactV2,
++            NetworkSetting::CompactV3 => Self::CompactV3,
          }
      }
  }
@@ -1347,7 +1536,7 @@
  
 --- a/crates/tlsn/src/deps.rs
 +++ b/crates/tlsn/src/deps.rs
-@@ -76,8 +76,17 @@
+@@ -76,8 +76,20 @@
          builder.max_recv_records_online(max_recv_records_online);
      }
  
@@ -1360,6 +1549,9 @@
 +        }
 +        NetworkSetting::CompactV2 => {
 +            builder.public_schedule().bounded_ghash(true);
++        }
++        NetworkSetting::CompactV3 => {
++            builder.folded_schedule().bounded_ghash(true);
 +        }
 +        NetworkSetting::BoundedGhash => {
 +            builder.low_bandwidth().bounded_ghash(true);
@@ -1688,12 +1880,13 @@
      pub async fn reveal(&mut self, reveal: Reveal, commit: Option<Commit>) -> Result<RevealOutput> {
          self.emit_progress("REVEAL", 0.7, "Proving and revealing data...");
  
-@@ -176,11 +189,16 @@
+@@ -176,11 +189,17 @@
          .network(match config.network {
              NetworkSetting::Bandwidth => CoreNetworkSetting::Bandwidth,
              NetworkSetting::Latency => CoreNetworkSetting::Latency,
 +            NetworkSetting::BoundedGhash => CoreNetworkSetting::BoundedGhash,
 +            NetworkSetting::CompactV2 => CoreNetworkSetting::CompactV2,
++            NetworkSetting::CompactV3 => CoreNetworkSetting::CompactV3,
          });
  
      builder = builder.mode(match config.mode {
@@ -1707,7 +1900,7 @@
      if let Some(value) = config.max_sent_records {
 --- a/crates/wasm/src/types.rs
 +++ b/crates/wasm/src/types.rs
-@@ -208,4 +208,8 @@
+@@ -208,4 +208,10 @@
      Bandwidth,
      /// Prefers a latency-heavy protocol.
      Latency,
@@ -1715,4 +1908,6 @@
 +    BoundedGhash,
 +    /// Bounded GHASH plus public SHA-256 message expansion in the reduced PRF.
 +    CompactV2,
++    /// Experimental folded SHA-256 schedule and shared outbound AES gates.
++    CompactV3,
  }

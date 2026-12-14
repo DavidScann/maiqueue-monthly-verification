@@ -87,6 +87,12 @@ impl ConfigBuilder {
         self
     }
 
+    /// Fold the public SHA-256 round constants into the reduced-mode schedule.
+    pub fn folded_schedule(&mut self) -> &mut Self {
+        self.prf = Some(NetworkMode::FoldedSchedule);
+        self
+    }
+
     /// Builds the configuration.
     pub fn build(&self) -> Result<Config, ConfigBuilderError> {
         let defer_decryption = self.defer_decryption.unwrap_or(true);

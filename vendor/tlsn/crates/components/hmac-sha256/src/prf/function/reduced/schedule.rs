@@ -19,6 +19,7 @@ pub(super) fn outer(
     vm: &mut dyn Vm<Binary>,
     outer_partial: &Sha256,
     schedule: Schedule,
+    circuit: Arc<Circuit>,
 ) -> Result<Array<U8, 32>, PrfError> {
     let (state, blocks) = outer_partial
         .state()
@@ -26,7 +27,7 @@ pub(super) fn outer(
     if blocks != 1 || !outer_partial.is_empty() {
         return Err(PrfError::state("expected one whole HMAC outer block"));
     }
-    let call = Call::builder(SPLIT.circuit.clone())
+    let call = Call::builder(circuit)
         .arg(schedule)
         .arg(state)
         .build()
@@ -34,11 +35,15 @@ pub(super) fn outer(
     vm.call(call).map_err(PrfError::vm)
 }
 
+pub(super) fn circuit() -> Arc<Circuit> {
+    SPLIT.circuit.clone()
+}
+
 pub(super) fn expand(inner: [u8; 32]) -> [u8; 256] {
     SPLIT.evaluate_public(&padded(inner))
 }
 
-fn padded(inner: [u8; 32]) -> [u8; 64] {
+pub(super) fn padded(inner: [u8; 32]) -> [u8; 64] {
     let mut msg = [0u8; 64];
     msg[..32].copy_from_slice(&inner);
     msg[32] = 0x80;

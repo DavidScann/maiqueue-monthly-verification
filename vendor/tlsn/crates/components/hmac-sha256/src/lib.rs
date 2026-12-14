@@ -96,6 +96,13 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_prf_folded_schedule() {
+        for mode in [MSMode::Standard, MSMode::Extended, MSMode::Direct] {
+            test_prf(NetworkMode::FoldedSchedule, mode).await;
+        }
+    }
+
+    #[tokio::test]
     async fn test_prf_normal() {
         test_prf(NetworkMode::Normal, MSMode::Standard).await;
     }

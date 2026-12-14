@@ -32,10 +32,10 @@ impl InnerPrf {
         } = config;
 
         let prf = match network {
-            NetworkMode::Reduced | NetworkMode::PublicSchedule => {
+            NetworkMode::Reduced | NetworkMode::PublicSchedule | NetworkMode::FoldedSchedule => {
                 Self::Reduced(reduced::PrfFunction::alloc_master_secret(
                     vm,
-                    matches!(network, NetworkMode::PublicSchedule),
+                    network,
                     outer_partial,
                     inner_partial,
                     ms_mode,
@@ -58,10 +58,10 @@ impl InnerPrf {
         inner_partial: Sha256,
     ) -> Result<Self, PrfError> {
         let prf = match network {
-            NetworkMode::Reduced | NetworkMode::PublicSchedule => {
+            NetworkMode::Reduced | NetworkMode::PublicSchedule | NetworkMode::FoldedSchedule => {
                 Self::Reduced(reduced::PrfFunction::alloc_key_expansion(
                     vm,
-                    matches!(network, NetworkMode::PublicSchedule),
+                    network,
                     outer_partial,
                     inner_partial,
                 )?)
@@ -82,10 +82,10 @@ impl InnerPrf {
         inner_partial: Sha256,
     ) -> Result<Self, PrfError> {
         let prf = match network {
-            NetworkMode::Reduced | NetworkMode::PublicSchedule => {
+            NetworkMode::Reduced | NetworkMode::PublicSchedule | NetworkMode::FoldedSchedule => {
                 Self::Reduced(reduced::PrfFunction::alloc_client_finished(
                     vm,
-                    matches!(network, NetworkMode::PublicSchedule),
+                    network,
                     outer_partial,
                     inner_partial,
                 )?)
@@ -106,10 +106,10 @@ impl InnerPrf {
         inner_partial: Sha256,
     ) -> Result<Self, PrfError> {
         let prf = match network {
-            NetworkMode::Reduced | NetworkMode::PublicSchedule => {
+            NetworkMode::Reduced | NetworkMode::PublicSchedule | NetworkMode::FoldedSchedule => {
                 Self::Reduced(reduced::PrfFunction::alloc_server_finished(
                     vm,
-                    matches!(network, NetworkMode::PublicSchedule),
+                    network,
                     outer_partial,
                     inner_partial,
                 )?)

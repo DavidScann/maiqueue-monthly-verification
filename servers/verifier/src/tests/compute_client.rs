@@ -120,6 +120,7 @@ fn managed_mpc_allows_defaults_and_only_the_supported_record_pair() {
         assert!(supported_managed_mpc(&allowed.build().unwrap()));
     }
     for invalid in [
+        compact().network(NetworkSetting::CompactV3),
         compact().network(NetworkSetting::BoundedGhash),
         base().network(NetworkSetting::CompactV2),
         compact()

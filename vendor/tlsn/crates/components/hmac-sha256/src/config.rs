@@ -7,6 +7,8 @@ pub enum NetworkMode {
     Reduced,
     /// Both peers expand the public HMAC message schedule locally.
     PublicSchedule,
+    /// Add each public SHA-256 round constant to the schedule before MPC.
+    FoldedSchedule,
     /// Computes the whole PRF in MPC.
     Normal,
 }

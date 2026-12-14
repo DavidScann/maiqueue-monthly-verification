@@ -1,9 +1,10 @@
 //! Computes some hashes of the PRF locally.
 
+mod folded;
 mod schedule;
 use std::collections::VecDeque;
 
-use crate::{MSMode, PrfError, hmac::hmac_sha256, sha256, state_to_bytes};
+use crate::{MSMode, NetworkMode, PrfError, hmac::hmac_sha256, sha256, state_to_bytes};
 use mpz_core::bitvec::BitVec;
 use mpz_hash::sha256::Sha256;
 use mpz_vm_core::{
@@ -53,7 +54,7 @@ impl PrfFunction {
 
     pub(crate) fn alloc_master_secret(
         vm: &mut dyn Vm<Binary>,
-        use_schedule: bool,
+        network: NetworkMode,
         outer_partial: Sha256,
         inner_partial: Sha256,
         ms_mode: MSMode,
@@ -61,7 +62,7 @@ impl PrfFunction {
         match ms_mode {
             MSMode::Standard => Self::alloc(
                 vm,
-                use_schedule,
+                network,
                 Self::MS_LABEL,
                 outer_partial,
                 inner_partial,
@@ -69,7 +70,7 @@ impl PrfFunction {
             ),
             MSMode::Extended => Self::alloc(
                 vm,
-                use_schedule,
+                network,
                 Self::EMS_LABEL,
                 outer_partial,
                 inner_partial,
@@ -83,13 +84,13 @@ impl PrfFunction {
 
     pub(crate) fn alloc_key_expansion(
         vm: &mut dyn Vm<Binary>,
-        use_schedule: bool,
+        network: NetworkMode,
         outer_partial: Sha256,
         inner_partial: Sha256,
     ) -> Result<Self, PrfError> {
         Self::alloc(
             vm,
-            use_schedule,
+            network,
             Self::KEY_LABEL,
             outer_partial,
             inner_partial,
@@ -99,13 +100,13 @@ impl PrfFunction {
 
     pub(crate) fn alloc_client_finished(
         vm: &mut dyn Vm<Binary>,
-        use_schedule: bool,
+        network: NetworkMode,
         outer_partial: Sha256,
         inner_partial: Sha256,
     ) -> Result<Self, PrfError> {
         Self::alloc(
             vm,
-            use_schedule,
+            network,
             Self::CF_LABEL,
             outer_partial,
             inner_partial,
@@ -115,13 +116,13 @@ impl PrfFunction {
 
     pub(crate) fn alloc_server_finished(
         vm: &mut dyn Vm<Binary>,
-        use_schedule: bool,
+        network: NetworkMode,
         outer_partial: Sha256,
         inner_partial: Sha256,
     ) -> Result<Self, PrfError> {
         Self::alloc(
             vm,
-            use_schedule,
+            network,
             Self::SF_LABEL,
             outer_partial,
             inner_partial,
@@ -219,7 +220,7 @@ impl PrfFunction {
 
     fn alloc(
         vm: &mut dyn Vm<Binary>,
-        use_schedule: bool,
+        network: NetworkMode,
         label: &'static [u8],
         outer_partial: Sha256,
         inner_partial: Sha256,
@@ -245,7 +246,7 @@ impl PrfFunction {
 
         for _ in 0..iterations {
             // setup A[i]
-            let (inner_local, output) = InnerInput::allocate(vm, &outer_partial, use_schedule)?;
+            let (inner_local, output) = InnerInput::allocate(vm, &outer_partial, network)?;
 
             let output = vm.decode(output).map_err(PrfError::vm)?;
             let a_hash = AHash {
@@ -256,7 +257,7 @@ impl PrfFunction {
             prf.a.push_front(a_hash);
 
             // setup P[i]
-            let (inner_local, output) = InnerInput::allocate(vm, &outer_partial, use_schedule)?;
+            let (inner_local, output) = InnerInput::allocate(vm, &outer_partial, network)?;
             let p_hash = PHash {
                 inner_local,
                 output,
@@ -274,20 +275,30 @@ impl PrfFunction {
 enum InnerInput {
     Digest(Array<U8, 32>),
     Expanded(schedule::Schedule),
+    Folded(schedule::Schedule),
 }
 
 impl InnerInput {
     fn allocate(
         vm: &mut dyn Vm<Binary>,
         outer: &Sha256,
-        use_schedule: bool,
+        network: NetworkMode,
     ) -> Result<(Self, Array<U8, 32>), PrfError> {
-        if use_schedule {
-            let input = vm.alloc().map_err(PrfError::vm)?;
-            Ok((Self::Expanded(input), schedule::outer(vm, outer, input)?))
-        } else {
-            let input = vm.alloc().map_err(PrfError::vm)?;
-            Ok((Self::Digest(input), hmac_sha256(vm, outer.clone(), input)?))
+        match network {
+            NetworkMode::Reduced => {
+                let input = vm.alloc().map_err(PrfError::vm)?;
+                Ok((Self::Digest(input), hmac_sha256(vm, outer.clone(), input)?))
+            }
+            NetworkMode::PublicSchedule | NetworkMode::FoldedSchedule => {
+                let input = vm.alloc().map_err(PrfError::vm)?;
+                let (kind, circuit) = if matches!(network, NetworkMode::FoldedSchedule) {
+                    (Self::Folded(input), folded::CIRCUIT.clone())
+                } else {
+                    (Self::Expanded(input), schedule::circuit())
+                };
+                Ok((kind, schedule::outer(vm, outer, input, circuit)?))
+            }
+            NetworkMode::Normal => Err(PrfError::config("expected a reduced PRF mode")),
         }
     }
 }
@@ -307,10 +318,14 @@ fn assign_inner_local(
             vm.assign(input, digest).map_err(PrfError::vm)?;
             vm.commit(input).map_err(PrfError::vm)?;
         }
-        InnerInput::Expanded(input) => {
+        InnerInput::Expanded(input) | InnerInput::Folded(input) => {
+            let words = if matches!(inner_local, InnerInput::Folded(_)) {
+                folded::expand(digest)
+            } else {
+                schedule::expand(digest)
+            };
             vm.mark_public(input).map_err(PrfError::vm)?;
-            vm.assign(input, schedule::expand(digest))
-                .map_err(PrfError::vm)?;
+            vm.assign(input, words).map_err(PrfError::vm)?;
             vm.commit(input).map_err(PrfError::vm)?;
         }
     }
