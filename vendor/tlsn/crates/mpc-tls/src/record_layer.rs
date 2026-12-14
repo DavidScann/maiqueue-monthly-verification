@@ -130,20 +130,11 @@ impl RecordLayer {
     /// # Arguments
     ///
     /// * `vm` - Virtual machine.
-    /// * `sent_records` - Number of sent records to allocate.
-    /// * `recv_records` - Number of received records to allocate.
-    /// * `sent_len` - Total length of sent records to allocate.
-    /// * `recv_len_online` - Total length of received records to be decrypted
-    ///   online.
-    /// * `recv_len` - Total length of received records to allocate.
+    /// * `config` - Negotiated byte and record limits including TLS overhead.
     pub(crate) fn alloc(
         &mut self,
         vm: &mut dyn VmTrait<Binary>,
-        sent_records: usize,
-        recv_records: usize,
-        sent_len: usize,
-        recv_len_online: usize,
-        recv_len: usize,
+        config: &crate::Config,
     ) -> Result<Array<U8, 16>, MpcTlsError> {
         let State::Init = self.state.take() else {
             return Err(MpcTlsError::other("record layer is already allocated"));
@@ -160,16 +151,26 @@ impl RecordLayer {
             .map_err(|_| MpcTlsError::other("decrypt lock is held"))?;
 
         encrypt
-            .alloc(vm, sent_records, sent_len)
+            .alloc(
+                vm,
+                config.max_sent_records,
+                config.max_sent,
+                config.bounded_ghash,
+            )
             .map_err(MpcTlsError::record_layer)?;
 
         decrypt
-            .alloc(vm, recv_records, recv_len_online)
+            .alloc(
+                vm,
+                config.max_recv_records_online,
+                config.max_recv_online,
+                config.bounded_ghash,
+            )
             .map_err(MpcTlsError::record_layer)?;
 
         let recv_otp = match self.role {
             Role::Leader => {
-                let mut recv_otp = vec![0u8; recv_len_online];
+                let mut recv_otp = vec![0u8; config.max_recv_online];
                 rand::rng().fill_bytes(&mut recv_otp);
 
                 Some(recv_otp)
@@ -179,9 +180,9 @@ impl RecordLayer {
 
         self.aes_gcm.alloc(vm)?;
 
-        self.max_sent += sent_len;
-        self.max_recv_online += recv_len_online;
-        self.max_recv += recv_len;
+        self.max_sent += config.max_sent;
+        self.max_recv_online += config.max_recv_online;
+        self.max_recv += config.max_recv;
 
         self.state = State::Online {
             recv_otp,

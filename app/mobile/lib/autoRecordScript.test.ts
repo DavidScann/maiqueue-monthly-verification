@@ -36,7 +36,7 @@ describe('native automatic best-play bridge', () => {
           url: `https://chunithm-net-eng.com/mobile/record/playlogDetail/?idx=${id}`,
           status: 200,
           text: async () =>
-            `<div class="play_musicdata_title">Test song</div><img src="https://chunithm-net-eng.com/mobile/images/musiclevel_master.png"><div class="play_musicdata_score_text">${id === '1' ? '1,000,000' : '1,007,235'}</div><div>2026/12/08 23:34</div>`,
+            `<div class="play_musicdata_title">Test song</div><img src="https://chunithm-net-eng.com/mobile/images/musiclevel_master.png"><div class="play_musicdata_score_text">${id === '1' ? '1,000,000' : '1,007,235'}</div><div class="box01 w420"><div class="box_inner01">2026/12/08 23:34</div></div>`,
         };
       }),
     );

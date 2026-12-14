@@ -109,6 +109,33 @@ async fn idle_unauthenticated_sockets_cannot_occupy_authenticated_relay_slots() 
     assert!(tokio::time::timeout(Duration::from_secs(4), idle[0].next()).await.is_ok());
 }
 #[tokio::test]
+async fn only_versioned_assets_are_reused_and_compression_is_negotiated() {
+    let server = server(true).await;
+    let client = reqwest::Client::new();
+    for path in ["assets/prover.worker-Abcd1234.js", "tlsn-wasm/0123456789abcdef/0.wasm"] {
+        let file = server.directory.join("browser").join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        for (suffix, data) in [("", "raw"), (".gz", "gzip"), (".br", "br")] {
+            std::fs::write(file.with_file_name(format!("{}{suffix}", file.file_name().unwrap().to_str().unwrap())), data).unwrap();
+        }
+        for (accept, encoding) in [("gzip, br", "br"), ("gzip", "gzip"), ("identity", "raw")] {
+            let response = client.get(format!("{}/browser/{path}", server.origin))
+                .header("Accept-Encoding", accept).send().await.unwrap();
+            assert_eq!(response.status(), 200);
+            let headers = response.headers();
+            assert_eq!(headers["cache-control"], "public, max-age=31536000, immutable");
+            assert_eq!(headers["vary"], "Accept-Encoding");
+            assert_eq!(headers["cross-origin-embedder-policy"], "require-corp");
+            assert_eq!(headers.get("content-encoding").map(|v| v.to_str().unwrap()).unwrap_or("raw"), encoding);
+            assert!(headers["content-type"].to_str().unwrap().contains(if path.ends_with(".wasm") { "application/wasm" } else { "javascript" }));
+            assert_eq!(response.bytes().await.unwrap(), encoding.as_bytes());
+        }
+    }
+    let response = client.get(format!("{}/browser/tlsn-wasm/0123456789abcdef/missing.wasm", server.origin)).send().await.unwrap();
+    assert_eq!(response.status(), 404);
+    assert_eq!(response.headers()["cache-control"], "no-store");
+}
+#[tokio::test]
 async fn csp_and_no_cors_headers_apply_with_browser_enabled_or_disabled() {
     for enabled in [true, false] {
         let server = server(enabled).await;

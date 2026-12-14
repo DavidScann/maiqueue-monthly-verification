@@ -5,6 +5,8 @@
 pub enum NetworkMode {
     /// Computes some hashes locally.
     Reduced,
+    /// Both peers expand the public HMAC message schedule locally.
+    PublicSchedule,
     /// Computes the whole PRF in MPC.
     Normal,
 }

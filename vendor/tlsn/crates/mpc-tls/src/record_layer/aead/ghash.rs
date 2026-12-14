@@ -18,10 +18,17 @@ use crate::record_layer::aead::AeadError;
 /// Maximum exponent used in GHASH.
 const MAX_POWER: usize = 1026;
 
+// TLS 1.2 has a single 13-byte AAD block and a final length block.
+// Cap before arithmetic and round up to a whole pair of odd/even powers.
+// Online limits include handshake and alert data in both directions.
+fn required_powers(online_limit: usize) -> usize {
+    (online_limit.clamp(32, 16384).div_ceil(16) + 2).next_multiple_of(2)
+}
+
 #[async_trait]
 pub(crate) trait Ghash {
     /// Allocates resources needed for GHASH.
-    fn alloc(&mut self) -> Result<(), GhashError>;
+    fn alloc(&mut self, online_limit: Option<usize>) -> Result<(), GhashError>;
 
     /// Preprocesses GHASH.
     async fn preprocess(&mut self, ctx: &mut Context) -> Result<(), GhashError>;
@@ -40,7 +47,7 @@ pub(crate) trait Ghash {
 pub(crate) struct MpcGhash<C> {
     state: State,
     converter: C,
-    alloc: bool,
+    powers: Option<usize>,
 }
 
 #[derive(Debug)]
@@ -67,7 +74,7 @@ impl<C> MpcGhash<C> {
         Self {
             state: State::Init,
             converter,
-            alloc: false,
+            powers: None,
         }
     }
 }
@@ -78,8 +85,9 @@ where
     C: AdditiveToMultiplicative<Gf2_128> + Flush + Send,
     C: MultiplicativeToAdditive<Gf2_128> + Flush + Send,
 {
-    fn alloc(&mut self) -> Result<(), GhashError> {
-        if !self.alloc {
+    fn alloc(&mut self, online_limit: Option<usize>) -> Result<(), GhashError> {
+        if self.powers.is_none() {
+            let powers = online_limit.map_or(MAX_POWER, required_powers);
             // Odd powers are computed using M2A, even powers are computed
             // locally. We need one extra A2M conversion in the beginning.
             // Both M2A and A2M, each require a single OLE.
@@ -87,10 +95,10 @@ where
                 .map_err(GhashError::conversion)?;
 
             // -1 because the odd power H^1 is already known at this point.
-            MultiplicativeToAdditive::<Gf2_128>::alloc(&mut self.converter, (MAX_POWER / 2) - 1)
+            MultiplicativeToAdditive::<Gf2_128>::alloc(&mut self.converter, (powers / 2) - 1)
                 .map_err(GhashError::conversion)?;
 
-            self.alloc = true;
+            self.powers = Some(powers);
         }
 
         Ok(())
@@ -150,8 +158,11 @@ where
 
         // Compute the odd powers of the multiplicative key share.
         //
-        // Resulting vector contains odd powers of H from H^3 to H^1025.
-        let odd_shares: Vec<_> = (0..MAX_POWER)
+        // The public power count is even. H^1 is already available.
+        let powers = self
+            .powers
+            .ok_or_else(|| GhashError::state("GHASH not allocated"))?;
+        let odd_shares: Vec<_> = (0..powers)
             .scan(mult_key, |acc, _| {
                 let power_n = *acc;
                 *acc = power_n * mult_key;
@@ -195,10 +206,10 @@ where
         // Divide by block length and round up.
         let block_count = input.len() / 16 + !input.len().is_multiple_of(16) as usize;
 
-        if block_count > MAX_POWER {
+        if block_count > shares.len() {
             return Err(ErrorRepr::InputLength {
-                len: block_count,
-                max: MAX_POWER * 16,
+                len: input.len(),
+                max: shares.len() * 16,
             }
             .into());
         }
@@ -238,13 +249,14 @@ where
 /// * `key` - Additive share of H.
 /// * `odd_powers` - Additive shares of odd powers of H starting at H^3.
 fn compute_shares(key: Gf2_128, odd_powers: &[Gf2_128]) -> Vec<Gf2_128> {
-    let mut shares = Vec::with_capacity(MAX_POWER);
+    let powers = 2 * (odd_powers.len() + 1);
+    let mut shares = Vec::with_capacity(powers);
 
     // H^1
     shares.push(key);
 
     let mut odd_idx = 0;
-    for i in 2..=MAX_POWER {
+    for i in 2..=powers {
         if i % 2 == 0 {
             // Even power, compute by squaring the square root power.
             let base = shares[i / 2 - 1];
@@ -348,17 +360,48 @@ mod tests {
     };
     use rand::{Rng, SeedableRng, rngs::StdRng};
 
-    fn create_pair() -> (
+    fn create_pair(
+        online_limit: Option<usize>,
+    ) -> (
         MpcGhash<IdealShareConvertSender<Gf2_128>>,
         MpcGhash<IdealShareConvertReceiver<Gf2_128>>,
     ) {
         let (convert_a, convert_b) = ideal_share_convert(Block::ZERO);
 
         let (mut sender, mut receiver) = (MpcGhash::new(convert_a), MpcGhash::new(convert_b));
-        sender.alloc().unwrap();
-        receiver.alloc().unwrap();
+        sender.alloc(online_limit).unwrap();
+        receiver.alloc(online_limit).unwrap();
 
         (sender, receiver)
+    }
+
+    #[tokio::test]
+    async fn bounded_tables_match_reference_and_fail_closed() {
+        assert_eq!(required_powers(usize::MAX), MAX_POWER);
+        for (limit, powers) in [
+            (32, 4),
+            (33, 6),
+            (416, 28),
+            (544, 36),
+            (1184, 76),
+            (16384, 1026),
+        ] {
+            assert_eq!(required_powers(limit), powers);
+            let (mut ctx_a, mut ctx_b) = test_st_context(8);
+            let (mut a, mut b) = create_pair(Some(limit));
+            let key = 0x918bc3a71c96485ae630c014ac784e9d_u128;
+            a.set_key((key ^ 42).to_be_bytes().to_vec()).unwrap();
+            b.set_key(42_u128.to_be_bytes().to_vec()).unwrap();
+            tokio::try_join!(a.setup(&mut ctx_a), b.setup(&mut ctx_b)).unwrap();
+            for size in [0, 1, 15, 16, 17, limit - 1, limit] {
+                let message = build_ghash_data(vec![17; 13], vec![55; size]);
+                let x = a.compute(&message).unwrap();
+                let y = b.compute(&message).unwrap();
+                let tag: Vec<u8> = x.iter().zip(y).map(|(u, v)| u ^ v).collect();
+                assert_eq!(tag, ghash_reference_impl(key, &message));
+            }
+            assert!(a.compute(&vec![0; powers * 16 + 1]).is_err());
+        }
     }
 
     #[test]
@@ -396,7 +439,7 @@ mod tests {
 
         let message: Vec<u8> = (0..16).map(|_| rng.random()).collect();
 
-        let (mut sender, mut receiver) = create_pair();
+        let (mut sender, mut receiver) = create_pair(None);
         sender.set_key(sender_key.to_be_bytes().to_vec()).unwrap();
         receiver
             .set_key(receiver_key.to_be_bytes().to_vec())
@@ -427,7 +470,7 @@ mod tests {
         // Message length is not a multiple of the block length.
         let message: Vec<u8> = (0..14).map(|_| rng.random()).collect();
 
-        let (mut sender, mut receiver) = create_pair();
+        let (mut sender, mut receiver) = create_pair(None);
 
         sender.set_key(sender_key.to_be_bytes().to_vec()).unwrap();
         receiver
@@ -459,7 +502,7 @@ mod tests {
         // A longer message.
         let long_message: Vec<u8> = (0..30).map(|_| rng.random()).collect();
 
-        let (mut sender, mut receiver) = create_pair();
+        let (mut sender, mut receiver) = create_pair(None);
 
         sender.set_key(sender_key.to_be_bytes().to_vec()).unwrap();
         receiver
@@ -492,7 +535,7 @@ mod tests {
         let first_message: Vec<u8> = (0..14).map(|_| rng.random()).collect();
         let second_message: Vec<u8> = (0..32).map(|_| rng.random()).collect();
 
-        let (mut sender, mut receiver) = create_pair();
+        let (mut sender, mut receiver) = create_pair(None);
 
         sender.set_key(sender_key.to_be_bytes().to_vec()).unwrap();
         receiver

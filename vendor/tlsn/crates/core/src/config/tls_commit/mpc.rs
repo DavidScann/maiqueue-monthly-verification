@@ -194,6 +194,11 @@ pub enum NetworkSetting {
     /// round-trips.
     #[default]
     Latency,
+    /// Reduced PRF traffic with GHASH powers bounded by online byte limits.
+    /// Appended for wire compatibility. Only use with a supporting peer.
+    BoundedGhash,
+    /// Bounded GHASH plus public SHA-256 message expansion in the reduced PRF.
+    CompactV2,
 }
 
 /// Error for [`MpcTlsConfig`].

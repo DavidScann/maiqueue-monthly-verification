@@ -105,7 +105,10 @@ impl JsProver {
             (ProverMode::Mpc, None) => {
                 return Err(JsError::new("server_io is required in MPC mode"));
             }
+            #[cfg(not(feature = "browser-prover"))]
             (ProverMode::Proxy, None) => self.inner.send_request_proxy(core_request).await,
+            #[cfg(feature = "browser-prover")]
+            (ProverMode::Proxy, None) => return Err(JsError::new("Browser proofs require MPC")),
             (ProverMode::Proxy, Some(_)) => {
                 return Err(JsError::new("server_io must not be provided in proxy mode"));
             }
@@ -144,6 +147,7 @@ impl JsProver {
     /// hash-committed range (`{ direction, ranges, algorithm, hash, blinder
     /// }`), in the same order as the input `Commit`. The `commitments`
     /// array is empty when no commit was supplied.
+    #[cfg(not(feature = "browser-prover"))]
     pub async fn reveal(&mut self, reveal: Reveal, commit: Option<Commit>) -> Result<RevealOutput> {
         self.emit_progress("REVEAL", 0.7, "Proving and revealing data...");
 
@@ -185,11 +189,16 @@ fn convert_prover_config(config: ProverConfig) -> Result<CoreProverConfig> {
         .network(match config.network {
             NetworkSetting::Bandwidth => CoreNetworkSetting::Bandwidth,
             NetworkSetting::Latency => CoreNetworkSetting::Latency,
+            NetworkSetting::BoundedGhash => CoreNetworkSetting::BoundedGhash,
+            NetworkSetting::CompactV2 => CoreNetworkSetting::CompactV2,
         });
 
     builder = builder.mode(match config.mode {
         crate::prover::config::ProverMode::Mpc => tlsn_sdk_core::ProverMode::Mpc,
+        #[cfg(not(feature = "browser-prover"))]
         crate::prover::config::ProverMode::Proxy => tlsn_sdk_core::ProverMode::Proxy,
+        #[cfg(feature = "browser-prover")]
+        crate::prover::config::ProverMode::Proxy => return Err(JsError::new("Browser proofs require MPC")),
     });
 
     if let Some(value) = config.max_sent_records {

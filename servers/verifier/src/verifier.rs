@@ -1,7 +1,10 @@
 use crate::ws::TungsteniteStream;
 use eyre::eyre;
 use tlsn::{
-    config::verifier::VerifierConfig,
+    config::{
+        tls_commit::mpc::{MpcTlsConfig, NetworkSetting},
+        verifier::VerifierConfig,
+    },
     connection::{DnsName, ServerName},
     transcript::{PartialTranscript, TranscriptCommitment},
     verifier::{VerifierCommitStart, VerifierOutput},
@@ -20,6 +23,26 @@ impl Drop for StopDriver {
     fn drop(&mut self) {
         self.0.abort();
     }
+}
+
+pub(crate) fn supported_managed_mpc(cfg: &MpcTlsConfig) -> bool {
+    // Explicit counts replace TLSN's defaults, including its protocol records.
+    // Permit just the tested single-GET profile alongside older clients.
+    let records_ok = match (cfg.max_sent_records(), cfg.max_recv_records_online()) {
+        (None, None) => {
+            matches!(cfg.network(), NetworkSetting::Latency) && cfg.max_recv_data_online() <= 32
+        }
+        (Some(4), Some(3)) => {
+            matches!(
+                cfg.network(),
+                NetworkSetting::Latency | NetworkSetting::CompactV2
+            )
+                && matches!(cfg.max_sent_data(), 384 | 512)
+                && cfg.max_recv_data_online() == 0
+        }
+        _ => false,
+    };
+    records_ok && cfg.defer_decryption_from_start()
 }
 
 /// Core verifier logic that validates the TLS proof.
@@ -80,16 +103,7 @@ pub async fn verifier<T: AsyncWrite + AsyncRead + Send + Unpin + 'static>(
         {
             VerifierCommitStart::Mpc(verifier) => {
                 let cfg = verifier.config();
-                if managed
-                    && (cfg.max_recv_data_online() > 32
-                        || cfg.max_sent_records().is_some()
-                        || cfg.max_recv_records_online().is_some()
-                        || !cfg.defer_decryption_from_start()
-                        || !matches!(
-                            cfg.network(),
-                            tlsn::config::tls_commit::mpc::NetworkSetting::Latency
-                        ))
-                {
+                if managed && !supported_managed_mpc(cfg) {
                     return Err(eyre!("Unsupported challenge MPC parameters"));
                 }
                 if cfg.max_sent_data() > max_sent_data {

@@ -30,11 +30,7 @@ use tlsn_core::{
 use tracing::{debug, instrument};
 
 // Maximum handshake time difference in seconds.
-// Maiqueue: phone clocks drift, and on slow mobile uplinks the prover's
-// StartHandshake timestamp can queue behind buffered setup data. Five seconds
-// rejected real players. The time only selects the certificate validity
-// instant, so five minutes of tolerance has no practical security cost.
-const MAX_TIME_DIFF: u64 = 300;
+const MAX_TIME_DIFF: u64 = 5;
 
 /// MPC-TLS follower.
 #[derive(Debug)]
@@ -128,14 +124,7 @@ impl MpcTlsFollower {
             let cf_vd = vm.decode(cf_vd).map_err(MpcTlsError::alloc)?;
             let sf_vd = vm.decode(sf_vd).map_err(MpcTlsError::alloc)?;
 
-            let server_write_mac_key = record_layer.alloc(
-                vm,
-                self.config.max_sent_records,
-                self.config.max_recv_records_online,
-                self.config.max_sent,
-                self.config.max_recv_online,
-                self.config.max_recv,
-            )?;
+            let server_write_mac_key = record_layer.alloc(vm, &self.config)?;
 
             (keys, cf_vd, sf_vd, server_write_mac_key)
         };

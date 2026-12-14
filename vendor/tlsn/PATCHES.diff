@@ -18,7 +18,21 @@
  name = "futures-sink"
  version = "0.3.32"
  source = "registry+https://github.com/rust-lang/crates.io-index"
-@@ -5937,7 +5948,7 @@
+@@ -3668,10 +3679,12 @@
+ [[package]]
+ name = "mpz-circuits"
+ version = "0.1.0-alpha.6"
+-source = "git+https://github.com/privacy-ethereum/mpz?rev=v0.1.0-alpha.6#6ebfe619490c3155a589fc6a3be83b0976de19dc"
+ dependencies = [
++ "bincode",
++ "miniz_oxide",
+  "mpz-circuits-core",
+  "mpz-circuits-data",
++ "once_cell",
+ ]
+ 
+ [[package]]
+@@ -5937,7 +5950,7 @@
  dependencies = [
   "bytes",
   "futures",
@@ -27,7 +41,7 @@
   "http-body-util",
   "hyper",
   "hyper-util",
-@@ -6375,7 +6386,7 @@
+@@ -6375,7 +6388,7 @@
   "axum 0.8.9",
   "axum-test",
   "futures",
@@ -36,7 +50,7 @@
   "http-body-util",
   "hyper",
   "hyper-util",
-@@ -6447,13 +6458,18 @@
+@@ -6447,13 +6460,18 @@
  name = "tlsn-wasm"
  version = "0.1.0-alpha.15"
  dependencies = [
@@ -55,13 +69,7 @@
   "rustls-pki-types",
   "serde",
   "serde-wasm-bindgen",
-@@ -6462,11 +6478,13 @@
-  "tracing",
-  "tracing-subscriber",
-  "tsify-next",
-+ "url",
-  "wasm-bindgen",
-  "wasm-bindgen-futures",
+@@ -6467,6 +6485,7 @@
   "wasm-tracing",
   "web-spawn",
   "web-sys",
@@ -69,6 +77,727 @@
  ]
  
  [[package]]
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -1,5 +1,6 @@
+ [workspace]
+ members = [
++    "crates/compact-circuits",
+     "crates/attestation",
+     "crates/components/deap",
+     "crates/components/cipher",
+@@ -43,6 +44,7 @@
+ 
+ [profile.wasm]
+ inherits = "release"
++opt-level = "s"
+ lto = true
+ panic = "abort"
+ codegen-units = 1
+@@ -176,3 +178,8 @@
+ webpki-root-certs = { version = "1.0" }
+ ws_stream_wasm = { version = "0.7.5" }
+ zeroize = { version = "1.8" }
++
++# Only this workspace packages a Wasm client. Native consumers have their own
++# workspace roots and continue to use the unmodified MPZ dependency.
++[patch."https://github.com/privacy-ethereum/mpz"]
++mpz-circuits = { path = "crates/compact-circuits" }
+--- /dev/null
++++ b/crates/compact-circuits/Cargo.toml
+@@ -0,0 +1,30 @@
++[package]
++name = "mpz-circuits"
++version = "0.1.0-alpha.6"
++edition = "2024"
++publish = false
++license = "MIT OR Apache-2.0"
++
++[features]
++default = []
++aes = ["mpz-circuits-data/aes"]
++sha2 = ["mpz-circuits-data/sha2"]
++blake3 = ["mpz-circuits-data/blake3"]
++keccak = ["mpz-circuits-data/keccak"]
++
++[dependencies]
++mpz-circuits-core = { git = "https://github.com/privacy-ethereum/mpz", rev = "v0.1.0-alpha.6" }
++
++[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
++mpz-circuits-data = { workspace = true }
++
++[target.'cfg(target_arch = "wasm32")'.dependencies]
++bincode = { workspace = true }
++miniz_oxide = "0.8"
++once_cell = { workspace = true }
++
++[build-dependencies]
++mpz-circuits-data = { workspace = true }
++mpz-circuits-core = { git = "https://github.com/privacy-ethereum/mpz", rev = "v0.1.0-alpha.6" }
++bincode = { workspace = true }
++miniz_oxide = "0.8"
+--- /dev/null
++++ b/crates/compact-circuits/build.rs
+@@ -0,0 +1,77 @@
++//! Pack the pinned upstream circuits on the build host. Encode nearby input
++//! wires relative to their gate's output and all other IDs as signed deltas.
++use mpz_circuits_core::{Circuit, GateType};
++use std::{env, fs, path::Path};
++#[path = "src/unpack.rs"]
++mod unpack;
++
++fn pack(name: &str, circuit: &Circuit) {
++    let original = bincode::serialize(circuit).unwrap();
++    // MPZ bincode 1 stores two ranges and a vector length before the gates,
++    // then three counts. Verify this layout by round-tripping the whole circuit.
++    let mut metadata = original[..40].to_vec();
++    metadata.extend_from_slice(&original[original.len() - 24..]);
++    let mut tags = Vec::new();
++    let mut columns = [Vec::new(), Vec::new(), Vec::new()];
++    let mut previous = [0i32; 3];
++    for gate in circuit.gates() {
++        tags.push(match gate.gate_type() {
++            GateType::Xor => 0u8,
++            GateType::And => 1,
++            GateType::Inv => 2,
++            GateType::Id => 3,
++        });
++        let z = i32::try_from(gate.z().id()).unwrap();
++        let ids = [
++            Some(gate.x().id()),
++            gate.y().map(|y| y.id()),
++            Some(gate.z().id()),
++        ];
++        for (i, id) in ids.into_iter().enumerate() {
++            let Some(id) = id else { continue };
++            let id = i32::try_from(id).unwrap();
++            let delta = id - previous[i];
++            previous[i] = id;
++            let zigzag = ((delta << 1) ^ (delta >> 31)) as u32;
++            let distance = (z - id) as u32;
++            let mut value = if i == 2 {
++                zigzag
++            } else if (1..=unpack::NEAR).contains(&distance) {
++                distance - 1
++            } else {
++                zigzag.checked_add(unpack::NEAR).unwrap()
++            };
++            while value >= 128 {
++                columns[i].push(value as u8 | 128);
++                value >>= 7;
++            }
++            columns[i].push(value as u8);
++        }
++    }
++    let data = bincode::serialize(&(metadata, tags, columns)).unwrap();
++    let packed = miniz_oxide::deflate::compress_to_vec(&data, 9);
++    let restored = bincode::serialize(&unpack::circuit(&packed)).unwrap();
++    assert!(
++        restored == original,
++        "MPZ circuit {name} failed byte comparison"
++    );
++    fs::write(
++        Path::new(&env::var_os("OUT_DIR").unwrap()).join(name),
++        packed,
++    )
++    .unwrap();
++}
++include!("src/circuits.rs");
++
++fn main() {
++    if env::var("CARGO_CFG_TARGET_ARCH").unwrap() != "wasm32" {
++        return;
++    }
++    macro_rules! circuit {
++        ($feature:literal, $name:ident) => {
++            #[cfg(feature = $feature)]
++            pack(stringify!($name), &mpz_circuits_data::$name);
++        };
++    }
++    circuits!();
++}
+--- /dev/null
++++ b/crates/compact-circuits/src/circuits.rs
+@@ -0,0 +1,10 @@
++macro_rules! circuits {
++    () => {
++        circuit!("aes", AES128);
++        circuit!("aes", AES128_KS);
++        circuit!("aes", AES128_POST_KS);
++        circuit!("sha2", SHA256_COMPRESS);
++        circuit!("blake3", BLAKE3_COMPRESS);
++        circuit!("keccak", KECCAK_PERMUTE);
++    };
++}
+--- /dev/null
++++ b/crates/compact-circuits/src/lib.rs
+@@ -0,0 +1,24 @@
++//! MPZ's circuit exports with compact, lossless storage on the browser target.
++pub use mpz_circuits_core::*;
++#[cfg(not(target_arch = "wasm32"))]
++pub use mpz_circuits_data::*;
++
++#[cfg(target_arch = "wasm32")]
++mod unpack;
++
++#[cfg(target_arch = "wasm32")]
++macro_rules! circuit {
++    ($feature:literal, $name:ident) => {
++        #[cfg(feature = $feature)]
++        pub static $name: once_cell::sync::Lazy<std::sync::Arc<Circuit>> =
++            once_cell::sync::Lazy::new(|| {
++                let packed = include_bytes!(concat!(env!("OUT_DIR"), "/", stringify!($name)));
++                std::sync::Arc::new(unpack::circuit(packed))
++            });
++    };
++}
++
++#[cfg(target_arch = "wasm32")]
++include!("circuits.rs");
++#[cfg(target_arch = "wasm32")]
++circuits!();
+--- /dev/null
++++ b/crates/compact-circuits/src/unpack.rs
+@@ -0,0 +1,51 @@
++use mpz_circuits_core::Circuit;
++
++// Codes 0..63 refer to input wires 1..64 places behind this output.
++pub const NEAR: u32 = 64;
++
++fn read(column: &mut std::slice::Iter<'_, u8>) -> u32 {
++    let mut value = 0u32;
++    for shift in (0..32).step_by(7) {
++        let byte = *column.next().unwrap();
++        value |= u32::from(byte & 127) << shift;
++        if byte < 128 {
++            return value;
++        }
++    }
++    unreachable!("invalid packed circuit")
++}
++
++fn delta(value: u32) -> i32 {
++    ((value >> 1) as i32) ^ -((value & 1) as i32)
++}
++
++// Only linked, build-checked constants reach this decoder. The wire protocol
++// and the upstream Circuit implementation never see the storage format.
++pub fn circuit(packed: &[u8]) -> Circuit {
++    let data = miniz_oxide::inflate::decompress_to_vec(packed).unwrap();
++    let (mut original, tags, columns): (Vec<u8>, &[u8], [&[u8]; 3]) =
++        bincode::deserialize(&data).unwrap();
++    let mut columns = columns.map(|column| column.iter());
++    let mut previous = [0i32; 2];
++    let mut output = 0i32;
++    // Preserve the original input/output ranges, gate count and trailing counts.
++    let counts = original.split_off(40);
++    original.reserve(tags.len() * 28 + counts.len());
++    for &tag in tags {
++        original.extend_from_slice(&u32::from(tag).to_le_bytes());
++        output += delta(read(&mut columns[2]));
++        let inputs = if tag < 2 { 2 } else { 1 };
++        for i in 0..inputs {
++            let value = read(&mut columns[i]);
++            previous[i] = if value < NEAR {
++                output - 1 - value as i32
++            } else {
++                previous[i] + delta(value - NEAR)
++            };
++            original.extend_from_slice(&(previous[i] as u64).to_le_bytes());
++        }
++        original.extend_from_slice(&(output as u64).to_le_bytes());
++    }
++    original.extend_from_slice(&counts);
++    bincode::deserialize(&original).unwrap()
++}
+--- a/crates/components/hmac-sha256/Cargo.toml
++++ b/crates/components/hmac-sha256/Cargo.toml
+@@ -18,7 +18,7 @@
+ mpz-vm-core = { workspace = true }
+ mpz-core = { workspace = true }
+ mpz-circuits = { workspace = true }
+-mpz-hash = { workspace = true }
++mpz-hash = { workspace = true, features = ["sha256"] }
+ 
+ sha2 = { workspace = true, features = ["compress"] }
+ thiserror = { workspace = true }
+--- a/crates/components/hmac-sha256/src/config.rs
++++ b/crates/components/hmac-sha256/src/config.rs
+@@ -5,6 +5,8 @@
+ pub enum NetworkMode {
+     /// Computes some hashes locally.
+     Reduced,
++    /// Both peers expand the public HMAC message schedule locally.
++    PublicSchedule,
+     /// Computes the whole PRF in MPC.
+     Normal,
+ }
+--- a/crates/components/hmac-sha256/src/lib.rs
++++ b/crates/components/hmac-sha256/src/lib.rs
+@@ -89,6 +89,13 @@
+     }
+ 
+     #[tokio::test]
++    async fn test_prf_public_schedule() {
++        for mode in [MSMode::Standard, MSMode::Extended, MSMode::Direct] {
++            test_prf(NetworkMode::PublicSchedule, mode).await;
++        }
++    }
++
++    #[tokio::test]
+     async fn test_prf_normal() {
+         test_prf(NetworkMode::Normal, MSMode::Standard).await;
+     }
+--- a/crates/components/hmac-sha256/src/prf/function.rs
++++ b/crates/components/hmac-sha256/src/prf/function.rs
+@@ -32,12 +32,15 @@
+         } = config;
+ 
+         let prf = match network {
+-            NetworkMode::Reduced => Self::Reduced(reduced::PrfFunction::alloc_master_secret(
+-                vm,
+-                outer_partial,
+-                inner_partial,
+-                ms_mode,
+-            )?),
++            NetworkMode::Reduced | NetworkMode::PublicSchedule => {
++                Self::Reduced(reduced::PrfFunction::alloc_master_secret(
++                    vm,
++                    matches!(network, NetworkMode::PublicSchedule),
++                    outer_partial,
++                    inner_partial,
++                    ms_mode,
++                )?)
++            }
+             NetworkMode::Normal => Self::Normal(normal::PrfFunction::alloc_master_secret(
+                 vm,
+                 outer_partial,
+@@ -55,11 +58,14 @@
+         inner_partial: Sha256,
+     ) -> Result<Self, PrfError> {
+         let prf = match network {
+-            NetworkMode::Reduced => Self::Reduced(reduced::PrfFunction::alloc_key_expansion(
+-                vm,
+-                outer_partial,
+-                inner_partial,
+-            )?),
++            NetworkMode::Reduced | NetworkMode::PublicSchedule => {
++                Self::Reduced(reduced::PrfFunction::alloc_key_expansion(
++                    vm,
++                    matches!(network, NetworkMode::PublicSchedule),
++                    outer_partial,
++                    inner_partial,
++                )?)
++            }
+             NetworkMode::Normal => Self::Normal(normal::PrfFunction::alloc_key_expansion(
+                 vm,
+                 outer_partial,
+@@ -76,11 +82,14 @@
+         inner_partial: Sha256,
+     ) -> Result<Self, PrfError> {
+         let prf = match network {
+-            NetworkMode::Reduced => Self::Reduced(reduced::PrfFunction::alloc_client_finished(
+-                vm,
+-                outer_partial,
+-                inner_partial,
+-            )?),
++            NetworkMode::Reduced | NetworkMode::PublicSchedule => {
++                Self::Reduced(reduced::PrfFunction::alloc_client_finished(
++                    vm,
++                    matches!(network, NetworkMode::PublicSchedule),
++                    outer_partial,
++                    inner_partial,
++                )?)
++            }
+             NetworkMode::Normal => Self::Normal(normal::PrfFunction::alloc_client_finished(
+                 vm,
+                 outer_partial,
+@@ -97,11 +106,14 @@
+         inner_partial: Sha256,
+     ) -> Result<Self, PrfError> {
+         let prf = match network {
+-            NetworkMode::Reduced => Self::Reduced(reduced::PrfFunction::alloc_server_finished(
+-                vm,
+-                outer_partial,
+-                inner_partial,
+-            )?),
++            NetworkMode::Reduced | NetworkMode::PublicSchedule => {
++                Self::Reduced(reduced::PrfFunction::alloc_server_finished(
++                    vm,
++                    matches!(network, NetworkMode::PublicSchedule),
++                    outer_partial,
++                    inner_partial,
++                )?)
++            }
+             NetworkMode::Normal => Self::Normal(normal::PrfFunction::alloc_server_finished(
+                 vm,
+                 outer_partial,
+--- a/crates/components/hmac-sha256/src/prf/function/reduced.rs
++++ b/crates/components/hmac-sha256/src/prf/function/reduced.rs
+@@ -1,5 +1,6 @@
+ //! Computes some hashes of the PRF locally.
+ 
++mod schedule;
+ use std::collections::VecDeque;
+ 
+ use crate::{MSMode, PrfError, hmac::hmac_sha256, sha256, state_to_bytes};
+@@ -52,13 +53,28 @@
+ 
+     pub(crate) fn alloc_master_secret(
+         vm: &mut dyn Vm<Binary>,
++        use_schedule: bool,
+         outer_partial: Sha256,
+         inner_partial: Sha256,
+         ms_mode: MSMode,
+     ) -> Result<Self, PrfError> {
+         match ms_mode {
+-            MSMode::Standard => Self::alloc(vm, Self::MS_LABEL, outer_partial, inner_partial, 48),
+-            MSMode::Extended => Self::alloc(vm, Self::EMS_LABEL, outer_partial, inner_partial, 48),
++            MSMode::Standard => Self::alloc(
++                vm,
++                use_schedule,
++                Self::MS_LABEL,
++                outer_partial,
++                inner_partial,
++                48,
++            ),
++            MSMode::Extended => Self::alloc(
++                vm,
++                use_schedule,
++                Self::EMS_LABEL,
++                outer_partial,
++                inner_partial,
++                48,
++            ),
+             MSMode::Direct => {
+                 unreachable!("alloc_master_secret is never called in MSMode::Direct")
+             }
+@@ -67,26 +83,50 @@
+ 
+     pub(crate) fn alloc_key_expansion(
+         vm: &mut dyn Vm<Binary>,
++        use_schedule: bool,
+         outer_partial: Sha256,
+         inner_partial: Sha256,
+     ) -> Result<Self, PrfError> {
+-        Self::alloc(vm, Self::KEY_LABEL, outer_partial, inner_partial, 40)
++        Self::alloc(
++            vm,
++            use_schedule,
++            Self::KEY_LABEL,
++            outer_partial,
++            inner_partial,
++            40,
++        )
+     }
+ 
+     pub(crate) fn alloc_client_finished(
+         vm: &mut dyn Vm<Binary>,
++        use_schedule: bool,
+         outer_partial: Sha256,
+         inner_partial: Sha256,
+     ) -> Result<Self, PrfError> {
+-        Self::alloc(vm, Self::CF_LABEL, outer_partial, inner_partial, 12)
++        Self::alloc(
++            vm,
++            use_schedule,
++            Self::CF_LABEL,
++            outer_partial,
++            inner_partial,
++            12,
++        )
+     }
+ 
+     pub(crate) fn alloc_server_finished(
+         vm: &mut dyn Vm<Binary>,
++        use_schedule: bool,
+         outer_partial: Sha256,
+         inner_partial: Sha256,
+     ) -> Result<Self, PrfError> {
+-        Self::alloc(vm, Self::SF_LABEL, outer_partial, inner_partial, 12)
++        Self::alloc(
++            vm,
++            use_schedule,
++            Self::SF_LABEL,
++            outer_partial,
++            inner_partial,
++            12,
++        )
+     }
+ 
+     pub(crate) fn wants_flush(&self) -> bool {
+@@ -179,6 +219,7 @@
+ 
+     fn alloc(
+         vm: &mut dyn Vm<Binary>,
++        use_schedule: bool,
+         label: &'static [u8],
+         outer_partial: Sha256,
+         inner_partial: Sha256,
+@@ -204,8 +245,7 @@
+ 
+         for _ in 0..iterations {
+             // setup A[i]
+-            let inner_local: Array<U8, 32> = vm.alloc().map_err(PrfError::vm)?;
+-            let output = hmac_sha256(vm, outer_partial.clone(), inner_local)?;
++            let (inner_local, output) = InnerInput::allocate(vm, &outer_partial, use_schedule)?;
+ 
+             let output = vm.decode(output).map_err(PrfError::vm)?;
+             let a_hash = AHash {
+@@ -216,8 +256,7 @@
+             prf.a.push_front(a_hash);
+ 
+             // setup P[i]
+-            let inner_local: Array<U8, 32> = vm.alloc().map_err(PrfError::vm)?;
+-            let output = hmac_sha256(vm, outer_partial.clone(), inner_local)?;
++            let (inner_local, output) = InnerInput::allocate(vm, &outer_partial, use_schedule)?;
+             let p_hash = PHash {
+                 inner_local,
+                 output,
+@@ -229,18 +268,52 @@
+     }
+ }
+ 
++// The reduced PRF already gives both peers the same inner digest. Never
++// pass the outer state, a private key or a transcript hash to the local path.
++#[derive(Debug, Clone, Copy)]
++enum InnerInput {
++    Digest(Array<U8, 32>),
++    Expanded(schedule::Schedule),
++}
++
++impl InnerInput {
++    fn allocate(
++        vm: &mut dyn Vm<Binary>,
++        outer: &Sha256,
++        use_schedule: bool,
++    ) -> Result<(Self, Array<U8, 32>), PrfError> {
++        if use_schedule {
++            let input = vm.alloc().map_err(PrfError::vm)?;
++            Ok((Self::Expanded(input), schedule::outer(vm, outer, input)?))
++        } else {
++            let input = vm.alloc().map_err(PrfError::vm)?;
++            Ok((Self::Digest(input), hmac_sha256(vm, outer.clone(), input)?))
++        }
++    }
++}
++
+ fn assign_inner_local(
+     vm: &mut dyn Vm<Binary>,
+-    inner_local: Array<U8, 32>,
++    inner_local: InnerInput,
+     inner_partial: [u32; 8],
+     msg: &[u8],
+ ) -> Result<(), PrfError> {
+     let inner_local_value = sha256(inner_partial, 64, msg);
+ 
+-    vm.mark_public(inner_local).map_err(PrfError::vm)?;
+-    vm.assign(inner_local, state_to_bytes(inner_local_value))
+-        .map_err(PrfError::vm)?;
+-    vm.commit(inner_local).map_err(PrfError::vm)?;
++    let digest = state_to_bytes(inner_local_value);
++    match inner_local {
++        InnerInput::Digest(input) => {
++            vm.mark_public(input).map_err(PrfError::vm)?;
++            vm.assign(input, digest).map_err(PrfError::vm)?;
++            vm.commit(input).map_err(PrfError::vm)?;
++        }
++        InnerInput::Expanded(input) => {
++            vm.mark_public(input).map_err(PrfError::vm)?;
++            vm.assign(input, schedule::expand(digest))
++                .map_err(PrfError::vm)?;
++            vm.commit(input).map_err(PrfError::vm)?;
++        }
++    }
+ 
+     Ok(())
+ }
+@@ -249,12 +322,12 @@
+ /// reduced Prf we need to decode this output.
+ #[derive(Debug)]
+ struct AHash {
+-    inner_local: Array<U8, 32>,
++    inner_local: InnerInput,
+     output: DecodeFutureTyped<BitVec, [u8; 32]>,
+ }
+ 
+ #[derive(Debug, Clone, Copy)]
+ struct PHash {
+-    inner_local: Array<U8, 32>,
++    inner_local: InnerInput,
+     output: Array<U8, 32>,
+ }
+--- /dev/null
++++ b/crates/components/hmac-sha256/src/prf/function/reduced/schedule.rs
+@@ -0,0 +1,168 @@
++//! Split only the already-public digest in the reduced HMAC final compression.
++//! Each side computes the public inputs independently. The outer state and all
++//! of its dependents remain in MPC.
++use crate::PrfError;
++use mpz_circuits::{Circuit, CircuitBuilder, Gate, GateType, SHA256_COMPRESS};
++use mpz_hash::sha256::Sha256;
++use mpz_vm_core::{
++    Call, CallableExt, Vm,
++    memory::{
++        Array,
++        binary::{Binary, U8},
++    },
++};
++use std::sync::{Arc, LazyLock};
++
++pub(super) type Schedule = Array<U8, 256>;
++
++pub(super) fn outer(
++    vm: &mut dyn Vm<Binary>,
++    outer_partial: &Sha256,
++    schedule: Schedule,
++) -> Result<Array<U8, 32>, PrfError> {
++    let (state, blocks) = outer_partial
++        .state()
++        .ok_or_else(|| PrfError::state("missing HMAC outer state"))?;
++    if blocks != 1 || !outer_partial.is_empty() {
++        return Err(PrfError::state("expected one whole HMAC outer block"));
++    }
++    let call = Call::builder(SPLIT.circuit.clone())
++        .arg(schedule)
++        .arg(state)
++        .build()
++        .map_err(PrfError::vm)?;
++    vm.call(call).map_err(PrfError::vm)
++}
++
++pub(super) fn expand(inner: [u8; 32]) -> [u8; 256] {
++    SPLIT.evaluate_public(&padded(inner))
++}
++
++fn padded(inner: [u8; 32]) -> [u8; 64] {
++    let mut msg = [0u8; 64];
++    msg[..32].copy_from_slice(&inner);
++    msg[32] = 0x80;
++    msg[56..].copy_from_slice(&(96u64 * 8).to_be_bytes());
++    msg
++}
++
++struct Split {
++    circuit: Arc<Circuit>,
++    public: Vec<Gate>,
++    boundary: Vec<usize>,
++}
++
++impl Split {
++    fn evaluate_public(&self, msg: &[u8; 64]) -> [u8; 256] {
++        let mut bits = vec![false; SHA256_COMPRESS.feed_count()];
++        for i in 0..512 {
++            bits[i] = msg[i / 8] >> (i % 8) & 1 == 1;
++        }
++        for gate in &self.public {
++            let a = bits[gate.x().id()];
++            let b = gate.y().map(|x| bits[x.id()]).unwrap_or_default();
++            bits[gate.z().id()] = match gate.gate_type() {
++                GateType::And => a & b,
++                GateType::Xor => a ^ b,
++                GateType::Inv => !a,
++                GateType::Id => a,
++            };
++        }
++        let mut output = [0u8; 256];
++        for (i, &wire) in self.boundary.iter().enumerate() {
++            output[i / 8] |= (bits[wire] as u8) << (i % 8);
++        }
++        output
++    }
++}
++
++static SPLIT: LazyLock<Split> = LazyLock::new(|| {
++    let full = &*SHA256_COMPRESS;
++    assert_eq!(full.inputs(), 0..768);
++    // Only the first 512 inputs are message bits. A gate is public iff
++    // every input is public. Keep the exact wires feeding secret-dependent
++    // gates, in deterministic feed order on both sides.
++    let mut public = vec![false; full.feed_count()];
++    public[..512].fill(true);
++    let mut boundary = vec![false; full.feed_count()];
++    let mut gates = Vec::new();
++    for gate in full.gates() {
++        let x = gate.x().id();
++        let y = gate.y().map(|w| w.id()).unwrap_or(x);
++        if public[x] && public[y] {
++            public[gate.z().id()] = true;
++            gates.push(*gate);
++        } else {
++            boundary[x] |= public[x];
++            boundary[y] |= public[y];
++        }
++    }
++    let boundary: Vec<_> = boundary
++        .iter()
++        .enumerate()
++        .filter_map(|(i, b)| b.then_some(i))
++        .collect();
++    assert_eq!(boundary.len(), 2048);
++    let mut builder = CircuitBuilder::new();
++    let mut wire = vec![None; full.feed_count()];
++    for i in boundary.iter().copied().chain(512..768) {
++        wire[i] = Some(builder.add_input());
++    }
++    for gate in full.gates() {
++        if public[gate.z().id()] {
++            continue;
++        }
++        let x = wire[gate.x().id()].unwrap();
++        let y = gate.y().map(|n| wire[n.id()].unwrap());
++        wire[gate.z().id()] = Some(match gate.gate_type() {
++            GateType::And => builder.add_and_gate(x, y.unwrap()),
++            GateType::Xor => builder.add_xor_gate(x, y.unwrap()),
++            GateType::Inv => builder.add_inv_gate(x),
++            GateType::Id => builder.add_id_gate(x),
++        });
++    }
++    // Convert the eight little-endian SHA state words into a big-endian digest.
++    for word in wire[full.outputs()].chunks_exact(32) {
++        for byte in word.chunks_exact(8).rev() {
++            for &bit in byte {
++                let out = builder.add_id_gate(bit.unwrap());
++                builder.add_output(out);
++            }
++        }
++    }
++    let circuit = Arc::new(builder.build().unwrap());
++    assert_eq!(full.and_count(), 22573);
++    assert_eq!(circuit.and_count(), 18109);
++    Split {
++        circuit,
++        public: gates,
++        boundary,
++    }
++});
++
++#[test]
++fn public_schedule_matches_rustcrypto_and_pinned_circuit() {
++    use crate::state_to_bytes;
++    let mut random = 0x6157_71d1_u32;
++    let mut next = || {
++        random ^= random << 13;
++        random ^= random >> 17;
++        random ^= random << 5;
++        random
++    };
++    for case in 0..128 {
++        let msg = padded(std::array::from_fn(|_| match case {
++            0 => 0,
++            1 => 255,
++            _ => next() as u8,
++        }));
++        let state: [u32; 8] = std::array::from_fn(|_| next());
++        let mut expected = state;
++        sha2::compress256(&mut expected, &[msg.into()]);
++        let pinned: [u32; 8] = mpz_circuits::evaluate!(SHA256_COMPRESS, msg, state).unwrap();
++        let plan = SPLIT.evaluate_public(&msg);
++        let actual: [u8; 32] = mpz_circuits::evaluate!(SPLIT.circuit, plan, state).unwrap();
++        assert_eq!(expected, pinned);
++        assert_eq!(state_to_bytes(expected), actual);
++    }
++}
 --- a/crates/core/src/config/prove.rs
 +++ b/crates/core/src/config/prove.rs
 @@ -11,12 +11,16 @@
@@ -96,7 +825,7 @@
      transcript: &'a Transcript,
      server_identity: bool,
      reveal: Option<(RangeSet<usize>, RangeSet<usize>)>,
-@@ -64,11 +69,18 @@
+@@ -64,6 +69,7 @@
      /// Creates a new builder.
      pub fn new(transcript: &'a Transcript) -> Self {
          Self {
@@ -104,17 +833,19 @@
              transcript,
              server_identity: false,
              reveal: None,
-             transcript_commit: None,
-         }
-+    }
-+
-+    /// Proves the server identity.
-+    pub fn hash_blinder(&mut self, blinder: crate::hash::Blinder) -> &mut Self {
-+        self.hash_blinder = Some(blinder);
-+        self
+@@ -72,6 +78,12 @@
      }
  
      /// Proves the server identity.
++    pub fn hash_blinder(&mut self, blinder: crate::hash::Blinder) -> &mut Self {
++        self.hash_blinder = Some(blinder);
++        self
++    }
++
++    /// Proves the server identity.
+     pub fn server_identity(&mut self) -> &mut Self {
+         self.server_identity = true;
+         self
 @@ -149,6 +161,7 @@
      /// Builds the configuration.
      pub fn build(self) -> Result<ProveConfig, ProveConfigError> {
@@ -123,6 +854,20 @@
              server_identity: self.server_identity,
              reveal: self.reveal,
              transcript_commit: self.transcript_commit,
+--- a/crates/core/src/config/tls_commit/mpc.rs
++++ b/crates/core/src/config/tls_commit/mpc.rs
+@@ -194,6 +194,11 @@
+     /// round-trips.
+     #[default]
+     Latency,
++    /// Reduced PRF traffic with GHASH powers bounded by online byte limits.
++    /// Appended for wire compatibility. Only use with a supporting peer.
++    BoundedGhash,
++    /// Bounded GHASH plus public SHA-256 message expansion in the reduced PRF.
++    CompactV2,
+ }
+ 
+ /// Error for [`MpcTlsConfig`].
 --- a/crates/core/src/hash.rs
 +++ b/crates/core/src/hash.rs
 @@ -245,6 +245,8 @@
@@ -134,6 +879,38 @@
      /// Returns the blinder as a byte slice.
      pub fn as_bytes(&self) -> &[u8] {
          &self.0
+--- a/crates/mpc-tls/src/config.rs
++++ b/crates/mpc-tls/src/config.rs
+@@ -63,6 +63,8 @@
+     /// Network mode for the PRF.
+     #[builder(setter(custom))]
+     pub(crate) prf: NetworkMode,
++    /// Only precompute powers needed for the negotiated online limits.
++    pub(crate) bounded_ghash: bool,
+ }
+ 
+ impl Config {
+@@ -79,6 +81,12 @@
+         self
+     }
+ 
++    /// Expand only the public inputs of reduced-mode HMAC locally.
++    pub fn public_schedule(&mut self) -> &mut Self {
++        self.prf = Some(NetworkMode::PublicSchedule);
++        self
++    }
++
+     /// Builds the configuration.
+     pub fn build(&self) -> Result<Config, ConfigBuilderError> {
+         let defer_decryption = self.defer_decryption.unwrap_or(true);
+@@ -112,6 +120,7 @@
+         let prf = self.prf.unwrap_or(NetworkMode::Normal);
+ 
+         Ok(Config {
++            bounded_ghash: self.bounded_ghash.unwrap_or(false),
+             defer_decryption,
+             max_sent_records,
+             max_sent,
 --- a/crates/mpc-tls/src/error.rs
 +++ b/crates/mpc-tls/src/error.rs
 @@ -61,7 +61,7 @@
@@ -145,6 +922,395 @@
      Peer(Box<dyn std::error::Error + Send + Sync>),
      #[error("I/O error: {0}")]
      Io(std::io::Error),
+--- a/crates/mpc-tls/src/follower.rs
++++ b/crates/mpc-tls/src/follower.rs
+@@ -124,14 +124,7 @@
+             let cf_vd = vm.decode(cf_vd).map_err(MpcTlsError::alloc)?;
+             let sf_vd = vm.decode(sf_vd).map_err(MpcTlsError::alloc)?;
+ 
+-            let server_write_mac_key = record_layer.alloc(
+-                vm,
+-                self.config.max_sent_records,
+-                self.config.max_recv_records_online,
+-                self.config.max_sent,
+-                self.config.max_recv_online,
+-                self.config.max_recv,
+-            )?;
++            let server_write_mac_key = record_layer.alloc(vm, &self.config)?;
+ 
+             (keys, cf_vd, sf_vd, server_write_mac_key)
+         };
+--- a/crates/mpc-tls/src/leader.rs
++++ b/crates/mpc-tls/src/leader.rs
+@@ -154,14 +154,7 @@
+         let cf_vd = vm_lock.decode(cf_vd).map_err(MpcTlsError::alloc)?;
+         let sf_vd = vm_lock.decode(sf_vd).map_err(MpcTlsError::alloc)?;
+ 
+-        let server_write_mac_key = record_layer.alloc(
+-            &mut (*vm_lock),
+-            self.config.max_sent_records,
+-            self.config.max_recv_records_online,
+-            self.config.max_sent,
+-            self.config.max_recv_online,
+-            self.config.max_recv,
+-        )?;
++        let server_write_mac_key = record_layer.alloc(&mut (*vm_lock), &self.config)?;
+ 
+         let keys: SessionKeys = SessionKeys {
+             client_write_key: keys.client_write_key,
+--- a/crates/mpc-tls/src/record_layer.rs
++++ b/crates/mpc-tls/src/record_layer.rs
+@@ -130,20 +130,11 @@
+     /// # Arguments
+     ///
+     /// * `vm` - Virtual machine.
+-    /// * `sent_records` - Number of sent records to allocate.
+-    /// * `recv_records` - Number of received records to allocate.
+-    /// * `sent_len` - Total length of sent records to allocate.
+-    /// * `recv_len_online` - Total length of received records to be decrypted
+-    ///   online.
+-    /// * `recv_len` - Total length of received records to allocate.
++    /// * `config` - Negotiated byte and record limits including TLS overhead.
+     pub(crate) fn alloc(
+         &mut self,
+         vm: &mut dyn VmTrait<Binary>,
+-        sent_records: usize,
+-        recv_records: usize,
+-        sent_len: usize,
+-        recv_len_online: usize,
+-        recv_len: usize,
++        config: &crate::Config,
+     ) -> Result<Array<U8, 16>, MpcTlsError> {
+         let State::Init = self.state.take() else {
+             return Err(MpcTlsError::other("record layer is already allocated"));
+@@ -160,16 +151,26 @@
+             .map_err(|_| MpcTlsError::other("decrypt lock is held"))?;
+ 
+         encrypt
+-            .alloc(vm, sent_records, sent_len)
++            .alloc(
++                vm,
++                config.max_sent_records,
++                config.max_sent,
++                config.bounded_ghash,
++            )
+             .map_err(MpcTlsError::record_layer)?;
+ 
+         decrypt
+-            .alloc(vm, recv_records, recv_len_online)
++            .alloc(
++                vm,
++                config.max_recv_records_online,
++                config.max_recv_online,
++                config.bounded_ghash,
++            )
+             .map_err(MpcTlsError::record_layer)?;
+ 
+         let recv_otp = match self.role {
+             Role::Leader => {
+-                let mut recv_otp = vec![0u8; recv_len_online];
++                let mut recv_otp = vec![0u8; config.max_recv_online];
+                 rand::rng().fill_bytes(&mut recv_otp);
+ 
+                 Some(recv_otp)
+@@ -179,9 +180,9 @@
+ 
+         self.aes_gcm.alloc(vm)?;
+ 
+-        self.max_sent += sent_len;
+-        self.max_recv_online += recv_len_online;
+-        self.max_recv += recv_len;
++        self.max_sent += config.max_sent;
++        self.max_recv_online += config.max_recv_online;
++        self.max_recv += config.max_recv;
+ 
+         self.state = State::Online {
+             recv_otp,
+--- a/crates/mpc-tls/src/record_layer/aead/aes_gcm.rs
++++ b/crates/mpc-tls/src/record_layer/aead/aes_gcm.rs
+@@ -82,11 +82,13 @@
+     /// * `vm` - Virtual machine to allocate in.
+     /// * `records` - Number of records to allocate.
+     /// * `len` - Length of the input text in bytes.
++    /// * bounded_ghash - Restrict preprocessing to the negotiated online limit.
+     pub(crate) fn alloc(
+         &mut self,
+         vm: &mut dyn Vm<Binary>,
+         records: usize,
+         len: usize,
++        bounded_ghash: bool,
+     ) -> Result<(), AeadError> {
+         let State::Init { mut ghash } = self.state.take() else {
+             return Err(AeadError::state("must be in init state to allocate"));
+@@ -97,7 +99,7 @@
+         vm.assign(zero_block, [0u8; 16])?;
+         vm.commit(zero_block)?;
+ 
+-        ghash.alloc()?;
++        ghash.alloc(bounded_ghash.then_some(len))?;
+         let ghash_key = self.aes.alloc_block(vm, zero_block)?;
+         let ghash_key_share = OneTimePadShared::<[u8; 16]>::new(self.role, ghash_key, vm)?;
+ 
+@@ -486,8 +488,8 @@
+         let ((mut vm_0, vars_0), (mut vm_1, vars_1)) = create_vm(key, iv);
+         let (mut leader, mut follower) = create_pair(vars_0, vars_1);
+ 
+-        leader.alloc(&mut vm_0, count, 256).unwrap();
+-        follower.alloc(&mut vm_1, count, 256).unwrap();
++        leader.alloc(&mut vm_0, count, 256, true).unwrap();
++        follower.alloc(&mut vm_1, count, 256, true).unwrap();
+ 
+         run_vms(&mut vm_0, &mut ctx_0, &mut vm_1, &mut ctx_1).await;
+ 
+@@ -536,8 +538,8 @@
+         let ((mut vm_0, vars_0), (mut vm_1, vars_1)) = create_vm(key, iv);
+         let (mut leader, mut follower) = create_pair(vars_0, vars_1);
+ 
+-        leader.alloc(&mut vm_0, count, 256).unwrap();
+-        follower.alloc(&mut vm_1, count, 256).unwrap();
++        leader.alloc(&mut vm_0, count, 256, true).unwrap();
++        follower.alloc(&mut vm_1, count, 256, true).unwrap();
+ 
+         run_vms(&mut vm_0, &mut ctx_0, &mut vm_1, &mut ctx_1).await;
+ 
+--- a/crates/mpc-tls/src/record_layer/aead/ghash.rs
++++ b/crates/mpc-tls/src/record_layer/aead/ghash.rs
+@@ -18,10 +18,17 @@
+ /// Maximum exponent used in GHASH.
+ const MAX_POWER: usize = 1026;
+ 
++// TLS 1.2 has a single 13-byte AAD block and a final length block.
++// Cap before arithmetic and round up to a whole pair of odd/even powers.
++// Online limits include handshake and alert data in both directions.
++fn required_powers(online_limit: usize) -> usize {
++    (online_limit.clamp(32, 16384).div_ceil(16) + 2).next_multiple_of(2)
++}
++
+ #[async_trait]
+ pub(crate) trait Ghash {
+     /// Allocates resources needed for GHASH.
+-    fn alloc(&mut self) -> Result<(), GhashError>;
++    fn alloc(&mut self, online_limit: Option<usize>) -> Result<(), GhashError>;
+ 
+     /// Preprocesses GHASH.
+     async fn preprocess(&mut self, ctx: &mut Context) -> Result<(), GhashError>;
+@@ -40,7 +47,7 @@
+ pub(crate) struct MpcGhash<C> {
+     state: State,
+     converter: C,
+-    alloc: bool,
++    powers: Option<usize>,
+ }
+ 
+ #[derive(Debug)]
+@@ -67,7 +74,7 @@
+         Self {
+             state: State::Init,
+             converter,
+-            alloc: false,
++            powers: None,
+         }
+     }
+ }
+@@ -78,8 +85,9 @@
+     C: AdditiveToMultiplicative<Gf2_128> + Flush + Send,
+     C: MultiplicativeToAdditive<Gf2_128> + Flush + Send,
+ {
+-    fn alloc(&mut self) -> Result<(), GhashError> {
+-        if !self.alloc {
++    fn alloc(&mut self, online_limit: Option<usize>) -> Result<(), GhashError> {
++        if self.powers.is_none() {
++            let powers = online_limit.map_or(MAX_POWER, required_powers);
+             // Odd powers are computed using M2A, even powers are computed
+             // locally. We need one extra A2M conversion in the beginning.
+             // Both M2A and A2M, each require a single OLE.
+@@ -87,10 +95,10 @@
+                 .map_err(GhashError::conversion)?;
+ 
+             // -1 because the odd power H^1 is already known at this point.
+-            MultiplicativeToAdditive::<Gf2_128>::alloc(&mut self.converter, (MAX_POWER / 2) - 1)
++            MultiplicativeToAdditive::<Gf2_128>::alloc(&mut self.converter, (powers / 2) - 1)
+                 .map_err(GhashError::conversion)?;
+ 
+-            self.alloc = true;
++            self.powers = Some(powers);
+         }
+ 
+         Ok(())
+@@ -150,8 +158,11 @@
+ 
+         // Compute the odd powers of the multiplicative key share.
+         //
+-        // Resulting vector contains odd powers of H from H^3 to H^1025.
+-        let odd_shares: Vec<_> = (0..MAX_POWER)
++        // The public power count is even. H^1 is already available.
++        let powers = self
++            .powers
++            .ok_or_else(|| GhashError::state("GHASH not allocated"))?;
++        let odd_shares: Vec<_> = (0..powers)
+             .scan(mult_key, |acc, _| {
+                 let power_n = *acc;
+                 *acc = power_n * mult_key;
+@@ -195,10 +206,10 @@
+         // Divide by block length and round up.
+         let block_count = input.len() / 16 + !input.len().is_multiple_of(16) as usize;
+ 
+-        if block_count > MAX_POWER {
++        if block_count > shares.len() {
+             return Err(ErrorRepr::InputLength {
+-                len: block_count,
+-                max: MAX_POWER * 16,
++                len: input.len(),
++                max: shares.len() * 16,
+             }
+             .into());
+         }
+@@ -238,13 +249,14 @@
+ /// * `key` - Additive share of H.
+ /// * `odd_powers` - Additive shares of odd powers of H starting at H^3.
+ fn compute_shares(key: Gf2_128, odd_powers: &[Gf2_128]) -> Vec<Gf2_128> {
+-    let mut shares = Vec::with_capacity(MAX_POWER);
++    let powers = 2 * (odd_powers.len() + 1);
++    let mut shares = Vec::with_capacity(powers);
+ 
+     // H^1
+     shares.push(key);
+ 
+     let mut odd_idx = 0;
+-    for i in 2..=MAX_POWER {
++    for i in 2..=powers {
+         if i % 2 == 0 {
+             // Even power, compute by squaring the square root power.
+             let base = shares[i / 2 - 1];
+@@ -348,19 +360,50 @@
+     };
+     use rand::{Rng, SeedableRng, rngs::StdRng};
+ 
+-    fn create_pair() -> (
++    fn create_pair(
++        online_limit: Option<usize>,
++    ) -> (
+         MpcGhash<IdealShareConvertSender<Gf2_128>>,
+         MpcGhash<IdealShareConvertReceiver<Gf2_128>>,
+     ) {
+         let (convert_a, convert_b) = ideal_share_convert(Block::ZERO);
+ 
+         let (mut sender, mut receiver) = (MpcGhash::new(convert_a), MpcGhash::new(convert_b));
+-        sender.alloc().unwrap();
+-        receiver.alloc().unwrap();
++        sender.alloc(online_limit).unwrap();
++        receiver.alloc(online_limit).unwrap();
+ 
+         (sender, receiver)
+     }
+ 
++    #[tokio::test]
++    async fn bounded_tables_match_reference_and_fail_closed() {
++        assert_eq!(required_powers(usize::MAX), MAX_POWER);
++        for (limit, powers) in [
++            (32, 4),
++            (33, 6),
++            (416, 28),
++            (544, 36),
++            (1184, 76),
++            (16384, 1026),
++        ] {
++            assert_eq!(required_powers(limit), powers);
++            let (mut ctx_a, mut ctx_b) = test_st_context(8);
++            let (mut a, mut b) = create_pair(Some(limit));
++            let key = 0x918bc3a71c96485ae630c014ac784e9d_u128;
++            a.set_key((key ^ 42).to_be_bytes().to_vec()).unwrap();
++            b.set_key(42_u128.to_be_bytes().to_vec()).unwrap();
++            tokio::try_join!(a.setup(&mut ctx_a), b.setup(&mut ctx_b)).unwrap();
++            for size in [0, 1, 15, 16, 17, limit - 1, limit] {
++                let message = build_ghash_data(vec![17; 13], vec![55; size]);
++                let x = a.compute(&message).unwrap();
++                let y = b.compute(&message).unwrap();
++                let tag: Vec<u8> = x.iter().zip(y).map(|(u, v)| u ^ v).collect();
++                assert_eq!(tag, ghash_reference_impl(key, &message));
++            }
++            assert!(a.compute(&vec![0; powers * 16 + 1]).is_err());
++        }
++    }
++
+     #[test]
+     fn test_compute_shares() {
+         let mut rng = StdRng::seed_from_u64(0);
+@@ -396,7 +439,7 @@
+ 
+         let message: Vec<u8> = (0..16).map(|_| rng.random()).collect();
+ 
+-        let (mut sender, mut receiver) = create_pair();
++        let (mut sender, mut receiver) = create_pair(None);
+         sender.set_key(sender_key.to_be_bytes().to_vec()).unwrap();
+         receiver
+             .set_key(receiver_key.to_be_bytes().to_vec())
+@@ -427,7 +470,7 @@
+         // Message length is not a multiple of the block length.
+         let message: Vec<u8> = (0..14).map(|_| rng.random()).collect();
+ 
+-        let (mut sender, mut receiver) = create_pair();
++        let (mut sender, mut receiver) = create_pair(None);
+ 
+         sender.set_key(sender_key.to_be_bytes().to_vec()).unwrap();
+         receiver
+@@ -459,7 +502,7 @@
+         // A longer message.
+         let long_message: Vec<u8> = (0..30).map(|_| rng.random()).collect();
+ 
+-        let (mut sender, mut receiver) = create_pair();
++        let (mut sender, mut receiver) = create_pair(None);
+ 
+         sender.set_key(sender_key.to_be_bytes().to_vec()).unwrap();
+         receiver
+@@ -492,7 +535,7 @@
+         let first_message: Vec<u8> = (0..14).map(|_| rng.random()).collect();
+         let second_message: Vec<u8> = (0..32).map(|_| rng.random()).collect();
+ 
+-        let (mut sender, mut receiver) = create_pair();
++        let (mut sender, mut receiver) = create_pair(None);
+ 
+         sender.set_key(sender_key.to_be_bytes().to_vec()).unwrap();
+         receiver
+--- a/crates/sdk-core/Cargo.toml
++++ b/crates/sdk-core/Cargo.toml
+@@ -12,12 +12,12 @@
+ workspace = true
+ 
+ [features]
+-default = []
++default = ["tlsn/hash-blake3"]
+ mozilla-certs = ["tlsn/mozilla-certs"]
+ wasm = ["wasm-bindgen-futures", "tlsn/web"]
+ 
+ [dependencies]
+-tlsn = { workspace = true }
++tlsn = { path = "../tlsn", default-features = false, features = ["rayon"] }
+ tlsn-core = { workspace = true }
+ tlsn-tls-core = { workspace = true }
+ rustls-webpki = { workspace = true, features = ["ring"] }
+--- a/crates/sdk-core/src/config.rs
++++ b/crates/sdk-core/src/config.rs
+@@ -270,6 +270,10 @@
+     /// Optimized for low latency connections.
+     #[default]
+     Latency,
++    /// Low bandwidth with bounded GHASH preprocessing on both peers.
++    BoundedGhash,
++    /// Bounded GHASH plus public SHA-256 message expansion in the reduced PRF.
++    CompactV2,
+ }
+ 
+ impl From<NetworkSetting> for tlsn::config::tls_commit::mpc::NetworkSetting {
+@@ -277,6 +281,8 @@
+         match value {
+             NetworkSetting::Bandwidth => Self::Bandwidth,
+             NetworkSetting::Latency => Self::Latency,
++            NetworkSetting::BoundedGhash => Self::BoundedGhash,
++            NetworkSetting::CompactV2 => Self::CompactV2,
+         }
+     }
+ }
 --- a/crates/sdk-core/src/prover.rs
 +++ b/crates/sdk-core/src/prover.rs
 @@ -356,6 +356,12 @@
@@ -179,6 +1345,28 @@
  
          info!("finalized");
  
+--- a/crates/tlsn/src/deps.rs
++++ b/crates/tlsn/src/deps.rs
+@@ -76,8 +76,17 @@
+         builder.max_recv_records_online(max_recv_records_online);
+     }
+ 
+-    if let NetworkSetting::Latency = config.network() {
+-        builder.low_bandwidth();
++    match config.network() {
++        NetworkSetting::Bandwidth => {}
++        NetworkSetting::Latency => {
++            builder.low_bandwidth();
++        }
++        NetworkSetting::CompactV2 => {
++            builder.public_schedule().bounded_ghash(true);
++        }
++        NetworkSetting::BoundedGhash => {
++            builder.low_bandwidth().bounded_ghash(true);
++        }
+     }
+ 
+     builder.build().unwrap()
 --- a/crates/tlsn/src/prover/prove.rs
 +++ b/crates/tlsn/src/prover/prove.rs
 @@ -87,6 +87,7 @@
@@ -221,34 +1409,192 @@
          vm.commit(blinder_ref)?;
 --- a/crates/wasm/Cargo.toml
 +++ b/crates/wasm/Cargo.toml
-@@ -19,6 +19,13 @@
+@@ -15,11 +15,18 @@
+ crate-type = ["cdylib", "rlib"]
+ 
+ [features]
+-default = []
++default = ["tlsn-sdk-core/default"]
++browser-prover = ["tracing/release_max_level_off"]
  no-bundler = ["web-spawn/no-bundler"]
  
  [dependencies]
+-tlsn-sdk-core = { workspace = true, features = ["wasm", "mozilla-certs"] }
 +futures-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 +rustls = { workspace = true, features = ["ring", "std", "tls12"] }
 +webpki-roots = { workspace = true }
-+url = "2"
 +http-body-util = "0.1"
 +hyper = { workspace = true, features = ["client", "http1"] }
 +bytes = { workspace = true }
- tlsn-sdk-core = { workspace = true, features = ["wasm", "mozilla-certs"] }
++tlsn-sdk-core = { path = "../sdk-core", default-features = false, features = ["wasm", "mozilla-certs"] }
  
  console_error_panic_hook = { version = "0.1" }
+ futures = { workspace = true }
+--- a/crates/wasm/src/io.rs
++++ b/crates/wasm/src/io.rs
+@@ -33,9 +33,10 @@
+ 
+     /// Writes bytes to the stream.
+     ///
+-    /// Returns a Promise that resolves when the write is complete.
++    /// A synchronous channel returns undefined. A Promise signals backpressure
++    /// and must settle before we send more bytes or finish a flush.
+     #[wasm_bindgen(method, catch)]
+-    pub fn write(this: &JsIo, data: &Uint8Array) -> Result<Promise, JsValue>;
++    pub fn write(this: &JsIo, data: &Uint8Array) -> Result<JsValue, JsValue>;
+ 
+     /// Closes the stream.
+     ///
+@@ -52,6 +53,7 @@
+     eof: bool,
+     /// Pending read future.
+     pending_read: Option<JsFuture>,
++    pending_write: Option<JsFuture>,
+     /// Waker for when data becomes available.
+     read_waker: Option<Waker>,
+     /// Whether the stream is closed.
+@@ -84,6 +86,7 @@
+                 read_buffer: VecDeque::new(),
+                 eof: false,
+                 pending_read: None,
++                pending_write: None,
+                 read_waker: None,
+                 closed: false,
+                 error: None,
+@@ -198,55 +201,48 @@
+ 
+ impl AsyncWrite for JsIoAdapter {
+     fn poll_write(
+-        self: Pin<&mut Self>,
+-        _cx: &mut Context<'_>,
++        mut self: Pin<&mut Self>,
++        cx: &mut Context<'_>,
+         buf: &[u8],
+     ) -> Poll<std::io::Result<usize>> {
++        std::task::ready!(self.as_mut().poll_flush(cx))?;
+         let this = self.get_mut();
+-        let state = match this.lock_state() {
+-            Ok(guard) => guard,
+-            Err(e) => return Poll::Ready(Err(e)),
+-        };
+-
+-        // Check for errors.
+-        if let Some(ref err) = state.error {
+-            return Poll::Ready(Err(std::io::Error::new(
+-                std::io::ErrorKind::Other,
+-                err.clone(),
+-            )));
+-        }
+-
++        let mut state = this.lock_state()?;
+         if state.closed {
+-            return Poll::Ready(Err(std::io::Error::new(
+-                std::io::ErrorKind::BrokenPipe,
+-                "stream closed",
+-            )));
++            return Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()));
+         }
+-
+-        // Create Uint8Array from buffer.
++        // The JS channel has accepted this copy. Never submit it again, even if
++        // a subsequent write gets polled with a different buffer while draining.
+         let array = Uint8Array::from(buf);
+-
+-        // Fire-and-forget write: common pattern for WASM IO.
+-        // We don't wait for the Promise to resolve to avoid backpressure.
+         match this.inner.write(&array) {
+-            Ok(_promise) => {
+-                // Return success immediately without waiting for Promise.
+-                Poll::Ready(Ok(buf.len()))
+-            }
+-            Err(e) => {
+-                let err_msg = format!("write error: {:?}", e);
+-                tracing::error!("JsIo write failed: {}", err_msg);
+-                Poll::Ready(Err(std::io::Error::new(std::io::ErrorKind::Other, err_msg)))
++            Ok(result) if result.is_undefined() => {}
++            Ok(result) => state.pending_write = Some(JsFuture::from(Promise::resolve(&result))),
++            Err(_) => {
++                state.closed = true;
++                return Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()));
+             }
+         }
++        Poll::Ready(Ok(buf.len()))
+     }
+ 
+-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+-        // JS streams typically auto-flush.
++    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
++        let mut state = self.lock_state()?;
++        if let Some(err) = &state.error {
++            return Poll::Ready(Err(std::io::Error::other(err.clone())));
++        }
++        if let Some(write) = state.pending_write.as_mut() {
++            let result = std::task::ready!(Pin::new(write).poll(cx));
++            state.pending_write = None;
++            if result.is_err() {
++                state.error = Some("channel write failed".into());
++                return Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()));
++            }
++        }
+         Poll::Ready(Ok(()))
+     }
+ 
+-    fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
++    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
++        std::task::ready!(self.as_mut().poll_flush(cx))?;
+         let this = self.get_mut();
+         let mut state = match this.lock_state() {
+             Ok(guard) => guard,
 --- a/crates/wasm/src/lib.rs
 +++ b/crates/wasm/src/lib.rs
-@@ -5,6 +5,8 @@
+@@ -4,25 +4,44 @@
+ #![deny(unreachable_pub, unused_must_use, clippy::all)]
  #![allow(non_snake_case)]
  
++#[cfg(not(feature = "browser-prover"))]
  pub mod handler;
 +mod private_http;
 +pub use private_http::private_https_request;
  pub(crate) mod io;
++#[cfg(not(feature = "browser-prover"))]
  mod log;
  pub mod prover;
+ pub mod types;
++#[cfg(not(feature = "browser-prover"))]
+ pub mod verifier;
+ 
++#[cfg(not(feature = "browser-prover"))]
+ pub use log::{LoggingConfig, LoggingLevel};
+ 
+ use wasm_bindgen::prelude::*;
+ use wasm_bindgen_futures::JsFuture;
+ 
++// Preserve the two-argument initializer without compiling a logging subscriber.
++#[cfg(feature = "browser-prover")]
++pub type LoggingConfig = JsValue;
++
++/// Whether this build understands the negotiated CompactV2 profile.
++#[wasm_bindgen]
++pub fn supports_compact_mpc_v2() -> bool {
++    true
++}
++
+ /// Initializes the module.
+ #[wasm_bindgen]
+ pub async fn initialize(
+     logging_config: Option<LoggingConfig>,
+     thread_count: usize,
+ ) -> Result<(), JsValue> {
++    #[cfg(not(feature = "browser-prover"))]
+     log::init_logging(logging_config);
++    #[cfg(feature = "browser-prover")]
++    let _ = logging_config;
+ 
+     JsFuture::from(web_spawn::start_spawner()).await?;
+ 
 --- /dev/null
 +++ b/crates/wasm/src/private_http.rs
-@@ -0,0 +1,54 @@
+@@ -0,0 +1,56 @@
 +//! Browser-owned TLS for the SEGA login. The websocket relay sees ciphertext.
 +use std::{collections::HashMap, sync::Arc};
 +use bytes::Bytes;
@@ -268,9 +1614,11 @@
 +#[wasm_bindgen]
 +pub async fn private_https_request(server_io: JsIo, request: JsValue) -> Result<JsValue, JsError> {
 +    let input: Request = serde_wasm_bindgen::from_value(request).map_err(|_| JsError::new("Invalid private request"))?;
-+    let url = url::Url::parse(&input.url).map_err(|_| JsError::new("Invalid private origin"))?;
-+    let host = url.host_str().ok_or_else(|| JsError::new("Missing private origin"))?.to_owned();
-+    if url.scheme() != "https" || url.port().is_some() || !url.username().is_empty() || url.password().is_some() ||
++    // Validate the same URI we pass to Hyper. The worker supplies serialized
++    // URLs, so matching the full authority also excludes userinfo and ports.
++    let uri = input.url.parse::<hyper::Uri>().map_err(|_| JsError::new("Invalid private origin"))?;
++    let host = uri.authority().ok_or_else(|| JsError::new("Missing private origin"))?.as_str().to_owned();
++    if uri.scheme_str() != Some("https") ||
 +       !["maimaidx-eng.com", "chunithm-net-eng.com", "lng-tgk-aime-gw.am-all.net"].contains(&host.as_str()) ||
 +       !["GET","POST"].contains(&input.method.as_str()) || input.body.as_ref().is_some_and(|s|s.len()>16384) {
 +        return Err(JsError::new("Private request is not permitted"));
@@ -287,7 +1635,7 @@
 +    let (mut sender, connection) = hyper::client::conn::http1::handshake(HyperIo::new(tls)).await
 +        .map_err(|_| JsError::new("Private HTTP setup failed"))?;
 +    wasm_bindgen_futures::spawn_local(async move { let _ = connection.await; });
-+    let mut request = hyper::Request::builder().method(input.method.as_str()).uri(input.url);
++    let mut request = hyper::Request::builder().method(input.method.as_str()).uri(uri);
 +    for (name,value) in input.headers {
 +        if !["cookie","user-agent","accept","content-type","origin","referer"].contains(&name.to_ascii_lowercase().as_str()) {
 +            return Err(JsError::new("Unexpected private header"));
@@ -305,7 +1653,18 @@
 +}
 --- a/crates/wasm/src/prover/mod.rs
 +++ b/crates/wasm/src/prover/mod.rs
-@@ -117,6 +117,15 @@
+@@ -105,7 +105,10 @@
+             (ProverMode::Mpc, None) => {
+                 return Err(JsError::new("server_io is required in MPC mode"));
+             }
++            #[cfg(not(feature = "browser-prover"))]
+             (ProverMode::Proxy, None) => self.inner.send_request_proxy(core_request).await,
++            #[cfg(feature = "browser-prover")]
++            (ProverMode::Proxy, None) => return Err(JsError::new("Browser proofs require MPC")),
+             (ProverMode::Proxy, Some(_)) => {
+                 return Err(JsError::new("server_io must not be provided in proxy mode"));
+             }
+@@ -117,6 +120,15 @@
          Ok(convert_http_response(core_response))
      }
  
@@ -321,3 +1680,39 @@
      /// Returns the transcript of the TLS session.
      pub fn transcript(&self) -> Result<Transcript> {
          let core_transcript = self
+@@ -135,6 +147,7 @@
+     /// hash-committed range (`{ direction, ranges, algorithm, hash, blinder
+     /// }`), in the same order as the input `Commit`. The `commitments`
+     /// array is empty when no commit was supplied.
++    #[cfg(not(feature = "browser-prover"))]
+     pub async fn reveal(&mut self, reveal: Reveal, commit: Option<Commit>) -> Result<RevealOutput> {
+         self.emit_progress("REVEAL", 0.7, "Proving and revealing data...");
+ 
+@@ -176,11 +189,16 @@
+         .network(match config.network {
+             NetworkSetting::Bandwidth => CoreNetworkSetting::Bandwidth,
+             NetworkSetting::Latency => CoreNetworkSetting::Latency,
++            NetworkSetting::BoundedGhash => CoreNetworkSetting::BoundedGhash,
++            NetworkSetting::CompactV2 => CoreNetworkSetting::CompactV2,
+         });
+ 
+     builder = builder.mode(match config.mode {
+         crate::prover::config::ProverMode::Mpc => tlsn_sdk_core::ProverMode::Mpc,
++        #[cfg(not(feature = "browser-prover"))]
+         crate::prover::config::ProverMode::Proxy => tlsn_sdk_core::ProverMode::Proxy,
++        #[cfg(feature = "browser-prover")]
++        crate::prover::config::ProverMode::Proxy => return Err(JsError::new("Browser proofs require MPC")),
+     });
+ 
+     if let Some(value) = config.max_sent_records {
+--- a/crates/wasm/src/types.rs
++++ b/crates/wasm/src/types.rs
+@@ -208,4 +208,8 @@
+     Bandwidth,
+     /// Prefers a latency-heavy protocol.
+     Latency,
++    /// Low bandwidth with bounded GHASH preprocessing on both peers.
++    BoundedGhash,
++    /// Bounded GHASH plus public SHA-256 message expansion in the reduced PRF.
++    CompactV2,
+ }

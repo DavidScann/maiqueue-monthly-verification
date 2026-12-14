@@ -18,6 +18,18 @@
       </div>
       <section id="activity" aria-labelledby="activity-title" aria-busy="true">
         <h2 id="activity-title">preparing verification</h2>
+        <div class="activity-status">
+          <span id="activity-spinner" class="activity-spinner" aria-hidden="true"></span>
+          <p id="activity-status" role="status" aria-live="polite" aria-atomic="true">loading the private verifier…</p>
+        </div>
+        <p id="activity-elapsed" class="activity-elapsed" aria-live="off">0:00 elapsed</p>
+        <ol id="proof-steps" class="proof-steps" aria-label="Verification steps" hidden>
+          <li data-step="account">account</li>
+          <li data-step="rating">rating</li>
+          <li data-step="record">score</li>
+          <li data-step="save">save</li>
+        </ol>
+        <p id="activity-wait" class="activity-wait" role="status" hidden></p>
         <ol
           id="scan-log"
           class="scan-log"
@@ -38,6 +50,10 @@
             rel="noopener noreferrer"
             >inspect the source code</a
           >.
+        </p>
+        <p class="subtle">
+          if a game field can’t be read, we count the error type and page format
+          for 30 days. these counts exclude your identity and score.
         </p>
         <form id="credentials">
           <label
@@ -60,17 +76,16 @@
           </button>
         </form>
         <p class="subtle">
-          SEGA ID login only. For social login or an interactive sign-in
-          challenge, use the
-          <a id="companion">companion app</a>.
+          SEGA ID and password only for now. social login and interactive
+          sign-in challenges are not supported yet. no app installation is needed.
         </p>
       </section>
       <section id="approval" hidden>
         <h2>your highest available play</h2>
         <p id="selected"></p>
         <p>
-          we've found this score for the monthly challenge. please proceed to
-          verify and submit this score.
+          verification can upload over 100 MB. use a stable connection and keep
+          this tab open until your score is saved.
         </p>
         <button id="prove">
           verify and submit <span aria-hidden="true">↗</span>
@@ -86,24 +101,18 @@
         <a id="done-return" class="button">back to the challenge ↗</a>
       </section>
       <p id="error" role="alert"></p>
+      <button id="retry-load" hidden>retry loading the verifier</button>
       <button id="cancel" class="secondary" hidden>
         clear login and leave
       </button>
       <details class="privacy-note">
         <summary>what stays private?</summary>
         <p>
-          I don't receive your SEGA password or login cookies. When you sign in,
-          your browser connects to SEGA over encrypted TLS. Your browser sends
-          your verified score and Friend Code to my verifier, then maiqueue
-          keeps a hashed copy of the Friend Code so I can tell whose score is
-          whose. The verifier retains the approved result for recovery. You
-          still trust the page you load with what you type;
-          <a
-            href="https://github.com/DavidScann/maiqueue-monthly-verification/blob/main/docs/PRIVACY.md"
-            target="_blank"
-            rel="noopener noreferrer"
-            >you can inspect and build it yourself</a
-          >.
+          I don't get to see your SEGA login details. when you log in, you're
+          logging straight into SEGA. your browser sends your verified scores,
+          current rating and Friend Code to my servers, then maiqueue keeps a hashed copy of
+          the Friend Code so I can tell whose score is whose.
+          <a href="https://github.com/DavidScann/maiqueue-monthly-verification/blob/main/docs/PRIVACY.md" target="_blank" rel="noopener noreferrer">privacy and source code</a>.
         </p>
       </details>
       <footer>

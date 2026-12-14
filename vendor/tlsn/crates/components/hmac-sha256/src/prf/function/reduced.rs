@@ -1,5 +1,6 @@
 //! Computes some hashes of the PRF locally.
 
+mod schedule;
 use std::collections::VecDeque;
 
 use crate::{MSMode, PrfError, hmac::hmac_sha256, sha256, state_to_bytes};
@@ -52,13 +53,28 @@ impl PrfFunction {
 
     pub(crate) fn alloc_master_secret(
         vm: &mut dyn Vm<Binary>,
+        use_schedule: bool,
         outer_partial: Sha256,
         inner_partial: Sha256,
         ms_mode: MSMode,
     ) -> Result<Self, PrfError> {
         match ms_mode {
-            MSMode::Standard => Self::alloc(vm, Self::MS_LABEL, outer_partial, inner_partial, 48),
-            MSMode::Extended => Self::alloc(vm, Self::EMS_LABEL, outer_partial, inner_partial, 48),
+            MSMode::Standard => Self::alloc(
+                vm,
+                use_schedule,
+                Self::MS_LABEL,
+                outer_partial,
+                inner_partial,
+                48,
+            ),
+            MSMode::Extended => Self::alloc(
+                vm,
+                use_schedule,
+                Self::EMS_LABEL,
+                outer_partial,
+                inner_partial,
+                48,
+            ),
             MSMode::Direct => {
                 unreachable!("alloc_master_secret is never called in MSMode::Direct")
             }
@@ -67,26 +83,50 @@ impl PrfFunction {
 
     pub(crate) fn alloc_key_expansion(
         vm: &mut dyn Vm<Binary>,
+        use_schedule: bool,
         outer_partial: Sha256,
         inner_partial: Sha256,
     ) -> Result<Self, PrfError> {
-        Self::alloc(vm, Self::KEY_LABEL, outer_partial, inner_partial, 40)
+        Self::alloc(
+            vm,
+            use_schedule,
+            Self::KEY_LABEL,
+            outer_partial,
+            inner_partial,
+            40,
+        )
     }
 
     pub(crate) fn alloc_client_finished(
         vm: &mut dyn Vm<Binary>,
+        use_schedule: bool,
         outer_partial: Sha256,
         inner_partial: Sha256,
     ) -> Result<Self, PrfError> {
-        Self::alloc(vm, Self::CF_LABEL, outer_partial, inner_partial, 12)
+        Self::alloc(
+            vm,
+            use_schedule,
+            Self::CF_LABEL,
+            outer_partial,
+            inner_partial,
+            12,
+        )
     }
 
     pub(crate) fn alloc_server_finished(
         vm: &mut dyn Vm<Binary>,
+        use_schedule: bool,
         outer_partial: Sha256,
         inner_partial: Sha256,
     ) -> Result<Self, PrfError> {
-        Self::alloc(vm, Self::SF_LABEL, outer_partial, inner_partial, 12)
+        Self::alloc(
+            vm,
+            use_schedule,
+            Self::SF_LABEL,
+            outer_partial,
+            inner_partial,
+            12,
+        )
     }
 
     pub(crate) fn wants_flush(&self) -> bool {
@@ -179,6 +219,7 @@ impl PrfFunction {
 
     fn alloc(
         vm: &mut dyn Vm<Binary>,
+        use_schedule: bool,
         label: &'static [u8],
         outer_partial: Sha256,
         inner_partial: Sha256,
@@ -204,8 +245,7 @@ impl PrfFunction {
 
         for _ in 0..iterations {
             // setup A[i]
-            let inner_local: Array<U8, 32> = vm.alloc().map_err(PrfError::vm)?;
-            let output = hmac_sha256(vm, outer_partial.clone(), inner_local)?;
+            let (inner_local, output) = InnerInput::allocate(vm, &outer_partial, use_schedule)?;
 
             let output = vm.decode(output).map_err(PrfError::vm)?;
             let a_hash = AHash {
@@ -216,8 +256,7 @@ impl PrfFunction {
             prf.a.push_front(a_hash);
 
             // setup P[i]
-            let inner_local: Array<U8, 32> = vm.alloc().map_err(PrfError::vm)?;
-            let output = hmac_sha256(vm, outer_partial.clone(), inner_local)?;
+            let (inner_local, output) = InnerInput::allocate(vm, &outer_partial, use_schedule)?;
             let p_hash = PHash {
                 inner_local,
                 output,
@@ -229,18 +268,52 @@ impl PrfFunction {
     }
 }
 
+// The reduced PRF already gives both peers the same inner digest. Never
+// pass the outer state, a private key or a transcript hash to the local path.
+#[derive(Debug, Clone, Copy)]
+enum InnerInput {
+    Digest(Array<U8, 32>),
+    Expanded(schedule::Schedule),
+}
+
+impl InnerInput {
+    fn allocate(
+        vm: &mut dyn Vm<Binary>,
+        outer: &Sha256,
+        use_schedule: bool,
+    ) -> Result<(Self, Array<U8, 32>), PrfError> {
+        if use_schedule {
+            let input = vm.alloc().map_err(PrfError::vm)?;
+            Ok((Self::Expanded(input), schedule::outer(vm, outer, input)?))
+        } else {
+            let input = vm.alloc().map_err(PrfError::vm)?;
+            Ok((Self::Digest(input), hmac_sha256(vm, outer.clone(), input)?))
+        }
+    }
+}
+
 fn assign_inner_local(
     vm: &mut dyn Vm<Binary>,
-    inner_local: Array<U8, 32>,
+    inner_local: InnerInput,
     inner_partial: [u32; 8],
     msg: &[u8],
 ) -> Result<(), PrfError> {
     let inner_local_value = sha256(inner_partial, 64, msg);
 
-    vm.mark_public(inner_local).map_err(PrfError::vm)?;
-    vm.assign(inner_local, state_to_bytes(inner_local_value))
-        .map_err(PrfError::vm)?;
-    vm.commit(inner_local).map_err(PrfError::vm)?;
+    let digest = state_to_bytes(inner_local_value);
+    match inner_local {
+        InnerInput::Digest(input) => {
+            vm.mark_public(input).map_err(PrfError::vm)?;
+            vm.assign(input, digest).map_err(PrfError::vm)?;
+            vm.commit(input).map_err(PrfError::vm)?;
+        }
+        InnerInput::Expanded(input) => {
+            vm.mark_public(input).map_err(PrfError::vm)?;
+            vm.assign(input, schedule::expand(digest))
+                .map_err(PrfError::vm)?;
+            vm.commit(input).map_err(PrfError::vm)?;
+        }
+    }
 
     Ok(())
 }
@@ -249,12 +322,12 @@ fn assign_inner_local(
 /// reduced Prf we need to decode this output.
 #[derive(Debug)]
 struct AHash {
-    inner_local: Array<U8, 32>,
+    inner_local: InnerInput,
     output: DecodeFutureTyped<BitVec, [u8; 32]>,
 }
 
 #[derive(Debug, Clone, Copy)]
 struct PHash {
-    inner_local: Array<U8, 32>,
+    inner_local: InnerInput,
     output: Array<U8, 32>,
 }

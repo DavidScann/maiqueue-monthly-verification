@@ -76,8 +76,17 @@ fn build_mpc_tls_config(config: &MpcTlsConfig) -> mpc_tls::Config {
         builder.max_recv_records_online(max_recv_records_online);
     }
 
-    if let NetworkSetting::Latency = config.network() {
-        builder.low_bandwidth();
+    match config.network() {
+        NetworkSetting::Bandwidth => {}
+        NetworkSetting::Latency => {
+            builder.low_bandwidth();
+        }
+        NetworkSetting::CompactV2 => {
+            builder.public_schedule().bounded_ghash(true);
+        }
+        NetworkSetting::BoundedGhash => {
+            builder.low_bandwidth().bounded_ghash(true);
+        }
     }
 
     builder.build().unwrap()

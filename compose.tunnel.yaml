@@ -1,0 +1,56 @@
+name: maiqueue-verification
+
+services:
+  verifier:
+    image: ${VERIFIER_IMAGE:-maiqueue-monthly-verification:production}
+    build: .
+    restart: unless-stopped
+    init: true
+    environment:
+      SALTQUEUE_ORIGIN: https://maiqueue.saltcute.moe
+      TLSN_PUBLIC_URL: ${TLSN_PUBLIC_URL:?Set the exact public HTTPS origin}
+      TLSN_SHARED_SECRET: ${TLSN_SHARED_SECRET:?Set the shared Worker/verifier secret}
+      TLSN_MAX_CONCURRENT_PROOFS: ${TLSN_MAX_CONCURRENT_PROOFS:-2}
+    volumes:
+      - verifier-state:/state
+    networks: [verification]
+    read_only: true
+    tmpfs:
+      - /tmp:size=32m,noexec,nosuid
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 1536m
+    memswap_limit: 1536m
+    pids_limit: 256
+    logging:
+      driver: json-file
+      options: {max-size: 10m, max-file: "3"}
+
+  cloudflared:
+    # linux/amd64 manifest resolved 2026-12-12; update deliberately.
+    image: cloudflare/cloudflared@sha256:a6be94f4f1c8099e26560097c16155037e23764ac60c1bfb1274a1bf3a01a096
+    restart: unless-stopped
+    command: [tunnel, --no-autoupdate, run]
+    environment:
+      # Large proof uploads stalled on the previous QUIC connector. Keep HTTP/2 on restart.
+      TUNNEL_TRANSPORT_PROTOCOL: http2
+      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:?Set the remotely managed tunnel token}
+    depends_on: [verifier]
+    networks: [verification]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 256m
+    pids_limit: 128
+    logging:
+      driver: json-file
+      options: {max-size: 10m, max-file: "3"}
+
+# Dedicated bridge with outbound access for SEGA, callbacks and Cloudflare.
+# Neither service publishes a host port. Docker's internal:true would block
+# the required outbound connections.
+networks:
+  verification:
+
+volumes:
+  verifier-state:

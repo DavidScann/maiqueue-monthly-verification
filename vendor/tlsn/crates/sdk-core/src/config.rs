@@ -270,6 +270,10 @@ pub enum NetworkSetting {
     /// Optimized for low latency connections.
     #[default]
     Latency,
+    /// Low bandwidth with bounded GHASH preprocessing on both peers.
+    BoundedGhash,
+    /// Bounded GHASH plus public SHA-256 message expansion in the reduced PRF.
+    CompactV2,
 }
 
 impl From<NetworkSetting> for tlsn::config::tls_commit::mpc::NetworkSetting {
@@ -277,6 +281,8 @@ impl From<NetworkSetting> for tlsn::config::tls_commit::mpc::NetworkSetting {
         match value {
             NetworkSetting::Bandwidth => Self::Bandwidth,
             NetworkSetting::Latency => Self::Latency,
+            NetworkSetting::BoundedGhash => Self::BoundedGhash,
+            NetworkSetting::CompactV2 => Self::CompactV2,
         }
     }
 }

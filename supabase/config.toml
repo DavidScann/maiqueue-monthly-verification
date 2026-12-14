@@ -1,0 +1,4 @@
+# This function authenticates signed launch tickets, compute requests and
+# single-use delivery wakeups in its handler. The caller has no Supabase JWT.
+[functions.monthly-challenge]
+verify_jwt = false

@@ -208,4 +208,8 @@ pub enum NetworkSetting {
     Bandwidth,
     /// Prefers a latency-heavy protocol.
     Latency,
+    /// Low bandwidth with bounded GHASH preprocessing on both peers.
+    BoundedGhash,
+    /// Bounded GHASH plus public SHA-256 message expansion in the reduced PRF.
+    CompactV2,
 }
