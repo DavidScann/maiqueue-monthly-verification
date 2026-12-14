@@ -159,7 +159,9 @@ export function admit(entry: Entry, role: Role, id: string) {
   }
   check(
     Object.values(entry.admissions).filter((r) => admittedRole(r) === role)
-      .length < 5,
+      // Session-sharing bots can sign a verification out mid-proof. The page
+      // then signs back in and restarts its proofs, so allow ten per role.
+      .length < 10,
     429,
   );
   entry.admissions[id] = role === "account" && Object.keys(entry.parts).length

@@ -8,6 +8,11 @@ describe("failure codes", () => {
     expect(errorCode("SEGA signed this verification out because…", { step: "scan", role: "", phase: "" })).toBe("SCAN-DISPLACED");
     expect(errorCode("Secure verification timed out.", { step: "proof", role: "record", phase: "setup" })).toBe("P-RECORD-SETUP-TIMEOUT");
     expect(errorCode("something new", { step: "load", role: "", phase: "" })).toBe("LOAD-ERROR");
+    const scan = { step: "scan", role: "", phase: "" } as const;
+    expect(errorCode("No eligible recent play was available for this month’s exact chart. Play the song, then try again.", scan)).toBe("SCAN-NOPLAY");
+    expect(errorCode("Your current rating is 16.20. EXPERT requires a lower rating for your first accepted score.", scan)).toBe("SCAN-RATING");
+    expect(errorCode("The game record changed during selection. Check recent plays again.", scan)).toBe("SCAN-CHANGED");
+    expect(errorCode("Too many recent plays. The game portal format needs an update.", scan)).toBe("SCAN-FORMAT");
     expect(withCode("Failed.", "X-1")).toBe("Failed. (code X-1)");
     expect(withCode("Failed. (code R-NET)", "X-1")).toBe("Failed. (code R-NET)");
   });

@@ -35,6 +35,10 @@ export function errorCode(message: string, context: FailureContext): string {
   const tagged = /\(code ([A-Z0-9][A-Z0-9-]{1,47})\)\s*$/.exec(message);
   if (tagged) return tagged[1];
   const kind = /signed this verification out|newer verification/i.test(message) ? 'DISPLACED'
+    : /no eligible recent play/i.test(message) ? 'NOPLAY'
+    : /requires a lower rating/i.test(message) ? 'RATING'
+    : /record changed during selection/i.test(message) ? 'CHANGED'
+    : /too many recent plays|format needs an update|too large|unsupported/i.test(message) ? 'FORMAT'
     : /login expired|sign in again|did not accept this sign-in/i.test(message) ? 'LOGIN'
     : /expired/i.test(message) ? 'EXPIRED'
     : /timed out|stalled/i.test(message) ? 'TIMEOUT'

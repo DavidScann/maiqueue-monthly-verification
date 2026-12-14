@@ -16,8 +16,8 @@ diff -ruN '--exclude=node_modules' '--exclude=dist' diagnostics.js4ayoe0/package
          clear login and leave
 diff -ruN '--exclude=node_modules' '--exclude=dist' diagnostics.js4ayoe0/packages/browser/src/failure-report.test.ts session-hotfix.1811/packages/browser/src/failure-report.test.ts
 --- diagnostics.js4ayoe0/packages/browser/src/failure-report.test.ts	1970-01-01 08:00:00.000000000 +0800
-+++ session-hotfix.1811/packages/browser/src/failure-report.test.ts	2026-12-15 00:13:05.374814508 +0700
-@@ -0,0 +1,20 @@
++++ session-hotfix.1811/packages/browser/src/failure-report.test.ts	2026-12-15 00:32:19.482665431 +0700
+@@ -0,0 +1,25 @@
 +import { describe, expect, it } from "vitest";
 +import { browserName, errorCode, withCode } from "./failure-report";
 +
@@ -28,6 +28,11 @@ diff -ruN '--exclude=node_modules' '--exclude=dist' diagnostics.js4ayoe0/package
 +    expect(errorCode("SEGA signed this verification out because…", { step: "scan", role: "", phase: "" })).toBe("SCAN-DISPLACED");
 +    expect(errorCode("Secure verification timed out.", { step: "proof", role: "record", phase: "setup" })).toBe("P-RECORD-SETUP-TIMEOUT");
 +    expect(errorCode("something new", { step: "load", role: "", phase: "" })).toBe("LOAD-ERROR");
++    const scan = { step: "scan", role: "", phase: "" } as const;
++    expect(errorCode("No eligible recent play was available for this month’s exact chart. Play the song, then try again.", scan)).toBe("SCAN-NOPLAY");
++    expect(errorCode("Your current rating is 16.20. EXPERT requires a lower rating for your first accepted score.", scan)).toBe("SCAN-RATING");
++    expect(errorCode("The game record changed during selection. Check recent plays again.", scan)).toBe("SCAN-CHANGED");
++    expect(errorCode("Too many recent plays. The game portal format needs an update.", scan)).toBe("SCAN-FORMAT");
 +    expect(withCode("Failed.", "X-1")).toBe("Failed. (code X-1)");
 +    expect(withCode("Failed. (code R-NET)", "X-1")).toBe("Failed. (code R-NET)");
 +  });
@@ -40,8 +45,8 @@ diff -ruN '--exclude=node_modules' '--exclude=dist' diagnostics.js4ayoe0/package
 +});
 diff -ruN '--exclude=node_modules' '--exclude=dist' diagnostics.js4ayoe0/packages/browser/src/failure-report.ts session-hotfix.1811/packages/browser/src/failure-report.ts
 --- diagnostics.js4ayoe0/packages/browser/src/failure-report.ts	1970-01-01 08:00:00.000000000 +0800
-+++ session-hotfix.1811/packages/browser/src/failure-report.ts	2026-12-15 00:11:17.346438727 +0700
-@@ -0,0 +1,158 @@
++++ session-hotfix.1811/packages/browser/src/failure-report.ts	2026-12-15 00:32:19.482600155 +0700
+@@ -0,0 +1,162 @@
 +/**
 + * Failure reporting. The player gets a full text report to copy and send.
 + * The server gets short codes only: never page text, cookies, the ticket,
@@ -79,6 +84,10 @@ diff -ruN '--exclude=node_modules' '--exclude=dist' diagnostics.js4ayoe0/package
 +  const tagged = /\(code ([A-Z0-9][A-Z0-9-]{1,47})\)\s*$/.exec(message);
 +  if (tagged) return tagged[1];
 +  const kind = /signed this verification out|newer verification/i.test(message) ? 'DISPLACED'
++    : /no eligible recent play/i.test(message) ? 'NOPLAY'
++    : /requires a lower rating/i.test(message) ? 'RATING'
++    : /record changed during selection/i.test(message) ? 'CHANGED'
++    : /too many recent plays|format needs an update|too large|unsupported/i.test(message) ? 'FORMAT'
 +    : /login expired|sign in again|did not accept this sign-in/i.test(message) ? 'LOGIN'
 +    : /expired/i.test(message) ? 'EXPIRED'
 +    : /timed out|stalled/i.test(message) ? 'TIMEOUT'
@@ -500,8 +509,16 @@ diff -ruN '--exclude=node_modules' '--exclude=dist' diagnostics.js4ayoe0/package
    account: "account", rating: "rating", record: "score",
 diff -ruN '--exclude=node_modules' '--exclude=dist' diagnostics.js4ayoe0/packages/browser/src/prover.worker.ts session-hotfix.1811/packages/browser/src/prover.worker.ts
 --- diagnostics.js4ayoe0/packages/browser/src/prover.worker.ts	2026-12-14 15:43:59.212541503 +0700
-+++ session-hotfix.1811/packages/browser/src/prover.worker.ts	2026-12-15 00:11:46.361633719 +0700
-@@ -43,7 +43,71 @@
++++ session-hotfix.1811/packages/browser/src/prover.worker.ts	2026-12-15 00:34:42.072539031 +0700
+@@ -33,6 +33,7 @@
+ const UA =
+   'Mozilla/5.0 (Linux; Android 14; Pixel 8 Build/UQ1A.240205.004) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.6478.122 Mobile Safari/537.36';
+ let privateHeader = '';
++let lastSelection: { url: string; method: string; fields: Record<string, string> } | null = null;
+ let selectedError: Error | undefined;
+ let reportDiagnostic: ReportDiagnostic | undefined;
+ function reportFailure(stage: 'proof' | 'preflight', error: unknown) {
+@@ -43,7 +44,92 @@
  async function relay(host: string) {
    return socket(websocketUrl(origin, '/browser-relay'), { ticket, host });
  }
@@ -526,8 +543,24 @@ diff -ruN '--exclude=node_modules' '--exclude=dist' diagnostics.js4ayoe0/package
 +const codeOf = (error: unknown) =>
 +  /\(code ([A-Z0-9-]+)\)\s*$/.exec(error instanceof Error ? error.message : '')?.[1];
 +const AUTH_ORIGIN = 'https://lng-tgk-aime-gw.am-all.net';
-+const DISPLACED = 'SEGA signed this verification out because your account signed in somewhere else. Close other verification tabs and maimai DX NET or CHUNITHM-NET, then try again.';
++const DISPLACED = 'SEGA kept signing this verification out because your SEGA account is being used somewhere else: another verification tab, maimai DX NET or CHUNITHM-NET, or a bot or app linked to your SEGA account. The verifier already signed back in several times. Try again in a few minutes.';
++// Bots and apps linked to a player's SEGA account reuse its session and sign
++// this verification out at any moment. That is expected: sign back in and
++// restart the proofs, within the per-ticket proof budget.
++const MAX_REAUTHS = 8;
++const MAX_PROOF_RESTARTS = 3;
 +let reauths = 0;
++let segaError = '';
++// SEGA's error page prints its own numeric code. It identifies the cause
++// (another sign-in, timeout, maintenance) without revealing account data.
++function segaErrorCode(html: string) {
++  return /ERROR\s*CODE\s*[:：]?\s*(\d{3,8})/i.exec(html)?.[1] ?? '';
++}
++function displacedError(code = segaError ? 'S-' + segaError : '') {
++  return Object.assign(Error(code ? `${DISPLACED} (code ${code})` : DISPLACED), { displaced: true });
++}
++const isDisplaced = (error: unknown) =>
++  error instanceof Error && ((error as { displaced?: boolean }).displaced === true || error.message.startsWith(DISPLACED));
 +// SEGA keeps one game-site session per account. A newer sign-in sends this
 +// session to the game's /error/ page. The current verification takes priority:
 +// sign back in with SEGA's remember-me cookie, then repeat the request once.
@@ -538,7 +571,7 @@ diff -ruN '--exclude=node_modules' '--exclude=dist' diagnostics.js4ayoe0/package
 +  } catch { return false; }
 +}
 +async function reauthenticate() {
-+  if (reauths >= 2) throw Error(DISPLACED);
++  if (reauths >= MAX_REAUTHS) throw displacedError();
 +  reauths++;
 +  // Keep only the SEGA ID cookies. Stale game-site cookies lead back to /error/.
 +  const fresh = new CookieJar();
@@ -547,12 +580,14 @@ diff -ruN '--exclude=node_modules' '--exclude=dist' diagnostics.js4ayoe0/package
 +  jar = fresh;
 +  current = '';
 +  const page = await requestOnce(`https://${GAMES[game].host}${GAMES[game].home}`);
++  if (displaced(page.url)) segaError = segaErrorCode(page.html) || segaError;
 +  if (displaced(page.url) || new URL(page.url).hostname !== GAMES[game].host || /id="sidForm"/.test(page.html))
-+    throw Error(DISPLACED);
++    throw displacedError();
 +}
 +async function request(url: string, method = 'GET', body?: string) {
 +  let page = await requestOnce(url, method, body);
 +  if (displaced(page.url) && !displaced(url)) {
++    segaError = segaErrorCode(page.html) || segaError;
 +    await reauthenticate();
 +    // CHUNITHM play forms carry the session's _t cookie as a CSRF token. A
 +    // stale token after re-sign-in silently redirects to /mobile/home/.
@@ -560,13 +595,16 @@ diff -ruN '--exclude=node_modules' '--exclude=dist' diagnostics.js4ayoe0/package
 +      const fields = new URLSearchParams(body);
 +      if (fields.has('token')) {
 +        const fresh = (await jar.getCookies(url)).find(cookie => cookie.key === '_t')?.value;
-+        if (!fresh) throw Error(DISPLACED);
++        if (!fresh) throw displacedError();
 +        fields.set('token', fresh);
 +        body = fields.toString();
 +      }
 +    }
 +    page = await requestOnce(url, method, body);
-+    if (displaced(page.url)) throw Error(DISPLACED);
++    if (displaced(page.url)) {
++      segaError = segaErrorCode(page.html) || segaError;
++      throw displacedError();
++    }
 +  }
 +  return page;
 +}
@@ -574,7 +612,7 @@ diff -ruN '--exclude=node_modules' '--exclude=dist' diagnostics.js4ayoe0/package
    url: string,
    method = 'GET',
    body?: string,
-@@ -67,8 +131,8 @@
+@@ -67,8 +153,8 @@
        } finally {
          await io.close();
        }
@@ -585,7 +623,7 @@ diff -ruN '--exclude=node_modules' '--exclude=dist' diagnostics.js4ayoe0/package
      }
      for (const [name, value] of response.headers as [string, string][])
        if (name === 'set-cookie') await jar.setCookie(value, url);
-@@ -97,7 +161,7 @@
+@@ -97,7 +183,7 @@
      current = url;
      return { url, status: response.status, html: response.body };
    }
@@ -594,15 +632,18 @@ diff -ruN '--exclude=node_modules' '--exclude=dist' diagnostics.js4ayoe0/package
  }
  async function init(token: string, verifier: string, progress: LoadProgress, diagnostics?: ReportDiagnostic) {
    if (!self.crossOriginIsolated)
-@@ -108,6 +172,7 @@
+@@ -107,7 +193,10 @@
+   ticket = token;
    origin = verifier;
    selectedError = undefined;
++  lastSelection = null;
++  segaError = '';
    jar = new CookieJar();
 +  reauths = 0;
    blinder = crypto.getRandomValues(new Uint8Array(16));
    const response = await fetch(new URL('/challenge/ticket', origin), {
      method: 'POST',
-@@ -140,7 +205,8 @@
+@@ -140,7 +229,8 @@
      new URL(url).pathname !== '/common_auth/login/sid'
    )
      throw Error('Unsupported login form');
@@ -612,7 +653,33 @@ diff -ruN '--exclude=node_modules' '--exclude=dist' diagnostics.js4ayoe0/package
  }
  async function records() {
    return request(`https://${GAMES[game].host}${GAMES[game].records}`);
-@@ -242,11 +308,11 @@
+@@ -158,6 +248,7 @@
+     )
+   )
+     throw Error('Unsupported play selection');
++  lastSelection = { url, method, fields: { ...fields } };
+   const page = await (method === 'POST'
+     ? request(url, 'POST', new URLSearchParams(fields).toString())
+     : request(new URL(url).href));
+@@ -172,6 +263,17 @@
+   }
+   return page;
+ }
++function redirectClass(target: string) {
++  try {
++    const u = new URL(target);
++    if (displaced(target)) return 'ERROR';
++    if (u.hostname === new URL(AUTH_ORIGIN).hostname) return 'AUTH';
++    if (u.hostname !== GAMES[game].host) return 'OFFSITE';
++    if (/^\/(?:maimai-mobile|mobile)\/?$/.test(u.pathname) || u.pathname === '/') return 'LOGIN';
++    const last = u.pathname.split('/').filter(Boolean).pop() ?? '';
++    return /^[A-Za-z]{1,12}$/.test(last) ? last.toUpperCase() : 'OTHER';
++  } catch { return 'OTHER'; }
++}
+ async function proveOne(
+   url: string,
+   role: ProofRole,
+@@ -242,11 +344,11 @@
          progress({ role, phase: 'failed', reason });
          reject(Error('Verification interrupted'));
        }
@@ -628,7 +695,7 @@ diff -ruN '--exclude=node_modules' '--exclude=dist' diagnostics.js4ayoe0/package
        control.onmessage = (e) => {
          if (settled) return;
          try {
-@@ -285,7 +351,8 @@
+@@ -285,7 +387,8 @@
      await prover.setup(io);
      clearInterval(update);
      report("request");
@@ -638,20 +705,24 @@ diff -ruN '--exclude=node_modules' '--exclude=dist' diagnostics.js4ayoe0/package
      let response: any;
      try {
        response = await prover.send_request(server, {
-@@ -306,7 +373,11 @@
+@@ -306,8 +409,14 @@
      // No additional transcript bytes are revealed for this availability check.
      if ([301, 302, 303, 307, 308].includes(response.status)) {
        const location = (response.headers as [string, number[]][]).find(([name]) => name.toLowerCase() === 'location')?.[1];
 -      if (location) requireAvailable({ url: new URL(new TextDecoder().decode(Uint8Array.from(location)), url).href, status: 200, html: '' });
+-      throw Error('Game login expired. Sign in again.');
 +      if (location) {
 +        const target = new URL(new TextDecoder().decode(Uint8Array.from(location)), url).href;
 +        requireAvailable({ url: target, status: 200, html: '' });
-+        if (displaced(target)) throw Error(DISPLACED);
++        const where = redirectClass(target);
++        if (where === 'ERROR') throw displacedError(`P-${role.toUpperCase()}-REDIRECT-ERROR`);
++        throw Object.assign(Error(`Game login expired. Sign in again. (code P-${role.toUpperCase()}-REDIRECT-${where})`), { displaced: true });
 +      }
-       throw Error('Game login expired. Sign in again.');
++      throw Object.assign(Error(`Game login expired. Sign in again. (code P-${role.toUpperCase()}-REDIRECT-NONE)`), { displaced: true });
      }
      if (response.status !== 200)
-@@ -339,7 +410,7 @@
+       requireAvailable({ url, status: response.status, html: new TextDecoder().decode(recv) });
+@@ -339,7 +448,7 @@
      report("complete");
    } catch (error) {
      reportFailure('proof', error);
@@ -660,15 +731,57 @@ diff -ruN '--exclude=node_modules' '--exclude=dist' diagnostics.js4ayoe0/package
      throw error;
    } finally {
      settled = true;
-@@ -356,6 +427,8 @@
+@@ -356,13 +465,34 @@
    if (u.host !== cfg.host || !/\/record\/playlogDetail\/$/.test(u.pathname))
      throw Error('Select a game play first');
    if (selectedError) throw selectedError;
-+  // Re-establish a displaced session before all three proofs share its cookies.
-+  await request(`https://${cfg.host}${cfg.home}home/`);
-   privateHeader = canonicalCookies(await jar.getCookieString(url), game);
-   try {
-     await proveOne(`https://${cfg.host}${cfg.account}`, 'account', progress);
+-  privateHeader = canonicalCookies(await jar.getCookieString(url), game);
+-  try {
+-    await proveOne(`https://${cfg.host}${cfg.account}`, 'account', progress);
+-    await proveOne(`https://${cfg.host}${cfg.home}home/`, 'rating', progress);
+-    await proveOne(url, 'record', progress);
+-  } finally {
+-    privateHeader = '';
++  for (let attempt = 0; ; attempt++) {
++    // Re-establish a displaced session before all three proofs share its cookies.
++    await request(`https://${cfg.host}${cfg.home}home/`);
++    privateHeader = canonicalCookies(await jar.getCookieString(url), game);
++    try {
++      await proveOne(`https://${cfg.host}${cfg.account}`, 'account', progress);
++      await proveOne(`https://${cfg.host}${cfg.home}home/`, 'rating', progress);
++      await proveOne(url, 'record', progress);
++      return;
++    } catch (error) {
++      // All three proofs must share one session. After a sign-out, sign back
++      // in, reopen the selected play and start again from the account proof.
++      progress({ role: 'account', phase: 'connecting' });
++      if (attempt >= MAX_PROOF_RESTARTS || !isDisplaced(error)) throw error;
++      await reauthenticate();
++      if (lastSelection) {
++        const fields = { ...lastSelection.fields };
++        if ('token' in fields) {
++          const fresh = (await jar.getCookies(lastSelection.url)).find(cookie => cookie.key === '_t')?.value;
++          if (!fresh) throw error;
++          fields.token = fresh;
++        }
++        await select(lastSelection.url, lastSelection.method, fields);
++        if (selectedError) throw selectedError;
++      }
++    } finally {
++      privateHeader = '';
++    }
+   }
+ }
+ async function eligibility() {
+@@ -379,6 +509,8 @@
+ function clear() {
+   reportDiagnostic = undefined;
+   selectedError = undefined;
++  lastSelection = null;
++  segaError = '';
+   jar = new CookieJar();
+   ticket = '';
+   expiresAt = 0;
 diff -ruN '--exclude=node_modules' '--exclude=dist' diagnostics.js4ayoe0/packages/browser/src/style.css session-hotfix.1811/packages/browser/src/style.css
 --- diagnostics.js4ayoe0/packages/browser/src/style.css	2026-12-14 00:48:22.929343457 +0700
 +++ session-hotfix.1811/packages/browser/src/style.css	2026-12-15 00:12:13.582636027 +0700
