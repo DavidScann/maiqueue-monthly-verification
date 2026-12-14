@@ -96,7 +96,7 @@
     {
       "path": "crates/mpc-tls/src/follower.rs",
       "upstreamSha256": "c5dca9e85668fcf7e42ec1467fc335b56c4cbc021eec1d9959f18efc03b31411",
-      "sha256": "73a966353f6f87f36974dadfbb6999257578bcc7851b9e0d3c796784d7537953"
+      "sha256": "12897d4a5dbdfea81da9fe2096a4303aa435285a8103b99495c8c02cedacdcaa"
     },
     {
       "path": "crates/mpc-tls/src/leader.rs",
@@ -139,6 +139,16 @@
       "sha256": "2c726e1434da497b766ce5e40362597c40fe1a1d7121ee9fbcbf9811e01ca06a"
     },
     {
+      "path": "crates/tlsn/src/prover.rs",
+      "upstreamSha256": "45fb94c833a182bd08149d71a8106eaa8e051b2b4de36f9a73bbc701e6532384",
+      "sha256": "ddf1c6b5dc3c02314c087d566e797c723939bfd7bc95c25107a6a4bbc4a00960"
+    },
+    {
+      "path": "crates/tlsn/src/prover/client/proxy/mod.rs",
+      "upstreamSha256": "c38f1b9668fd37089dda716ab8181e0f408ce5e1af67a4669bbcfaabb240a676",
+      "sha256": "3cc6ecd7df9bb8ba0cb43f42536dccf44a0f26ed23b71dfc1559034c44f29c19"
+    },
+    {
       "path": "crates/tlsn/src/prover/prove.rs",
       "upstreamSha256": "42d269ce79bf25ad0ce97549c017501ccbec738f2eff3aee6f223941957b293c",
       "sha256": "7c14667d2082fa5f8409ba285df0be0d081118d208da3cda1a4f9f8fdff5d2de"
@@ -166,7 +176,7 @@
     {
       "path": "crates/wasm/src/lib.rs",
       "upstreamSha256": "8369283b0d4497b7c001e0d9a680b14b76b3f854c11d8ffcfb0d2c66cd5863d5",
-      "sha256": "89d27404ca70cd5ee53a29be85a4bb46d5783ebc6dbea90c215c50fae82b7088"
+      "sha256": "bc2ba361e14ec7063d0897b948c599b0599e136e43c5720e884a9fe8f896806a"
     },
     {
       "path": "crates/wasm/src/private_http.rs",
@@ -176,7 +186,7 @@
     {
       "path": "crates/wasm/src/prover/mod.rs",
       "upstreamSha256": "50b11cbb08d1ef1bf7c94ffcb74796fd57d6ec9a9160064719fee485cdfd7826",
-      "sha256": "bde29205b5a2cb7372250cd774405d43efdd261df0700802d8b199212e0ef991"
+      "sha256": "730f4e71e42a9d38a95f5694481bbb3c9891d37d3c0c94f98e6a4a6e44c78d70"
     },
     {
       "path": "crates/wasm/src/types.rs",
