@@ -1,3 +1,5 @@
+import { forget, readCheckpoint, saveCheckpoint } from './tab-checkpoint';
+import { requireSimd } from './device';
 import { reporter } from "./diagnostics";
 import { requireAvailable } from '../../plugins/src/game-availability';
 import * as Comlink from "comlink";
@@ -5,6 +7,7 @@ import "./style.css";
 import { proofRoles, proofLabels, proofMessages, type ProofProgress } from "./proof-progress";
 import { allowedUrl, type Game } from "./policy";
 import {
+  eligiblePlay,
   findBestPlay,
   type AutoChallenge,
   type ScanEvent,
@@ -18,6 +21,9 @@ function stopWorker() {
   worker = undefined;
 }
 let managedCompute = false;
+let retryable = false;
+let resumable = false;
+let deliveryOnly = false;
 let pendingRequest: AbortController | undefined;
 function leave() {
   stopped = true;
@@ -43,6 +49,8 @@ function claimSession() {
 if (sessions) sessions.onmessage = (event) => {
   const m = event.data;
   if (!m || m.type !== "claim" || m.tab === tabId || m.game !== game || !signedIn || stopped || !$("done").hidden) return;
+  forget();
+  $("resume").hidden = true;
   stopped = true;
   pendingRequest?.abort();
   stopProof?.("A newer verification signed in to SEGA in another tab. Continue there. Only one verification can use your SEGA account at a time.");
@@ -85,6 +93,10 @@ function tickActivity() {
 }
 function proofProgress(event: ProofProgress) {
   if (stopped || !stopProof) return;
+  if (event.phase === 'memoryOnly') {
+    notice('tab storage unavailable. keep this tab open to retry.');
+    return;
+  }
   if (event.phase === 'traffic') {
     // A single request or disclosure may take minutes on a slow link.
     // Preserve the current step and avoid adding a log entry per message.
@@ -180,12 +192,30 @@ function fail(error: unknown) {
   $("error").textContent = /insufficient RCOTs setup|commitment protocol failed|preprocess error/i.test(message)
     ? "Secure verification could not be set up. Return to maiqueue and try again, keeping your browser in the foreground."
     : message;
+  if (/challenge (?:link )?expired|attempt limit reached/i.test(message)) {
+    forget();
+    stopWorker();
+    retryable = false;
+  }
+  if (!stopped && retryable) {
+    $("resume").hidden = false;
+    $("resume").textContent = deliveryOnly ? "check delivery again" : "retry from here";
+    if (!deliveryOnly) {
+      const completed = document.querySelectorAll('#proof-steps [data-state="complete"]').length;
+      $("error").textContent = ($("error").textContent || '').replace(/ Return to maiqueue and try again.*$/, '') +
+        (resumable && readCheckpoint()
+          ? ' ' + completed + ' of 3 proofs confirmed here. Retry checks saved progress and restarts only unfinished proofs if your SEGA session is unchanged.'
+          : ' You can retry in this tab. You may need to sign in again.');
+    }
+  }
   stopActivity();
   $("activity-status").textContent = "verification stopped";
 }
 async function run(fn: () => Promise<void>) {
   if (busy) return;
   busy = true;
+  retryable = false;
+  $("resume").hidden = true;
   $("error").textContent = "";
   document
     .querySelectorAll<HTMLButtonElement>("button:not(#cancel)")
@@ -260,6 +290,7 @@ async function list() {
     onEvent: scanEvent,
     report: managedCompute ? reportDiagnostic : undefined,
   });
+  $("resume-note").hidden = true;
   selected = best.url;
   $("selected").textContent = best.summary;
   $("activity").setAttribute("aria-busy", "false");
@@ -274,7 +305,9 @@ $("credentials").onsubmit = (event) => {
     $<HTMLInputElement>("password").value = "";
     activity("signing in");
     notice("connecting to SEGA over encrypted TLS…");
+    forget();
     claimSession();
+    retryable = true;
     const page = await api.submit(form.url, { ...form.fields, sid, password });
     if (loginPage(page))
       throw Error(
@@ -283,7 +316,10 @@ $("credentials").onsubmit = (event) => {
     await list();
   });
 };
-$("choose-again").onclick = () => void run(list);
+$("choose-again").onclick = () => void run(async () => {
+  retryable = true;
+  await list();
+});
 async function waitForVerifier() {
   status("waiting for the verifier to start…");
   notice("after a quiet period, startup can take about a minute. keep this tab open.");
@@ -349,6 +385,7 @@ $("prove").onclick = () =>
   void run(async () => {
     activity("verifying your play");
     if (managedCompute) await waitForVerifier();
+    retryable = true;
     $("proof-steps").hidden = false;
     notice("your phone and the verifier will check your account, rating and score. keep this tab open and your browser in the foreground.");
     const interrupted = new Promise<never>((_, reject) => {
@@ -358,7 +395,10 @@ $("prove").onclick = () =>
     });
     proofProgress({ role: "account", phase: "connecting" });
     try {
-      await Promise.race([api.prove(selected, Comlink.proxy(proofProgress)), interrupted]);
+      const active = worker;
+      const report = (event: ProofProgress) => { if (worker === active) proofProgress(event); };
+      await Promise.race([api.prove(selected, Comlink.proxy(report)), interrupted]);
+      forget();
       // The verifier has everything it needs. Release Wasm and the private
       // login before waiting for callback delivery on a slow connection.
       await Promise.race([api.clear(), interrupted]);
@@ -367,7 +407,15 @@ $("prove").onclick = () =>
       stall = undefined;
       stopProof = undefined;
     }
-    if (stopped) return;
+    if (!stopped) await finishDelivery();
+  });
+async function finishDelivery(known?: { state: string; play?: any; returnUrl?: string; error?: string }) {
+    deliveryOnly = true;
+    retryable = true;
+    signedIn = false;
+    forget();
+    stopWorker();
+    $("proof-steps").hidden = false;
     for (const step of $("proof-steps").children) {
       step.setAttribute("data-state", step.getAttribute("data-step") === "save" ? "pending" : "complete");
       if (step.getAttribute("data-step") === "save") step.setAttribute("aria-current", "step");
@@ -375,8 +423,9 @@ $("prove").onclick = () =>
     }
     status("4/4 · saving your verified score…");
     notice("checking maiqueue acceptance…");
-    const data = await checkDelivery();
+    const data = known && known.state !== 'pending' ? known : await checkDelivery();
     if (stopped) return;
+    retryable = false;
     if (data.state === "rejected") {
       throw Error(
         data.error === "score_not_improved"
@@ -393,16 +442,22 @@ $("prove").onclick = () =>
     $<HTMLAnchorElement>("done-return").href = data.returnUrl;
     $("activity").setAttribute("aria-busy", "false");
     $("cancel").hidden = true;
-  });
+}
+$("return").addEventListener("click", () => { forget(); leave(); });
 $("cancel").onclick = () => {
+  forget();
   leave();
   $<HTMLInputElement>("password").value = "";
   location.href = $<HTMLAnchorElement>("return").href;
 };
 async function prepare() {
+  stopWorker();
+  form = null;
+  selected = '';
   $("retry-load").hidden = true;
   if (!ticket) throw Error("Open this page from a Saltqueue challenge link.");
   activity("preparing verification");
+  requireSimd();
   status("loading the private verifier…");
   notice("checking the challenge link and loading the private verifier…");
   let data;
@@ -419,12 +474,15 @@ async function prepare() {
     const progress = (message: string) => {
       if (worker === current && !stopped) status(message);
     };
-    data = await Promise.race([api.init(ticket, location.origin, Comlink.proxy(progress), Comlink.proxy(reportDiagnostic)), interrupted]);
+    const checkpoint = (sealed: string, end: number) =>
+      worker === current && !stopped && saveCheckpoint(sealed, end);
+    data = await Promise.race([api.init(ticket, location.origin, Comlink.proxy(progress),
+      Comlink.proxy(reportDiagnostic), readCheckpoint(), Comlink.proxy(checkpoint)), interrupted]);
     current.onerror = current.onmessageerror = null;
   } catch (error) {
     stopWorker();
     if (stopped) return;
-    if (!(error instanceof Error && /expired|isolation|Unsupported game|updated browser/i.test(error.message))) {
+    if (!(error instanceof Error && /expired|isolation|Unsupported game|updated browser|attempt limit reached/i.test(error.message))) {
       $("retry-load").hidden = false;
       throw Error("The private verifier couldn’t finish loading. Check your connection and retry. Downloaded parts can be reused.");
     }
@@ -447,9 +505,43 @@ async function prepare() {
   }
   $("title").textContent = data.challenge.song;
   $("cancel").hidden = false;
+  resumable = data.resumeV1 === true && managedCompute;
+  if (data.delivery) return finishDelivery(data.delivery);
+  retryable = true;
+  $("network-note").textContent = data.proxyTlsV1 === true
+    ? "low-data proof enabled. keep this tab open. if your connection drops, retry here to keep completed steps."
+    : "verification can upload over 100 MB. keep this tab open until your score is saved.";
+  if (resumable && data.restored) {
+    signedIn = true;
+    status("checking your saved play with SEGA…");
+    const page = await api.reopen();
+    if (stopped) return;
+    const play = page && eligiblePlay(page, challenge, Date.now());
+    if (play) {
+      claimSession();
+      selected = play.url;
+      $("selected").textContent = play.summary;
+      const next = proofRoles.find(role => !data.completed?.includes(role));
+      $("resume-note").textContent = next && data.completed?.length
+        ? data.completed.length + " of 3 proofs saved. continue with the " + proofLabels[next] + " proof."
+        : "your play is ready. we’ll check your session before continuing.";
+      $("resume-note").hidden = false;
+      show("approval");
+      return;
+    }
+    notice("your selection changed. checking recent plays again…");
+  }
+  forget();
   status("connecting to SEGA sign-in…");
   const page = await api.openLogin();
   if (!loginPage(page)) { claimSession(); await list(); }
 }
+$("resume").onclick = () => void run(async () => {
+  if (deliveryOnly) {
+    activity("checking delivery");
+    return finishDelivery();
+  }
+  return prepare();
+});
 $("retry-load").onclick = () => void run(prepare);
 void run(prepare);

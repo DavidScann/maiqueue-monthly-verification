@@ -1,3 +1,6 @@
+import { acceptedParts, commitment, restore, seal, selectionUrl } from './resume';
+import { proofRoles } from './proof-progress';
+import { requireSimd } from './device';
 import { ProofFieldError, type ReportDiagnostic } from '../../plugins/src/diagnostics';
 import { proofResponse } from '../../plugins/src/proof-response';
 import { preflightRecord, proofFields } from './proof-fields';
@@ -18,7 +21,12 @@ import {
 import { proofTlsRelay, socket, websocketUrl } from './transport';
 import { loadWasm, type WasmAssets, type LoadProgress } from './wasm-loader';
 declare const __TLSN_WASM__: WasmAssets;
-// TLS, credentials, cookie jar and equality blinder stay in this worker's memory.
+// Only an encrypted checkpoint crosses the storage bridge. Never include
+// credentials, form fields, ticket, transcript or raw HTML in a checkpoint.
+let resumeEnabled = false;
+let useProxy = false;
+let save: ((sealed: string, end: number) => Promise<boolean>) | undefined;
+let recovery: string | undefined;
 let wasm: any;
 let ticket = '';
 let expiresAt = 0;
@@ -104,22 +112,29 @@ async function requestOnce(
       headers.Referer = current || url;
     }
     let response: any;
-    // Keep transport failures distinct from invalid credentials, rating and plays.
-    try {
-      const io = await relay(parsed.hostname);
+    // Retry a failed GET hop only. Never replay the form that led to it.
+    for (let attempt = 0; ; attempt++) {
+      if (Date.now() >= expiresAt) throw Error(expired);
       try {
-        response = await wasm.private_https_request(io, { url: parsed.href, method, headers, body });
-      } finally {
-        await io.close();
+        const io = await relay(parsed.hostname);
+        try {
+          response = await wasm.private_https_request(io, { url: parsed.href, method, headers, body });
+        } finally {
+          await Promise.resolve(io.close()).catch(() => {});
+        }
+        break;
+      } catch {
+        if (method !== 'GET' || attempt) throw unavailable();
+        await new Promise(resolve => setTimeout(resolve, 750));
       }
-    } catch {
-      throw unavailable();
     }
     for (const [name, value] of response.headers as [string, string][])
       if (name === 'set-cookie') await jar.setCookie(value, url);
     const location = (response.headers as [string, string][]).find(([k]) => k === 'location')?.[1];
     if ([301, 302, 303, 307, 308].includes(response.status) && location) {
       const next = allowedUrl(new URL(location, url).href, game);
+      if (body && [307, 308].includes(response.status) && parsed.origin === AUTH_ORIGIN)
+        throw Error('Please open the sign-in form again. Credentials cannot be replayed.');
       if (body && [307, 308].includes(response.status) && next.origin !== parsed.origin)
         throw Error('Cross-origin form redirect rejected');
       url = next.href;
@@ -144,11 +159,17 @@ async function requestOnce(
   }
   throw Error('SEGA kept redirecting this sign-in. Close other verification tabs and maimai DX NET or CHUNITHM-NET, then try again.');
 }
-async function init(token: string, verifier: string, progress: LoadProgress, diagnostics?: ReportDiagnostic) {
+async function init(token: string, verifier: string, progress: LoadProgress, diagnostics?: ReportDiagnostic,
+  sealed?: string, store?: typeof save) {
+  requireSimd();
   if (!self.crossOriginIsolated)
     throw Error(
       'Browser isolation is unavailable. Open the verification link in a current browser.',
     );
+  recovery = undefined;
+  useProxy = false;
+  current = '';
+  save = store;
   ticket = token;
   origin = verifier;
   selectedError = undefined;
@@ -171,9 +192,33 @@ async function init(token: string, verifier: string, progress: LoadProgress, dia
   tier = data.challenge.tier;
   expertContinuation = data.expertContinuation === true;
   if (!GAMES[game]) throw Error('Unsupported game');
+  resumeEnabled = data.managedCompute === true && data.resumeV1 === true;
+  if (resumeEnabled) {
+    const saved = await restore(ticket, expiresAt, game, sealed);
+    if (saved) {
+      ({ jar, blinder, reauths, selection: recovery } = saved);
+    }
+    const binding = recovery ? await commitment(canonicalCookies(await jar.getCookieString(recovery), game), blinder) : undefined;
+    const state = await acceptedParts(origin, ticket, binding);
+    if (state.state !== 'pending' || state.delivering) return { ...data, delivery: state };
+    if (saved && state.exhausted?.length) throw Error('Proof attempt limit reached. Start a new challenge link after this one expires.');
+    data.completed = state.completed;
+    data.restored = !!saved;
+  }
   if (!wasm) wasm = await loadWasm(__TLSN_WASM__, progress);
+  useProxy = data.managedCompute === true && data.proxyTlsV1 === true && wasm.supports_proxy_tls_v1?.() === true;
   if (Date.now() >= data.expiresAt) throw Error('Challenge link expired. Return to maiqueue and try again.');
-  return data;
+  return { ...data, proxyTlsV1: useProxy };
+}
+async function reopen() {
+  if (!recovery) return;
+  const url = recovery;
+  recovery = undefined;
+  // Re-read the selection privately. A displaced login or a different play
+  // requires a fresh scan and approval, even with previously accepted parts.
+  const before = reauths;
+  const page = await select(url, 'GET', {});
+  if (before === reauths && page.url === url && !selectedError) return page;
 }
 async function openLogin() {
   const cfg = GAMES[game];
@@ -239,7 +284,7 @@ async function registerProof(role: ProofRole, maxSentData: number, report: (phas
           if (Date.now() >= expiresAt) return reject(Error(expired));
           control.send(JSON.stringify({
             type: 'register', maxRecvData: 65536, maxSentData,
-            sessionData: { challengeTicket: ticket, role },
+            sessionData: { challengeTicket: ticket, role, ...(useProxy ? { protocol: 'proxy-tls-v1' } : {}) },
           }));
         };
         control.onmessage = e => {
@@ -247,7 +292,11 @@ async function registerProof(role: ProofRole, maxSentData: number, report: (phas
             const m = JSON.parse(e.data);
             const id = m.sessionId ?? m.session_id;
             if (m.type === 'session_registered' && typeof id === 'string' && id) {
-              const compact = (maxSentData === 512 || maxSentData === 768) && m.compactMpcV1 === true;
+              if (useProxy !== (m.proxyTlsV1 === true)) {
+                reject(Error('The verifier could not confirm the requested protocol. Please retry.'));
+                return;
+              }
+              const compact = !useProxy && (maxSentData === 512 || maxSentData === 768) && m.compactMpcV1 === true;
               resolve({ id, compact, compactV2: compact && m.compactMpcV2 === true });
             } else if (m.type === 'error' && m.message === busyMessage) resolve(null);
             else if (m.type === 'error') reject(Error(m.message));
@@ -338,11 +387,11 @@ async function proveOne(
     // The UI terminates this worker on failure instead of freeing an in-use prover.
     result.catch(() => {});
     report("setup");
-    const { headers, maxSentData } = proofRequestPlan(url, initialHeaders, game, limit, compact);
+    const { headers, maxSentData } = proofRequestPlan(url, initialHeaders, game, limit, compact || useProxy);
     const useCompact = compact && (maxSentData === 384 || maxSentData === 512);
     prover = new wasm.Prover({
       server_name: parsed.host,
-      mode: 'Mpc',
+      mode: useProxy ? 'Proxy' : 'Mpc',
       max_sent_data: maxSentData,
       max_recv_data: 65536,
       // Page data is decrypted locally after the close. TLSN allocates its
@@ -363,7 +412,7 @@ async function proveOne(
       if (settingUp && sentBytes > last) {
         progress({ role, phase: 'setup', sentBytes });
       } else if (sentBytes > last || channel.receivedBytes > received) {
-        // Only genuine MPC traffic resets the UI stall clock. No game
+        // Only genuine proof traffic resets the UI stall clock. No game
         // response sizes or contents leave the worker.
         progress({ role, phase: 'traffic' });
       }
@@ -375,7 +424,7 @@ async function proveOne(
     last = channel.sentBytes;
     received = channel.receivedBytes;
     report("request");
-    const server = proofTlsRelay(await relay(parsed.host));
+    const server = useProxy ? undefined : proofTlsRelay(await relay(parsed.host));
     let response: any;
     try {
       response = await prover.send_request(server, {
@@ -386,7 +435,7 @@ async function proveOne(
         ),
       });
     } finally {
-      await server.close();
+      await server?.close();
     }
     report("prepare");
     const transcript = prover.transcript();
@@ -447,17 +496,34 @@ async function proveOne(
 }
 async function prove(url: string, progress: (value: ProofProgress) => void) {
   const cfg = GAMES[game];
-  const u = allowedUrl(url, game);
-  if (u.host !== cfg.host || !/\/record\/playlogDetail\/$/.test(u.pathname))
-    throw Error('Select a game play first');
+  url = selectionUrl(url, game);
   if (selectedError) throw selectedError;
-  // Re-establish a displaced session before all three proofs share its cookies.
-  await request(`https://${cfg.host}${cfg.home}home/`);
+  const before = reauths;
+  await request('https://' + cfg.host + cfg.home + 'home/');
+  if (game === 'chunithm' && before !== reauths)
+    throw Error('SEGA renewed your login. Check recent plays again before verifying.');
   privateHeader = canonicalCookies(await jar.getCookieString(url), game);
   try {
-    await proveOne(`https://${cfg.host}${cfg.account}`, 'account', progress);
-    await proveOne(`https://${cfg.host}${cfg.home}home/`, 'rating', progress);
-    await proveOne(url, 'record', progress);
+    let completed: ProofRole[] = [];
+    if (resumeEnabled) {
+      const binding = await commitment(privateHeader, blinder);
+      const state = await acceptedParts(origin, ticket, binding);
+      if (state.state !== 'pending' || state.delivering) return;
+      if (state.exhausted?.length) throw Error('Proof attempt limit reached. Start a new challenge link after this one expires.');
+      completed = state.completed ?? [];
+      let persisted = false;
+      try {
+        const snapshot = await seal(ticket, expiresAt, { selection: url, jar, blinder, reauths });
+        persisted = await save?.(snapshot, expiresAt) === true;
+      } catch { /* A full or disabled store must not block verification. */ }
+      if (!persisted) progress({ role: 'account', phase: 'memoryOnly' });
+    }
+    const base = 'https://' + cfg.host;
+    const urls = { account: base + cfg.account, rating: base + cfg.home + 'home/', record: url };
+    for (const role of proofRoles) {
+      if (completed.includes(role)) progress({role, phase: 'complete'});
+      else await proveOne(urls[role], role, progress);
+    }
   } finally {
     privateHeader = '';
   }
@@ -474,6 +540,10 @@ async function eligibility() {
   return playerRating;
 }
 function clear() {
+  recovery = undefined;
+  save = undefined;
+  current = '';
+  reauths = 0;
   reportDiagnostic = undefined;
   selectedError = undefined;
   jar = new CookieJar();
@@ -483,4 +553,4 @@ function clear() {
   playerRating = '';
   blinder.fill(0);
 }
-Comlink.expose({ init, openLogin, submit, records, select, eligibility, prove, clear });
+Comlink.expose({ init, reopen, openLogin, submit, records, select, eligibility, prove, clear });

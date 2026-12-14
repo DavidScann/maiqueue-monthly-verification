@@ -83,7 +83,8 @@
       <section id="approval" hidden>
         <h2>your highest available play</h2>
         <p id="selected"></p>
-        <p>
+        <p id="resume-note" role="status" hidden></p>
+        <p id="network-note">
           verification can upload over 100 MB. use a stable connection and keep
           this tab open until your score is saved.
         </p>
@@ -101,6 +102,7 @@
         <a id="done-return" class="button">back to the challenge ↗</a>
       </section>
       <p id="error" role="alert"></p>
+      <button id="resume" hidden>retry from here</button>
       <button id="retry-load" hidden>retry loading the verifier</button>
       <button id="cancel" class="secondary" hidden>
         clear login and leave
@@ -116,8 +118,8 @@
         </p>
       </details>
       <footer>
-        keep this tab open while verifying.<br />closing it clears this tab’s
-        login.
+        to resume after a reload, this tab saves an encrypted copy of your game
+        cookies during verification. choose “clear login and leave” on shared devices.
       </footer>
     </main>
     <script type="module" src="/src/main.ts"></script>
