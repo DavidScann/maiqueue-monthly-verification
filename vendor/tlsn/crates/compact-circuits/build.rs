@@ -12,7 +12,9 @@ fn pack(name: &str, circuit: &Circuit) {
     let mut metadata = original[..40].to_vec();
     metadata.extend_from_slice(&original[original.len() - 24..]);
     let mut tags = Vec::new();
-    let mut columns = [Vec::new(), Vec::new(), Vec::new()];
+    // Separate the uncommon large deltas from recurring one-byte patterns
+    // so that DEFLATE can match longer sequences of nearby wires.
+    let mut columns: [Vec<u8>; 5] = std::array::from_fn(|_| Vec::new());
     let mut previous = [0i32; 3];
     for gate in circuit.gates() {
         tags.push(match gate.gate_type() {
@@ -34,18 +36,21 @@ fn pack(name: &str, circuit: &Circuit) {
             previous[i] = id;
             let zigzag = ((delta << 1) ^ (delta >> 31)) as u32;
             let distance = (z - id) as u32;
-            let mut value = if i == 2 {
-                zigzag
-            } else if (1..=unpack::NEAR).contains(&distance) {
-                distance - 1
-            } else {
-                zigzag.checked_add(unpack::NEAR).unwrap()
-            };
+            let mut value = zigzag;
+            let mut column = i;
+            if i < 2 {
+                if (1..=unpack::NEAR).contains(&distance) {
+                    columns[i].push((distance - 1) as u8);
+                    continue;
+                }
+                columns[i].push(unpack::NEAR as u8);
+                column = i + 3;
+            }
             while value >= 128 {
-                columns[i].push(value as u8 | 128);
+                columns[column].push(value as u8 | 128);
                 value >>= 7;
             }
-            columns[i].push(value as u8);
+            columns[column].push(value as u8);
         }
     }
     let data = bincode::serialize(&(metadata, tags, columns)).unwrap();

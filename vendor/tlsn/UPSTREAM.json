@@ -21,7 +21,7 @@
     {
       "path": "crates/compact-circuits/build.rs",
       "upstreamSha256": null,
-      "sha256": "3135867b09b4f679b451677701ee9a7104781ed5467819ea3bba4f22ad6be144"
+      "sha256": "00ac0232a3fe9d03f223d0cf94cb86d87651a4cb791f9b88bd814b8df91b52a7"
     },
     {
       "path": "crates/compact-circuits/src/circuits.rs",
@@ -36,7 +36,7 @@
     {
       "path": "crates/compact-circuits/src/unpack.rs",
       "upstreamSha256": null,
-      "sha256": "b1869eb8260b5115745e0fe3eede783d3b2a6e90d27e30572448bca55c22f77e"
+      "sha256": "adc1915bda948c6dca347c3f82a3a353b482f920df09fa5408e1ae0aba6bdbe8"
     },
     {
       "path": "crates/components/cipher/Cargo.toml",

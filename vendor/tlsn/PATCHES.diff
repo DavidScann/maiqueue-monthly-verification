@@ -138,7 +138,7 @@
 +miniz_oxide = "0.8"
 --- /dev/null
 +++ b/crates/compact-circuits/build.rs
-@@ -0,0 +1,77 @@
+@@ -0,0 +1,82 @@
 +//! Pack the pinned upstream circuits on the build host. Encode nearby input
 +//! wires relative to their gate's output and all other IDs as signed deltas.
 +use mpz_circuits_core::{Circuit, GateType};
@@ -153,7 +153,9 @@
 +    let mut metadata = original[..40].to_vec();
 +    metadata.extend_from_slice(&original[original.len() - 24..]);
 +    let mut tags = Vec::new();
-+    let mut columns = [Vec::new(), Vec::new(), Vec::new()];
++    // Separate the uncommon large deltas from recurring one-byte patterns
++    // so that DEFLATE can match longer sequences of nearby wires.
++    let mut columns: [Vec<u8>; 5] = std::array::from_fn(|_| Vec::new());
 +    let mut previous = [0i32; 3];
 +    for gate in circuit.gates() {
 +        tags.push(match gate.gate_type() {
@@ -175,18 +177,21 @@
 +            previous[i] = id;
 +            let zigzag = ((delta << 1) ^ (delta >> 31)) as u32;
 +            let distance = (z - id) as u32;
-+            let mut value = if i == 2 {
-+                zigzag
-+            } else if (1..=unpack::NEAR).contains(&distance) {
-+                distance - 1
-+            } else {
-+                zigzag.checked_add(unpack::NEAR).unwrap()
-+            };
++            let mut value = zigzag;
++            let mut column = i;
++            if i < 2 {
++                if (1..=unpack::NEAR).contains(&distance) {
++                    columns[i].push((distance - 1) as u8);
++                    continue;
++                }
++                columns[i].push(unpack::NEAR as u8);
++                column = i + 3;
++            }
 +            while value >= 128 {
-+                columns[i].push(value as u8 | 128);
++                columns[column].push(value as u8 | 128);
 +                value >>= 7;
 +            }
-+            columns[i].push(value as u8);
++            columns[column].push(value as u8);
 +        }
 +    }
 +    let data = bincode::serialize(&(metadata, tags, columns)).unwrap();
@@ -258,10 +263,11 @@
 +circuits!();
 --- /dev/null
 +++ b/crates/compact-circuits/src/unpack.rs
-@@ -0,0 +1,51 @@
+@@ -0,0 +1,53 @@
 +use mpz_circuits_core::Circuit;
 +
 +// Codes 0..63 refer to input wires 1..64 places behind this output.
++// Code 64 reads a signed delta from that input's separate column.
 +pub const NEAR: u32 = 64;
 +
 +fn read(column: &mut std::slice::Iter<'_, u8>) -> u32 {
@@ -284,7 +290,7 @@
 +// and the upstream Circuit implementation never see the storage format.
 +pub fn circuit(packed: &[u8]) -> Circuit {
 +    let data = miniz_oxide::inflate::decompress_to_vec(packed).unwrap();
-+    let (mut original, tags, columns): (Vec<u8>, &[u8], [&[u8]; 3]) =
++    let (mut original, tags, columns): (Vec<u8>, &[u8], [&[u8]; 5]) =
 +        bincode::deserialize(&data).unwrap();
 +    let mut columns = columns.map(|column| column.iter());
 +    let mut previous = [0i32; 2];
@@ -297,17 +303,18 @@
 +        output += delta(read(&mut columns[2]));
 +        let inputs = if tag < 2 { 2 } else { 1 };
 +        for i in 0..inputs {
-+            let value = read(&mut columns[i]);
++            let value = u32::from(*columns[i].next().unwrap());
 +            previous[i] = if value < NEAR {
 +                output - 1 - value as i32
 +            } else {
-+                previous[i] + delta(value - NEAR)
++                previous[i] + delta(read(&mut columns[i + 3]))
 +            };
 +            original.extend_from_slice(&(previous[i] as u64).to_le_bytes());
 +        }
 +        original.extend_from_slice(&(output as u64).to_le_bytes());
 +    }
 +    original.extend_from_slice(&counts);
++    assert!(columns.iter().all(|column| column.len() == 0));
 +    bincode::deserialize(&original).unwrap()
 +}
 --- a/crates/components/cipher/Cargo.toml

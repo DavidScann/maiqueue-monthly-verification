@@ -1,6 +1,7 @@
 use mpz_circuits_core::Circuit;
 
 // Codes 0..63 refer to input wires 1..64 places behind this output.
+// Code 64 reads a signed delta from that input's separate column.
 pub const NEAR: u32 = 64;
 
 fn read(column: &mut std::slice::Iter<'_, u8>) -> u32 {
@@ -23,7 +24,7 @@ fn delta(value: u32) -> i32 {
 // and the upstream Circuit implementation never see the storage format.
 pub fn circuit(packed: &[u8]) -> Circuit {
     let data = miniz_oxide::inflate::decompress_to_vec(packed).unwrap();
-    let (mut original, tags, columns): (Vec<u8>, &[u8], [&[u8]; 3]) =
+    let (mut original, tags, columns): (Vec<u8>, &[u8], [&[u8]; 5]) =
         bincode::deserialize(&data).unwrap();
     let mut columns = columns.map(|column| column.iter());
     let mut previous = [0i32; 2];
@@ -36,16 +37,17 @@ pub fn circuit(packed: &[u8]) -> Circuit {
         output += delta(read(&mut columns[2]));
         let inputs = if tag < 2 { 2 } else { 1 };
         for i in 0..inputs {
-            let value = read(&mut columns[i]);
+            let value = u32::from(*columns[i].next().unwrap());
             previous[i] = if value < NEAR {
                 output - 1 - value as i32
             } else {
-                previous[i] + delta(value - NEAR)
+                previous[i] + delta(read(&mut columns[i + 3]))
             };
             original.extend_from_slice(&(previous[i] as u64).to_le_bytes());
         }
         original.extend_from_slice(&(output as u64).to_le_bytes());
     }
     original.extend_from_slice(&counts);
+    assert!(columns.iter().all(|column| column.len() == 0));
     bincode::deserialize(&original).unwrap()
 }
