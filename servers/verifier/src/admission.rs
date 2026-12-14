@@ -24,8 +24,11 @@ use tokio::{
     time::{timeout, Instant},
 };
 
-const IDLE: Duration = Duration::from_secs(120);
-const ACTIVE: Duration = Duration::from_secs(600);
+// Poor mobile links are the normal case. A proof may use the whole signed
+// ticket, and only five silent minutes count as a dead prover. Waiting on a
+// slow SEGA response through the relay sends nothing to the verifier.
+const IDLE: Duration = Duration::from_secs(300);
+const ACTIVE: Duration = Duration::from_secs(1800);
 
 pub fn proof_budget(expires_at: Option<u64>, now: u64) -> Duration {
     match expires_at {
@@ -69,14 +72,14 @@ mod tests {
         let start = Instant::now();
         let proof = async {
             for _ in 0..3 {
-                sleep(Duration::from_secs(90)).await;
+                sleep(Duration::from_secs(250)).await;
                 activity.notify_one();
             }
         };
         assert!(run_until_deadline(start + ACTIVE, activity.clone(), proof)
             .await
             .is_ok());
-        assert_eq!(start.elapsed(), Duration::from_secs(270));
+        assert_eq!(start.elapsed(), Duration::from_secs(750));
     }
 
     #[tokio::test(start_paused = true)]
@@ -92,7 +95,7 @@ mod tests {
                     }
                 }
             };
-            let limit = Duration::from_secs(187);
+            let limit = Duration::from_secs(487);
             assert!(run_until_deadline(start + limit, activity.clone(), proof)
                 .await
                 .is_err());

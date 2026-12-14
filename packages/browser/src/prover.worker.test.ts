@@ -115,7 +115,7 @@ it.each([
 });
 
 it('reports only fresh MPC traffic during a slow request and preserves the hard deadline', async () => {
-  expiresAt = Date.now() + 1800000;
+  expiresAt = Date.now() + 3600000;
   vi.stubGlobal('WebSocket', class {
     onopen!: () => void;
     onmessage!: (event: { data: string }) => void;
@@ -147,7 +147,7 @@ it('reports only fresh MPC traffic during a slow request and preserves the hard 
   channel.sentBytes++;
   await vi.advanceTimersByTimeAsync(6_000);
   channel.receivedBytes++;
-  await vi.advanceTimersByTimeAsync(620_000);
+  await vi.advanceTimersByTimeAsync(1_820_000);
   expect(events.slice(2)).toEqual([
     { role: 'account', phase: 'traffic' }, { role: 'account', phase: 'traffic' },
     { role: 'account', phase: 'failed', reason: 'timeout' },
