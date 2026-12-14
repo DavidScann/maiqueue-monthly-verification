@@ -25,6 +25,8 @@ create function cron.schedule(text,text,text) returns void language sql as
   $$insert into cron.jobs values ($1,$2,$3)$$;
 SQL
 run_local_sql < ../../migrations/202612140002_score_diagnostics_cleanup.sql
+run_local_sql < ../../migrations/202612150001_verification_failures.sql
+run_local_sql < ../../migrations/202612150002_verification_relay_budget.sql
 run_local_sql <<'SQL'
 do $$
 declare

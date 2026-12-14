@@ -1,3 +1,4 @@
+import { errorCode, mark, reportText, sendFailure, watchLifecycle, withCode, type FailureContext } from "./failure-report";
 import { forget, readCheckpoint, saveCheckpoint } from './tab-checkpoint';
 import { requireSimd } from './device';
 import { reporter } from "./diagnostics";
@@ -38,6 +39,10 @@ window.addEventListener("pagehide", leave, { once: true });
 const $ = <T extends HTMLElement = HTMLElement>(id: string) =>
   document.getElementById(id) as T;
 const ticket = new URLSearchParams(location.hash.slice(1)).get("ticket") || "";
+watchLifecycle();
+// Where the run is, so a failure report can name the exact step.
+let context: FailureContext = { step: "load", role: "", phase: "" };
+const at = (step: FailureContext["step"]) => { context = { step, role: "", phase: "" }; };
 // SEGA keeps one game-site session per account. The newest verification tab
 // takes priority: its sign-in stops older tabs for the same game, which would
 // otherwise keep signing each other out.
@@ -75,6 +80,7 @@ let activityUpdated = 0;
 let stall: (() => void) | undefined;
 let stopProof: ((message: string) => void) | undefined;
 function status(text: string) {
+  mark(text);
   $("activity-status").textContent = text;
   activityUpdated = Date.now();
   $("activity-wait").hidden = true;
@@ -110,7 +116,7 @@ function proofProgress(event: ProofProgress) {
     return;
   }
   if (event.phase === "failed") {
-    stopProof?.(event.reason === "expired"
+    const message = event.reason === "expired"
       ? "Challenge link expired. Return to maiqueue and start again."
       : event.reason === "unavailable"
       ? "SEGA is temporarily unavailable or under maintenance. Please try verification again later."
@@ -118,9 +124,11 @@ function proofProgress(event: ProofProgress) {
       ? "Secure verification timed out. Return to maiqueue and try again, keeping your browser in the foreground."
       : event.reason === "connection"
         ? "The verification connection closed. Return to maiqueue and try again."
-        : "The verifier could not confirm this proof. Return to maiqueue and try again.");
+        : "The verifier could not confirm this proof. Return to maiqueue and try again.";
+    stopProof?.(event.code ? withCode(message, event.code) : message);
     return;
   }
+  context = { step: "proof", role: event.role, phase: event.phase };
   const index = roles.indexOf(event.role);
   if (event.phase === 'setup' && event.sentBytes !== undefined) {
     const amount = event.sentBytes < 1000000
@@ -197,7 +205,8 @@ function fail(error: unknown) {
   $("error").textContent = /insufficient RCOTs setup|commitment protocol failed|preprocess error/i.test(message)
     ? "Secure verification could not be set up. Return to maiqueue and try again, keeping your browser in the foreground."
     : message;
-  if (/challenge (?:link )?expired|attempt limit reached/i.test(message)) {
+  const code = errorCode($("error").textContent || "", context);
+  if (/challenge (?:link )?expired|attempt limit reached|\(code R-(?:LIMIT|DONE|EXPIRED)\)/i.test(message)) {
     forget();
     stopWorker();
     retryable = false;
@@ -213,6 +222,18 @@ function fail(error: unknown) {
           : ' You can retry in this tab. You may need to sign in again.');
     }
   }
+  const display = ($("error").textContent || "").replace(/ \(code [A-Z0-9-]+\)/g, '');
+  $("error").textContent = withCode(display, code);
+  // Never copy an arbitrary transport exception or game response into a report.
+  mark("stopped " + code);
+  const failure = {
+    code, message: "Verification stopped at " + context.step, context: { ...context },
+    game: challenge?.game ?? "", tier: challenge?.tier ?? "", elapsedMs: performance.now(),
+  };
+  $("report-text").textContent = reportText(ticket, failure);
+  $("copy-report").textContent = "copy details";
+  $("report").hidden = false;
+  sendFailure(ticket, failure);
   stopActivity();
   $("activity-status").textContent = "verification stopped";
 }
@@ -221,6 +242,7 @@ async function run(fn: () => Promise<void>) {
   busy = true;
   retryable = false;
   $("resume").hidden = true;
+  $("report").hidden = true;
   $("error").textContent = "";
   document
     .querySelectorAll<HTMLButtonElement>("button:not(#cancel)")
@@ -276,6 +298,7 @@ function loginPage(page: { url: string; status: number; html: string }) {
   return true;
 }
 async function list() {
+  at("scan");
   activity("finding your best play");
   notice(
     `reading recent plays for ${challenge.song} · ${challenge.difficulty}${challenge.game === "maimai" ? " · " + challenge.chartType : ""}…`,
@@ -287,6 +310,7 @@ async function list() {
   const page = await api.records();
   requireAvailable(page);
   if (loginPage(page)) throw Error("Game login expired. Please sign in again.");
+  at("select");
   const best = await findBestPlay({
     challenge,
     page,
@@ -308,6 +332,7 @@ $("credentials").onsubmit = (event) => {
     const sid = $<HTMLInputElement>("sega-id").value,
       password = $<HTMLInputElement>("password").value;
     $<HTMLInputElement>("password").value = "";
+    at("signin");
     activity("signing in");
     notice("connecting to SEGA over encrypted TLS…");
     forget();
@@ -388,6 +413,7 @@ async function checkDelivery() {
 }
 $("prove").onclick = () =>
   void run(async () => {
+    at("proof");
     activity("verifying your play");
     if (managedCompute) await waitForVerifier();
     retryable = true;
@@ -415,6 +441,7 @@ $("prove").onclick = () =>
     if (!stopped) await finishDelivery();
   });
 async function finishDelivery(known?: { state: string; play?: any; returnUrl?: string; error?: string }) {
+    at("save");
     deliveryOnly = true;
     retryable = true;
     signedIn = false;
@@ -461,6 +488,7 @@ async function prepare() {
   selected = '';
   $("retry-load").hidden = true;
   if (!ticket) throw Error("Open this page from a Saltqueue challenge link.");
+  at("load");
   activity("preparing verification");
   requireSimd();
   status("loading the private verifier…");
@@ -521,6 +549,7 @@ async function prepare() {
     : "verification can upload over 100 MB. keep this tab open until your score is saved.";
   if (resumable && data.restored) {
     signedIn = true;
+    at("select");
     status("checking your saved play with SEGA…");
     const page = await api.reopen();
     if (stopped) return;
@@ -540,6 +569,7 @@ async function prepare() {
     notice("your selection changed. checking recent plays again…");
   }
   forget();
+  at("signin");
   status("connecting to SEGA sign-in…");
   const page = await api.openLogin();
   if (!loginPage(page)) { claimSession(); await list(); }
@@ -553,3 +583,19 @@ $("resume").onclick = () => void run(async () => {
 });
 $("retry-load").onclick = () => void run(prepare);
 void run(prepare);
+
+$("copy-report").onclick = async () => {
+  const text = $("report-text").textContent ?? "";
+  try {
+    await navigator.clipboard.writeText(text);
+    $("copy-report").textContent = "copied";
+  } catch {
+    // Older browsers: select the text so the player can copy it by hand.
+    const range = document.createRange();
+    range.selectNodeContents($("report-text"));
+    const selection = getSelection();
+    selection?.removeAllRanges();
+    selection?.addRange(range);
+    $("copy-report").textContent = "selected, copy it now";
+  }
+};

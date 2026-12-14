@@ -70,6 +70,17 @@ If the scheduler is delayed, expired rows can remain until a successful run.
 This cleanup does not erase accepted scores, account links, infrastructure logs
 or backups. See the [managed deployment guide](PRODUCTION-MANAGED.md) for checks.
 
+### Failure reports
+
+Managed failure reports use the signed ticket for authorization. The private
+failure table stores session ID, game and bracket, a sequence number, time,
+error and step codes, elapsed time, relay count, browser family and version,
+network category, online status and build ID. The browser currently sends zero
+for the relay count. The copyable timeline stays local. No password, cookie,
+page body, ticket or raw exception is stored in the table. A scheduled job
+removes rows older than 30 days. A two-hour grace period for late failure
+reports does not extend relay, proof or callback authorization.
+
 ### Parser diagnostics
 
 The managed browser reports a category when a field cannot be read. This can

@@ -17,6 +17,11 @@ reopen: vi.fn(),
   terminate: vi.fn(),
 }));
 vi.mock("comlink", () => ({ wrap: () => api, proxy: (fn: unknown) => fn }));
+const { sendFailure } = vi.hoisted(() => ({ sendFailure: vi.fn() }));
+vi.mock("./failure-report", async (original) => ({
+  ...(await original<typeof import("./failure-report")>()),
+  sendFailure,
+}));
 const challenge = {
   game: "maimai",
   song: "Test song",
@@ -480,4 +485,38 @@ it('reopens the approved play after interruption and rechecks delivery without r
   expect($("done").hidden).toBe(false);
   expect(api.prove).toHaveBeenCalledTimes(2);
   expect(api.init).toHaveBeenCalledTimes(2);
+});
+
+describe("failure reports", () => {
+  it("codes the shown error and offers a copyable report without the password or ticket", async () => {
+    await vi.waitFor(() => expect($("login").hidden).toBe(false));
+    api.submit.mockRejectedValueOnce(Error("This verification link has used up its SEGA connections. Return to maiqueue and start the verification again. (code R-LIMIT)"));
+    (document.getElementById("sega-id") as HTMLInputElement).value = "sid";
+    (document.getElementById("password") as HTMLInputElement).value = "private-password";
+    (document.getElementById("credentials") as HTMLFormElement).requestSubmit();
+    await vi.waitFor(() => expect($("error").textContent).toContain("(code R-LIMIT)"));
+    expect($("error").textContent!.match(/\(code/g)).toHaveLength(1);
+    expect($("report").hidden).toBe(false);
+    const report = $("report-text").textContent!;
+    expect(report).toContain("code: R-LIMIT");
+    expect(report).toContain("step: signin");
+    expect(report).toContain("timeline:");
+    expect(report).not.toContain("private-password");
+    expect(report).not.toContain("synthetic-test-ticket");
+    expect(sendFailure).toHaveBeenCalledTimes(1);
+    const [ticket, failure] = sendFailure.mock.calls[0];
+    expect(ticket).toBe("synthetic-test-ticket");
+    expect(failure).toMatchObject({ code: "R-LIMIT", context: { step: "signin", role: "", phase: "" } });
+  });
+  it("names the proof role and phase when a proof fails without its own code", async () => {
+    await signIn();
+    let report: (event: any) => void = () => {};
+    api.prove.mockImplementationOnce((_, onProgress) => { report = onProgress; return new Promise(() => {}); });
+    $("prove").click();
+    report({ role: "account", phase: "complete" });
+    report({ role: "rating", phase: "prepare" });
+    report({ role: "rating", phase: "failed", reason: "connection" });
+    await vi.waitFor(() => expect($("error").textContent).toContain("(code P-RATING-PREPARE-CONNECTION)"));
+    expect(sendFailure.mock.calls.at(-1)![1]).toMatchObject({ code: "P-RATING-PREPARE-CONNECTION", context: { step: "proof", role: "rating", phase: "prepare" } });
+  });
 });

@@ -23,7 +23,7 @@ while a verification is pending. After a reload the client reopens the play
 privately, asks for approval again and rechecks the binding. A changed session
 starts with a new account proof. A broken data connection costs the unfinished
 role. No cryptographic state is restored. A queued callback needs only polling.
-The five admissions per role and 192 relay connections apply across reloads.
+The five admissions per role and 1,024 relay connections apply across reloads.
 The optional one-hour ticket requires issuer support and keeps its original
 absolute expiry. See [the callback contract](INTEGRATION.md#verified-rating-eligibility-recipe-110).
 
@@ -53,6 +53,12 @@ the game DNS answer. TCP uses that IP on port 443. A pin limits destination
 selection but cannot establish route integrity. Review routing, any shared
 origin infrastructure, and the vendored cryptography before enabling this
 mode. Keep MPC if this additional assumption is unacceptable.
+
+For deployments predating failure reports, check migration history for
+`202612150001_verification_failures.sql` and inspect `verifications_relays_check`
+before applying `202612150002_verification_relay_budget.sql`. Existing installs
+may already have both changes. Keep the failure cleanup schedule and avoid
+resetting active ticket counters.
 
 ## Deployment settings
 

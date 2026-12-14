@@ -52,6 +52,25 @@ function reportFailure(stage: 'proof' | 'preflight', error: unknown) {
 async function relay(host: string) {
   return socket(websocketUrl(origin, '/browser-relay'), { ticket, host });
 }
+// Say what actually failed. Only SEGA-side and network failures stay
+// "unavailable", so a scan can skip one record. Our own limits stop the run.
+function relayFailure(error: unknown): Error {
+  const code = (error as { code?: unknown } | null)?.code;
+  switch (code) {
+    case 'limit': return Error('This verification link has used up its SEGA connections. Return to maiqueue and start the verification again. (code R-LIMIT)');
+    case 'expired': return Error('Challenge link expired. Return to maiqueue and start again. (code R-EXPIRED)');
+    case 'done': return Error('This verification has already finished. Return to maiqueue to see the result. (code R-DONE)');
+    case 'invalid': case 'policy': case 'rejected':
+      return Error('The verifier refused the connection to SEGA. Return to maiqueue and try again. (code R-REFUSED)');
+    case 'busy': return unavailable('The verifier is busy right now. Wait a minute and try again. (code R-BUSY)');
+    case 'timeout': return unavailable('The verifier took too long to open the SEGA connection. Try again. (code R-TIMEOUT)');
+    case 'sega': return unavailable('SEGA could not be reached. It may be under maintenance or temporarily unavailable. Please try again later. (code R-SEGA)');
+    case 'net': return unavailable('Your connection to the verifier dropped. Check your connection and try again. (code R-NET)');
+    default: return unavailable('The connection to SEGA failed partway through. Check your connection and try again. (code R-TLS)');
+  }
+}
+const codeOf = (error: unknown) =>
+  /\(code ([A-Z0-9-]+)\)\s*$/.exec(error instanceof Error ? error.message : '')?.[1];
 const AUTH_ORIGIN = 'https://lng-tgk-aime-gw.am-all.net';
 const DISPLACED = 'SEGA signed this verification out because your account signed in somewhere else. Close other verification tabs and maimai DX NET or CHUNITHM-NET, then try again.';
 let reauths = 0;
@@ -124,8 +143,9 @@ async function requestOnce(
           await Promise.resolve(io.close()).catch(() => {});
         }
         break;
-      } catch {
-        if (method !== 'GET' || attempt) throw unavailable();
+      } catch (error) {
+        const failure = relayFailure(error);
+        if (method !== 'GET' || attempt || ![undefined, 'net', 'timeout', 'sega'].includes((error as {code?: string})?.code)) throw failure;
         await new Promise(resolve => setTimeout(resolve, 750));
       }
     }
@@ -445,7 +465,7 @@ async function proveOne(
     last = channel.sentBytes;
     received = channel.receivedBytes;
     report("request");
-    const server = useProxy ? undefined : proofTlsRelay(await relay(parsed.host));
+    const server = useProxy ? undefined : proofTlsRelay(await relay(parsed.host).catch(error => { throw relayFailure(error); }));
     let response: any;
     try {
       response = await prover.send_request(server, {
@@ -509,7 +529,7 @@ async function proveOne(
     report("complete");
   } catch (error) {
     reportFailure('proof', error);
-    if (isUnavailable(error)) progress({ role, phase: "failed", reason: "unavailable" });
+    if (isUnavailable(error)) progress({ role, phase: "failed", reason: "unavailable", code: codeOf(error) });
     throw error;
   } finally {
     settled = true;

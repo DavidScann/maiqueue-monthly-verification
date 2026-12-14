@@ -319,3 +319,16 @@ footer {
   #activity[aria-busy="true"] .activity-spinner { animation: activity-spin .9s linear infinite; }
   @keyframes activity-spin { to { transform: rotate(360deg); } }
 }
+
+#report { margin: 0.5rem 0 1rem; }
+#report summary { cursor: pointer; }
+#report pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 40vh;
+  overflow: auto;
+  font-size: 0.75rem;
+  padding: 0.5rem;
+  border: 1px solid currentColor;
+  border-radius: 4px;
+}

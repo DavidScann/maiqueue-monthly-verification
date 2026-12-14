@@ -13,6 +13,7 @@ import {
   authenticate,
   Denied,
   type Entry,
+  failure,
   key,
   type Part,
   progress,
@@ -290,9 +291,9 @@ for (const game of ["maimai", "chunithm"] as const) {
       }
       equal(entry.relays, 0);
       relay(t, entry, "lng-tgk-aime-gw.am-all.net");
-      for (let i = 1; i < 192; i++) relay(t, entry, host);
+      for (let i = 1; i < 1024; i++) relay(t, entry, host);
       throws(() => relay(t, entry, host), denied(429));
-      equal(entry.relays, 192);
+      equal(entry.relays, 1024);
       entry.state = "submitted";
       throws(() => relay(t, entry, host), denied(409));
     },
@@ -644,4 +645,60 @@ Deno.test("only issuer-authorized maimai can use one authenticated rating and re
     "account",
     "record",
   ]);
+});
+
+Deno.test("failure reports accept bounded codes only, and expired tickets only with grace", async () => {
+  const { t } = fixture();
+  const token = signed(t);
+  const late = t.expiresAt + 60_000;
+  await rejects(ticket(token, signingKey, origin, late), denied());
+  deepStrictEqual(await ticket(token, signingKey, origin, late, 7_200_000), t);
+  await rejects(
+    ticket(token, signingKey, origin, t.expiresAt + 7_200_001, 7_200_000),
+    denied(),
+  );
+  const report = {
+    ticket: token,
+    seq: 1,
+    code: "P-RATING-REQUEST-CONNECTION",
+    step: "proof",
+    role: "rating",
+    phase: "request",
+    elapsedMs: 41_000,
+    relays: 14,
+    online: true,
+    net: "4g",
+    browser: "Chrome 126 (Android 14)",
+    build: "pxUqgme8",
+  };
+  const { ticket: _, ...stored } = report;
+  deepStrictEqual(failure(report), stored);
+  for (
+    const patch of [
+      { seq: 0 },
+      { seq: 21 },
+      { code: "p-rating" },
+      { code: "<script>" },
+      { step: "page" },
+      { role: "admin" },
+      { phase: "Request" },
+      { elapsedMs: -1 },
+      { elapsedMs: 7_200_001 },
+      { relays: 1.5 },
+      { online: "true" },
+      { net: "5g" },
+      { browser: "a".repeat(97) },
+      { browser: 'Cookie="x"' },
+      { build: "../x" },
+      { page: "<html>" },
+    ]
+  ) {
+    throws(
+      () => failure({ ...report, ...patch }),
+      denied(400),
+      JSON.stringify(patch),
+    );
+  }
+  const { build: _b, ...missing } = report;
+  throws(() => failure(missing), denied(400));
 });

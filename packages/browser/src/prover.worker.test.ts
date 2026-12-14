@@ -256,7 +256,7 @@ it('retries just the dropped GET after a credential POST redirects', async () =>
 it('only retries a transport failure once and does not retry a completed HTTP error', async () => {
   const request = vi.fn().mockRejectedValue(Error('dropped'));
   await privateApi(request);
-  const result = expect(api.openLogin()).rejects.toThrow(/could not be reached/);
+  const result = expect(api.openLogin()).rejects.toThrow(/code R-TLS/);
   await vi.advanceTimersByTimeAsync(800);
   await result;
   expect(request).toHaveBeenCalledTimes(2);

@@ -73,8 +73,10 @@ export async function socket(url: string, registration?: unknown, onDisconnect?:
     let ended = false;
     let closing = false;
     let connected = false;
+    // The relay's short reason code survives so the page can say what failed.
+    const failed = (message: string, code: string) => Object.assign(Error(message), { code });
     const timer = setTimeout(() => {
-      reject(Error('Connection timed out'));
+      reject(failed('Connection timed out', 'net'));
       ws.close();
     }, 15_000);
     function ready() {
@@ -89,7 +91,7 @@ export async function socket(url: string, registration?: unknown, onDisconnect?:
       waiting?.(null);
       waiting = null;
       clearTimeout(timer);
-      if (!connected) reject(Error('Connection closed before setup completed'));
+      if (!connected) reject(failed('Connection closed before setup completed', 'net'));
     }
     async function drain() {
       let previous = ws.bufferedAmount;
@@ -138,13 +140,12 @@ export async function socket(url: string, registration?: unknown, onDisconnect?:
     ws.onmessage = (event) => {
       if (ended) return;
       if (!connected) {
-        try {
-          if (JSON.parse(event.data).ready !== true) throw Error();
-          ready();
-        } catch {
-          reject(Error('Browser connection rejected'));
-          ws.close();
-        }
+        let reply: { ready?: unknown; code?: unknown } | undefined;
+        try { reply = JSON.parse(event.data); } catch { /* Invalid registration reply. */ }
+        if (reply?.ready === true) return ready();
+        const code = typeof reply?.code === 'string' && /^[a-z]{1,16}$/.test(reply.code) ? reply.code : 'rejected';
+        reject(failed('Browser connection rejected', code));
+        ws.close();
         return;
       }
       if (!(event.data instanceof ArrayBuffer) || !event.data.byteLength || queued + event.data.byteLength > MAX_QUEUED) {
@@ -164,7 +165,7 @@ export async function socket(url: string, registration?: unknown, onDisconnect?:
       }
     };
     ws.onerror = () => {
-      reject(Error('Could not reach verification service'));
+      reject(failed('Could not reach verification service', 'net'));
       finish();
     };
     ws.onclose = finish;

@@ -91,6 +91,8 @@ export async function ticket(
   k: CryptoKey,
   origin: string,
   now: number,
+  // Only failure reports may arrive shortly after a ticket expires.
+  graceMs = 0,
 ): Promise<Ticket> {
   check(
     typeof token === "string" && token.length <= 8192 &&
@@ -125,7 +127,7 @@ export async function ticket(
       uuid.test(t.sessionId) && typeof t.context === "string" &&
       t.context.length > 0 && enc.encode(t.context).length <= 2048 &&
       Number.isSafeInteger(t.issuedAt) && Number.isSafeInteger(t.expiresAt) &&
-      t.issuedAt <= now + 60000 && t.expiresAt > now &&
+      t.issuedAt <= now + 60000 && t.expiresAt > now - graceMs &&
       [1_800_000, 3_600_000].includes(t.expiresAt - t.issuedAt) &&
       t.callbackUrl ===
         origin + "/api/challenge/tlsn/callback/" + t.sessionId &&
@@ -177,7 +179,9 @@ export function relay(t: Ticket, entry: Entry, host: string) {
           : "chunithm-net-eng.com"),
   );
   check(entry.state === "pending", 409);
-  check(entry.relays < 192, 429);
+  // Every page reload rescans SEGA through the relay, so a retry after a
+  // failed proof needs more than one scan's worth of connections.
+  check(entry.relays < 1024, 429);
   entry.relays++;
 }
 function verifiedPart(t: Ticket, part: Part, now: number): Part {
@@ -350,4 +354,75 @@ export function progress(entry?: Entry, binding?: string, combined = false) {
     admissions.filter((a) => admittedRole(a) === role).length >= 5
   );
   return { completed, exhausted, delivering: done };
+}
+
+// Failure reports hold short codes only. They never carry page text,
+// cookies, tickets, SEGA logins or scores.
+const failureSteps = [
+  "load",
+  "signin",
+  "scan",
+  "select",
+  "proof",
+  "save",
+  "other",
+];
+export type Failure = {
+  seq: number;
+  code: string;
+  step: string;
+  role: string;
+  phase: string;
+  elapsedMs: number;
+  relays: number;
+  online: boolean;
+  net: string;
+  browser: string;
+  build: string;
+};
+export function failure(data: Record<string, unknown>): Failure {
+  const r = data as Record<string, unknown> & Failure;
+  const int = (v: unknown, max: number) =>
+    typeof v === "number" && Number.isSafeInteger(v) && v >= 0 && v <= max;
+  check(
+    Object.keys(data).length === 12 && typeof data.ticket === "string" &&
+      int(r.seq, 20) && r.seq >= 1 &&
+      typeof r.code === "string" && /^[A-Z0-9][A-Z0-9-]{1,47}$/.test(r.code) &&
+      failureSteps.includes(r.step) &&
+      ["", "account", "rating", "record"].includes(r.role) &&
+      typeof r.phase === "string" && /^[a-z]{0,16}$/.test(r.phase) &&
+      int(r.elapsedMs, 7200000) && int(r.relays, 4096) &&
+      typeof r.online === "boolean" &&
+      ["", "slow-2g", "2g", "3g", "4g"].includes(r.net) &&
+      typeof r.browser === "string" &&
+      /^[A-Za-z0-9_ .()/:;,+-]{0,96}$/.test(r.browser) &&
+      typeof r.build === "string" && /^[A-Za-z0-9_-]{0,32}$/.test(r.build),
+    400,
+  );
+  const {
+    seq,
+    code,
+    step,
+    role,
+    phase,
+    elapsedMs,
+    relays,
+    online,
+    net,
+    browser,
+    build,
+  } = r;
+  return {
+    seq,
+    code,
+    step,
+    role,
+    phase,
+    elapsedMs,
+    relays,
+    online,
+    net,
+    browser,
+    build,
+  };
 }

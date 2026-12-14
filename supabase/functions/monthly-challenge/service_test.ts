@@ -169,6 +169,39 @@ Deno.test({
       const issueWakeup = async () => {
         await sql`insert into maiqueue_private.wakeups values (encode(sha256(convert_to(${wakeup},'UTF8')),'hex'),now()+interval '5 minutes')`;
       };
+      await test.step("the relay budget spans reloads and failure reporting stays separate from proof state", async () => {
+        const f = fixture(), service = handler(sql, origin);
+        const relay = { ticket: f.ticket, host: "maimaidx-eng.com" };
+        await post(service, "/relay", relay);
+        await sql`update maiqueue_private.verifications set relays=1023 where id=${f.sessionId}`;
+        await post(service, "/relay", relay);
+        await post(service, "/relay", relay, 429);
+        const before = await stored(sql, f.sessionId);
+        equal(before.relays, 1024);
+        const failure = {
+          ticket: f.ticket,
+          code: "R-LIMIT",
+          seq: 1,
+          step: "scan",
+          role: "",
+          phase: "",
+          elapsedMs: 1200,
+          relays: 0,
+          online: true,
+          net: "",
+          browser: "",
+          build: "",
+        };
+        await post(service, "/failure", failure);
+        await post(service, "/failure", failure);
+        await post(service, "/failure", { ...failure, page: "private" }, 400);
+        const rows =
+          await sql`select * from maiqueue_private.verification_failures where session_id=${f.sessionId}`;
+        equal(rows.length, 1);
+        equal(rows[0].code, "R-LIMIT");
+        ok(!JSON.stringify(rows).includes(f.ticket));
+        deepStrictEqual(await stored(sql, f.sessionId), before);
+      });
       await test.step("proxy needs signed admission and an explicit policy flag, resume cannot modify proofs", async () => {
         const f = fixture(), base = { ticket: f.ticket };
         const disabled = handler(sql, origin),
