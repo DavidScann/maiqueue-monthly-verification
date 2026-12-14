@@ -63,6 +63,8 @@ pub struct Config {
     /// Network mode for the PRF.
     #[builder(setter(custom))]
     pub(crate) prf: NetworkMode,
+    /// Only precompute powers needed for the negotiated online limits.
+    pub(crate) bounded_ghash: bool,
 }
 
 impl Config {
@@ -76,6 +78,12 @@ impl ConfigBuilder {
     /// Optimizes the protocol for low bandwidth networks.
     pub fn low_bandwidth(&mut self) -> &mut Self {
         self.prf = Some(NetworkMode::Reduced);
+        self
+    }
+
+    /// Expand only the public inputs of reduced-mode HMAC locally.
+    pub fn public_schedule(&mut self) -> &mut Self {
+        self.prf = Some(NetworkMode::PublicSchedule);
         self
     }
 
@@ -112,6 +120,7 @@ impl ConfigBuilder {
         let prf = self.prf.unwrap_or(NetworkMode::Normal);
 
         Ok(Config {
+            bounded_ghash: self.bounded_ghash.unwrap_or(false),
             defer_decryption,
             max_sent_records,
             max_sent,

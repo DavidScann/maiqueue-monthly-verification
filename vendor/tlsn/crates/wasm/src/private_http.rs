@@ -17,9 +17,11 @@ struct Response { status: u16, headers: Vec<(String,String)>, body: String }
 #[wasm_bindgen]
 pub async fn private_https_request(server_io: JsIo, request: JsValue) -> Result<JsValue, JsError> {
     let input: Request = serde_wasm_bindgen::from_value(request).map_err(|_| JsError::new("Invalid private request"))?;
-    let url = url::Url::parse(&input.url).map_err(|_| JsError::new("Invalid private origin"))?;
-    let host = url.host_str().ok_or_else(|| JsError::new("Missing private origin"))?.to_owned();
-    if url.scheme() != "https" || url.port().is_some() || !url.username().is_empty() || url.password().is_some() ||
+    // Validate the same URI we pass to Hyper. The worker supplies serialized
+    // URLs, so matching the full authority also excludes userinfo and ports.
+    let uri = input.url.parse::<hyper::Uri>().map_err(|_| JsError::new("Invalid private origin"))?;
+    let host = uri.authority().ok_or_else(|| JsError::new("Missing private origin"))?.as_str().to_owned();
+    if uri.scheme_str() != Some("https") ||
        !["maimaidx-eng.com", "chunithm-net-eng.com", "lng-tgk-aime-gw.am-all.net"].contains(&host.as_str()) ||
        !["GET","POST"].contains(&input.method.as_str()) || input.body.as_ref().is_some_and(|s|s.len()>16384) {
         return Err(JsError::new("Private request is not permitted"));
@@ -36,7 +38,7 @@ pub async fn private_https_request(server_io: JsIo, request: JsValue) -> Result<
     let (mut sender, connection) = hyper::client::conn::http1::handshake(HyperIo::new(tls)).await
         .map_err(|_| JsError::new("Private HTTP setup failed"))?;
     wasm_bindgen_futures::spawn_local(async move { let _ = connection.await; });
-    let mut request = hyper::Request::builder().method(input.method.as_str()).uri(input.url);
+    let mut request = hyper::Request::builder().method(input.method.as_str()).uri(uri);
     for (name,value) in input.headers {
         if !["cookie","user-agent","accept","content-type","origin","referer"].contains(&name.to_ascii_lowercase().as_str()) {
             return Err(JsError::new("Unexpected private header"));

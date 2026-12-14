@@ -154,14 +154,7 @@ impl MpcTlsLeader {
         let cf_vd = vm_lock.decode(cf_vd).map_err(MpcTlsError::alloc)?;
         let sf_vd = vm_lock.decode(sf_vd).map_err(MpcTlsError::alloc)?;
 
-        let server_write_mac_key = record_layer.alloc(
-            &mut (*vm_lock),
-            self.config.max_sent_records,
-            self.config.max_recv_records_online,
-            self.config.max_sent,
-            self.config.max_recv_online,
-            self.config.max_recv,
-        )?;
+        let server_write_mac_key = record_layer.alloc(&mut (*vm_lock), &self.config)?;
 
         let keys: SessionKeys = SessionKeys {
             client_write_key: keys.client_write_key,

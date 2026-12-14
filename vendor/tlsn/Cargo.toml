@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "crates/compact-circuits",
     "crates/attestation",
     "crates/components/deap",
     "crates/components/cipher",
@@ -43,6 +44,7 @@ opt-level = 1
 
 [profile.wasm]
 inherits = "release"
+opt-level = "s"
 lto = true
 panic = "abort"
 codegen-units = 1
@@ -176,3 +178,8 @@ webpki-roots = { version = "1.0" }
 webpki-root-certs = { version = "1.0" }
 ws_stream_wasm = { version = "0.7.5" }
 zeroize = { version = "1.8" }
+
+# Only this workspace packages a Wasm client. Native consumers have their own
+# workspace roots and continue to use the unmodified MPZ dependency.
+[patch."https://github.com/privacy-ethereum/mpz"]
+mpz-circuits = { path = "crates/compact-circuits" }

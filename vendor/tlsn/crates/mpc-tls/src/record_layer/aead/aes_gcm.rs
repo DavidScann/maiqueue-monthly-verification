@@ -82,11 +82,13 @@ impl MpcAesGcm {
     /// * `vm` - Virtual machine to allocate in.
     /// * `records` - Number of records to allocate.
     /// * `len` - Length of the input text in bytes.
+    /// * bounded_ghash - Restrict preprocessing to the negotiated online limit.
     pub(crate) fn alloc(
         &mut self,
         vm: &mut dyn Vm<Binary>,
         records: usize,
         len: usize,
+        bounded_ghash: bool,
     ) -> Result<(), AeadError> {
         let State::Init { mut ghash } = self.state.take() else {
             return Err(AeadError::state("must be in init state to allocate"));
@@ -97,7 +99,7 @@ impl MpcAesGcm {
         vm.assign(zero_block, [0u8; 16])?;
         vm.commit(zero_block)?;
 
-        ghash.alloc()?;
+        ghash.alloc(bounded_ghash.then_some(len))?;
         let ghash_key = self.aes.alloc_block(vm, zero_block)?;
         let ghash_key_share = OneTimePadShared::<[u8; 16]>::new(self.role, ghash_key, vm)?;
 
@@ -486,8 +488,8 @@ mod tests {
         let ((mut vm_0, vars_0), (mut vm_1, vars_1)) = create_vm(key, iv);
         let (mut leader, mut follower) = create_pair(vars_0, vars_1);
 
-        leader.alloc(&mut vm_0, count, 256).unwrap();
-        follower.alloc(&mut vm_1, count, 256).unwrap();
+        leader.alloc(&mut vm_0, count, 256, true).unwrap();
+        follower.alloc(&mut vm_1, count, 256, true).unwrap();
 
         run_vms(&mut vm_0, &mut ctx_0, &mut vm_1, &mut ctx_1).await;
 
@@ -536,8 +538,8 @@ mod tests {
         let ((mut vm_0, vars_0), (mut vm_1, vars_1)) = create_vm(key, iv);
         let (mut leader, mut follower) = create_pair(vars_0, vars_1);
 
-        leader.alloc(&mut vm_0, count, 256).unwrap();
-        follower.alloc(&mut vm_1, count, 256).unwrap();
+        leader.alloc(&mut vm_0, count, 256, true).unwrap();
+        follower.alloc(&mut vm_1, count, 256, true).unwrap();
 
         run_vms(&mut vm_0, &mut ctx_0, &mut vm_1, &mut ctx_1).await;
 

@@ -32,12 +32,15 @@ impl InnerPrf {
         } = config;
 
         let prf = match network {
-            NetworkMode::Reduced => Self::Reduced(reduced::PrfFunction::alloc_master_secret(
-                vm,
-                outer_partial,
-                inner_partial,
-                ms_mode,
-            )?),
+            NetworkMode::Reduced | NetworkMode::PublicSchedule => {
+                Self::Reduced(reduced::PrfFunction::alloc_master_secret(
+                    vm,
+                    matches!(network, NetworkMode::PublicSchedule),
+                    outer_partial,
+                    inner_partial,
+                    ms_mode,
+                )?)
+            }
             NetworkMode::Normal => Self::Normal(normal::PrfFunction::alloc_master_secret(
                 vm,
                 outer_partial,
@@ -55,11 +58,14 @@ impl InnerPrf {
         inner_partial: Sha256,
     ) -> Result<Self, PrfError> {
         let prf = match network {
-            NetworkMode::Reduced => Self::Reduced(reduced::PrfFunction::alloc_key_expansion(
-                vm,
-                outer_partial,
-                inner_partial,
-            )?),
+            NetworkMode::Reduced | NetworkMode::PublicSchedule => {
+                Self::Reduced(reduced::PrfFunction::alloc_key_expansion(
+                    vm,
+                    matches!(network, NetworkMode::PublicSchedule),
+                    outer_partial,
+                    inner_partial,
+                )?)
+            }
             NetworkMode::Normal => Self::Normal(normal::PrfFunction::alloc_key_expansion(
                 vm,
                 outer_partial,
@@ -76,11 +82,14 @@ impl InnerPrf {
         inner_partial: Sha256,
     ) -> Result<Self, PrfError> {
         let prf = match network {
-            NetworkMode::Reduced => Self::Reduced(reduced::PrfFunction::alloc_client_finished(
-                vm,
-                outer_partial,
-                inner_partial,
-            )?),
+            NetworkMode::Reduced | NetworkMode::PublicSchedule => {
+                Self::Reduced(reduced::PrfFunction::alloc_client_finished(
+                    vm,
+                    matches!(network, NetworkMode::PublicSchedule),
+                    outer_partial,
+                    inner_partial,
+                )?)
+            }
             NetworkMode::Normal => Self::Normal(normal::PrfFunction::alloc_client_finished(
                 vm,
                 outer_partial,
@@ -97,11 +106,14 @@ impl InnerPrf {
         inner_partial: Sha256,
     ) -> Result<Self, PrfError> {
         let prf = match network {
-            NetworkMode::Reduced => Self::Reduced(reduced::PrfFunction::alloc_server_finished(
-                vm,
-                outer_partial,
-                inner_partial,
-            )?),
+            NetworkMode::Reduced | NetworkMode::PublicSchedule => {
+                Self::Reduced(reduced::PrfFunction::alloc_server_finished(
+                    vm,
+                    matches!(network, NetworkMode::PublicSchedule),
+                    outer_partial,
+                    inner_partial,
+                )?)
+            }
             NetworkMode::Normal => Self::Normal(normal::PrfFunction::alloc_server_finished(
                 vm,
                 outer_partial,

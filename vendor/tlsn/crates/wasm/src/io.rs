@@ -33,9 +33,10 @@ extern "C" {
 
     /// Writes bytes to the stream.
     ///
-    /// Returns a Promise that resolves when the write is complete.
+    /// A synchronous channel returns undefined. A Promise signals backpressure
+    /// and must settle before we send more bytes or finish a flush.
     #[wasm_bindgen(method, catch)]
-    pub fn write(this: &JsIo, data: &Uint8Array) -> Result<Promise, JsValue>;
+    pub fn write(this: &JsIo, data: &Uint8Array) -> Result<JsValue, JsValue>;
 
     /// Closes the stream.
     ///
@@ -52,6 +53,7 @@ struct AdapterState {
     eof: bool,
     /// Pending read future.
     pending_read: Option<JsFuture>,
+    pending_write: Option<JsFuture>,
     /// Waker for when data becomes available.
     read_waker: Option<Waker>,
     /// Whether the stream is closed.
@@ -84,6 +86,7 @@ impl JsIoAdapter {
                 read_buffer: VecDeque::new(),
                 eof: false,
                 pending_read: None,
+                pending_write: None,
                 read_waker: None,
                 closed: false,
                 error: None,
@@ -198,55 +201,48 @@ impl AsyncRead for JsIoAdapter {
 
 impl AsyncWrite for JsIoAdapter {
     fn poll_write(
-        self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
+        std::task::ready!(self.as_mut().poll_flush(cx))?;
         let this = self.get_mut();
-        let state = match this.lock_state() {
-            Ok(guard) => guard,
-            Err(e) => return Poll::Ready(Err(e)),
-        };
-
-        // Check for errors.
-        if let Some(ref err) = state.error {
-            return Poll::Ready(Err(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                err.clone(),
-            )));
-        }
-
+        let mut state = this.lock_state()?;
         if state.closed {
-            return Poll::Ready(Err(std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
-                "stream closed",
-            )));
+            return Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()));
         }
-
-        // Create Uint8Array from buffer.
+        // The JS channel has accepted this copy. Never submit it again, even if
+        // a subsequent write gets polled with a different buffer while draining.
         let array = Uint8Array::from(buf);
-
-        // Fire-and-forget write: common pattern for WASM IO.
-        // We don't wait for the Promise to resolve to avoid backpressure.
         match this.inner.write(&array) {
-            Ok(_promise) => {
-                // Return success immediately without waiting for Promise.
-                Poll::Ready(Ok(buf.len()))
-            }
-            Err(e) => {
-                let err_msg = format!("write error: {:?}", e);
-                tracing::error!("JsIo write failed: {}", err_msg);
-                Poll::Ready(Err(std::io::Error::new(std::io::ErrorKind::Other, err_msg)))
+            Ok(result) if result.is_undefined() => {}
+            Ok(result) => state.pending_write = Some(JsFuture::from(Promise::resolve(&result))),
+            Err(_) => {
+                state.closed = true;
+                return Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()));
             }
         }
+        Poll::Ready(Ok(buf.len()))
     }
 
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        // JS streams typically auto-flush.
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let mut state = self.lock_state()?;
+        if let Some(err) = &state.error {
+            return Poll::Ready(Err(std::io::Error::other(err.clone())));
+        }
+        if let Some(write) = state.pending_write.as_mut() {
+            let result = std::task::ready!(Pin::new(write).poll(cx));
+            state.pending_write = None;
+            if result.is_err() {
+                state.error = Some("channel write failed".into());
+                return Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()));
+            }
+        }
         Poll::Ready(Ok(()))
     }
 
-    fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        std::task::ready!(self.as_mut().poll_flush(cx))?;
         let this = self.get_mut();
         let mut state = match this.lock_state() {
             Ok(guard) => guard,
