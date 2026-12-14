@@ -289,9 +289,9 @@ for (const game of ["maimai", "chunithm"] as const) {
       }
       equal(entry.relays, 0);
       relay(t, entry, "lng-tgk-aime-gw.am-all.net");
-      for (let i = 1; i < 192; i++) relay(t, entry, host);
+      for (let i = 1; i < 1024; i++) relay(t, entry, host);
       throws(() => relay(t, entry, host), denied(429));
-      equal(entry.relays, 192);
+      equal(entry.relays, 1024);
       entry.state = "submitted";
       throws(() => relay(t, entry, host), denied(409));
     },

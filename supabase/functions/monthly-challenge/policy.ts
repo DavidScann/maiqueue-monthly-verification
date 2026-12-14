@@ -173,7 +173,9 @@ export function relay(t: Ticket, entry: Entry, host: string) {
           : "chunithm-net-eng.com"),
   );
   check(entry.state === "pending", 409);
-  check(entry.relays < 192, 429);
+  // Every page reload rescans SEGA through the relay, so a retry after a
+  // failed proof needs more than one scan's worth of connections.
+  check(entry.relays < 1024, 429);
   entry.relays++;
 }
 function verifiedPart(t: Ticket, part: Part, now: number): Part {
