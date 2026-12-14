@@ -111,6 +111,28 @@ impl Compute {
         Ok(ticket)
     }
 
+    /// Ask Edge to authorize one SEGA connection for this ticket. Edge checks
+    /// the signed ticket, the exact host and the per-ticket budget. Returns
+    /// the HTTP status so the browser can be told why a refusal happened.
+    pub async fn relay(&self, ticket: &str, host: &str) -> Result<u16> {
+        let response = self
+            .client
+            .post(format!("{}/relay", self.base))
+            .header("content-type", "application/json")
+            .body(serde_json::to_vec(&serde_json::json!({"ticket":ticket,"host":host}))?)
+            .send()
+            .await?;
+        let status = response.status().as_u16();
+        if status != 200 {
+            return Ok(status);
+        }
+        let body = response.bytes().await?;
+        ensure!(body.len() <= 1024, "invalid relay response");
+        let ready = serde_json::from_slice::<serde_json::Value>(&body)?
+            .get("ready").and_then(|v| v.as_bool()) == Some(true);
+        Ok(if ready { 200 } else { 403 })
+    }
+
     pub async fn submit(&self, part: &VerifiedPart) -> Result<()> {
         self.post("/part", part).await.map(|_| ())
     }
