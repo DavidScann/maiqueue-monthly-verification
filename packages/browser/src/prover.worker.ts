@@ -315,11 +315,11 @@ async function proveOne(
         progress({ role, phase: 'failed', reason });
         reject(Error('Verification interrupted'));
       }
-      // The verifier bounds an active proof to ten minutes. Allow time for
-      // its response, but never start a new proof after the ticket expires.
+      // The verifier bounds an active proof to thirty minutes and the ticket's
+      // expiry. Allow time for its response after a full-length proof.
       const remaining = expiresAt - Date.now();
-      proofTimer = setTimeout(() => fail(remaining <= 630_000 ? 'expired' : 'timeout'),
-        Math.max(0, Math.min(630_000, remaining)));
+      proofTimer = setTimeout(() => fail(remaining <= 1_830_000 ? 'expired' : 'timeout'),
+        Math.max(0, Math.min(1_830_000, remaining)));
       control.onmessage = (e) => {
         if (settled) return;
         try {
