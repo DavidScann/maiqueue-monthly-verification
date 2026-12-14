@@ -20,14 +20,14 @@ and a Supabase Edge Function.
 
 Your browser sends your login to SEGA over TLS. The relay forwards encrypted
 traffic and does not receive your password or session cookies in plaintext.
-The three proofs use a blinded commitment to the same Cookie header to link the
+The proofs use a blinded commitment to the same Cookie header to link the
 account, rating, and score.
 
 The verifier receives your Friend Code, current rating, and the approved song, chart, score and
 play time. Production keeps proof parts and delivery records in a private Supabase
-schema. A minute job removes them after the 30-minute ticket expires. maiqueue
+schema. A minute job removes them after the signed ticket expires. maiqueue
 uses a keyed HMAC of the Friend Code for the permanent account link. The browser
-keeps the game session in memory. The experimental app uses the platform's
+keeps the game session in memory and, when recovery is enabled, saves an encrypted checkpoint in this tab’s sessionStorage until the ticket expires or you clear it. The experimental app uses the platform's
 WebView cookie store.
 
 You still have to trust the page you load with what you type. You can inspect

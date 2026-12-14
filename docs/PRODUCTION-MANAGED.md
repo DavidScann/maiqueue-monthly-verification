@@ -11,9 +11,48 @@ As of December 13, 2026, the production entry point is `allnet-verify.saltcute.m
 | Render `maiqueue-mpc` | Verifies MPC-TLS proofs against the authentic game sites. Runs a single proof at a time on the free Singapore service. |
 | Supabase Postgres | Holds temporary verification state and delivery leases in `maiqueue_private`. The durable Saltqueue journal and account links have their own lifecycle. |
 
-The hosted Edge proof trials ran out of CPU during setup. A valid ticket triggers a background warm-up of the native service. The browser can sign in and select a play during wake-up. After approval, it waits for readiness before consuming a proof attempt. A cold service can take longer to start than the observed 10 seconds. A busy verifier can require a retry. Active native proofs get up to ten minutes, bounded by ticket expiry. Two minutes without proof traffic ends the attempt.
+The hosted Edge proof trials ran out of CPU during setup. A valid ticket triggers a background warm-up of the native service. The browser can sign in and select a play during wake-up. After approval, it waits for readiness before consuming a proof attempt. A cold service can take longer to start than the observed 10 seconds. A busy verifier can require a retry. Active native proofs get up to 30 minutes, bounded by ticket expiry. Five minutes without incoming proof traffic ends the attempt.
 
 The request budget registered by the browser is an upper bound for each proof. The verifier rejects a proof that exceeds it. A verified account, rating and record must share one blinded session binding. A fresh account proof admitted after partial progress may replace stale parts. Earlier admissions still count toward the five attempts per role. Retired IDs cannot replace a new attempt. Queued and completed results cannot restart. Saltqueue rechecks account ownership, eligibility, the challenge month and score improvement before accepting the callback.
+
+## Optional managed features
+
+Recovery works with either proof protocol. Edge advertises `resumeV1`. Only a
+matching signed ticket and blinded cookie digest can retrieve accepted roles
+while a verification is pending. After a reload the client reopens the play
+privately, asks for approval again and rechecks the binding. A changed session
+starts with a new account proof. A broken data connection costs the unfinished
+role. No cryptographic state is restored. A queued callback needs only polling.
+The five admissions per role and 192 relay connections apply across reloads.
+The optional one-hour ticket requires issuer support and keeps its original
+absolute expiry. See [the callback contract](INTEGRATION.md#verified-rating-eligibility-recipe-110).
+
+### Proxy-TLS needs independent protocol review
+
+Leave `PROXY_TLS` (gateway), `MAIQUEUE_PROXY_TLS` (Edge) and `TLSN_PROXY_TLS`
+(compute) unset by default. The gateway controls discovery. Independent
+enforcement happens at compute and on its signed Edge admission request.
+The browser requires a matching registration acknowledgement and Wasm export.
+Standalone challenges still require MPC. No external proxy route is needed.
+
+With Proxy-TLS the browser holds the TLS 1.2 master secret. Compute opens the
+TCP socket, observes encrypted traffic in both directions and checks the wire
+certificate chain and signed exchange for the authorized game. TLSN checks the
+Finished messages and received authentication tags, then verifies selective
+disclosures and the blinded commitment. The native request, session, host,
+chart, time, account and rating policies still apply. Sign-in stays outside
+these proofs. The proxy sees sizes, timing, handshake metadata and approved
+fields. It never needs the login, private cookie or full decrypted game page.
+
+Unlike MPC, this requires trustworthy observation of the server connection.
+The prover knows both traffic keys. A compromised route between compute and
+the origin could undermine authenticity even with a valid signed handshake.
+Pin a separately verified public IPv4 for each enabled game in
+`TLSN_MAIMAI_IPV4` and `TLSN_CHUNITHM_IPV4`. The selected pin must still match
+the game DNS answer. TCP uses that IP on port 443. A pin limits destination
+selection but cannot establish route integrity. Review routing, any shared
+origin infrastructure, and the vendored cryptography before enabling this
+mode. Keep MPC if this additional assumption is unacceptable.
 
 ## Deployment settings
 
@@ -27,7 +66,7 @@ The request budget registered by the browser is an upper bound for each proof. T
 For a new build, follow the repository build instructions first. For a saved release, use its frozen `packages/browser/dist` and launcher inputs. The following commands run from the release root with Node, Miniflare, Wrangler 4, Deno, Python 3.10+ and Python Brotli 1.2+ available. The staging script replaces only the generated `gateway/dist` directory. Use a disposable copy of the archive for this check.
 
 ```sh
-node gateway/build.mjs
+PREVIOUS_GATEWAY_DIST=/path/to/verified-prior-dist node gateway/build.mjs
 node --test gateway/worker.test.mjs
 deno test --no-config supabase/functions/monthly-challenge/policy_test.ts
 python3 gateway/check_release.py https://allnet-verify.saltcute.moe gateway/dist --offline --require-cfasync
