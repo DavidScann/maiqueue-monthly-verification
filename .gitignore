@@ -19,6 +19,7 @@ packages/browser/public/tlsn-wasm/
 .env
 .env.*
 !.env.example
+!.env.tunnel.example
 state/
 evidence/
 artifacts/

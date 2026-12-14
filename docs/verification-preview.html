@@ -372,9 +372,8 @@ section { animation: none !important; }
           </button>
         </form>
         <p class="subtle">
-          SEGA ID login only. For social login or an interactive sign-in
-          challenge, use the
-          <a id="companion">companion app</a>.
+          SEGA ID and password only for now. social login and interactive
+          sign-in challenges are not supported yet. no app installation is needed.
         </p>
       </section>
       <section id="approval" hidden>
@@ -404,18 +403,11 @@ section { animation: none !important; }
       <details class="privacy-note">
         <summary>what stays private?</summary>
         <p>
-          I don't receive your SEGA password or login cookies. When you sign in,
-          your browser connects to SEGA over encrypted TLS. Your browser sends
-          your verified score and Friend Code to my verifier, then maiqueue
-          keeps a hashed copy of the Friend Code so I can tell whose score is
-          whose. The verifier retains the approved result for recovery. You
-          still trust the page you load with what you type;
-          <a
-            href="https://github.com/DavidScann/maiqueue-monthly-verification/blob/main/docs/PRIVACY.md"
-            target="_blank"
-            rel="noopener noreferrer"
-            >you can inspect and build it yourself</a
-          >.
+          I don't get to see your SEGA login details. when you log in, you're
+          logging straight into SEGA. your browser sends your verified scores,
+          current rating and Friend Code to my servers, then maiqueue keeps a hashed copy of
+          the Friend Code so I can tell whose score is whose.
+          <a href="https://github.com/DavidScann/maiqueue-monthly-verification/blob/main/docs/PRIVACY.md" target="_blank" rel="noopener noreferrer">privacy and source code</a>.
         </p>
       </details>
       <footer>
@@ -446,22 +438,21 @@ function scan(){
     'play 3/4: reading details…',
     'play 3/4: record unavailable; skipped',
     'play 4/4: reading details…',
-    'play 4/4: OV3RCLOCK · MASTER · DX\n99.7376% · 8 Dec 2026, 23:34 JST — eligible',
+    'play 4/4: OV3RCLOCK · MASTER · DX\n99.7376% · DX 2,458 · 8 Dec 2026, 23:34 JST — eligible',
     'reopening the highest eligible play…',
   ])log(text);
   show('activity');
 }
 $('title').textContent='OV3RCLOCK';
-$('selected').textContent='OV3RCLOCK · MASTER · DX\n99.7376% · 8 Dec 2026, 23:34 JST';
+$('selected').textContent='OV3RCLOCK · MASTER · DX\n99.7376% · DX 2,458 · 8 Dec 2026, 23:34 JST';
 $('score').textContent='99.7376%';
 $('return').href='https://maiqueue.saltcute.moe/?challenge=return';
 $('done-return').href=$('return').href;
-$('companion').href='/companion';
 for(const input of document.querySelectorAll('input')){input.required=false;input.readOnly=true;}
 $('sega-id').placeholder='your SEGA ID';$('password').placeholder='••••••••••';
 $('credentials').onsubmit=event=>{event.preventDefault();scan();scanTimer=setTimeout(()=>show('approval'),1500);};
 $('choose-again').onclick=scan;
-$('prove').onclick=()=>{show('activity');$('activity-title').textContent='verifying your play';$('scan-log').replaceChildren();log('proving account identity…');log('proving selected score…');log('checking maiqueue acceptance…');scanTimer=setTimeout(()=>show('done'),1500);};
+$('prove').onclick=()=>{show('activity');$('activity-title').textContent='verifying your play';$('scan-log').replaceChildren();log('allow about 30–60 seconds, depending on your device and connection.');log('proving account identity…');log('proving selected score…');log('checking maiqueue acceptance…');scanTimer=setTimeout(()=>show('done'),1500);};
 $('cancel').onclick=()=>show('login');
 document.querySelectorAll('[data-preview]').forEach(button=>button.onclick=()=>button.dataset.preview==='activity'?scan():show(button.dataset.preview));
 show('login');

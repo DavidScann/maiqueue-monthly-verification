@@ -39,12 +39,20 @@ jobs:
       - name: Verifier policy and native binding tests
         run: |
           npm run test:verifier
+          cargo test --locked --manifest-path servers/Cargo.toml --test security_test
+          cargo test --locked --manifest-path servers/Cargo.toml --test compute_test
+          cargo test --locked --manifest-path servers/Cargo.toml --bin tlsn-verifier-server compute::tests
+          cargo test --locked --manifest-path vendor/tlsn/Cargo.toml -p tlsn-mpc-tls -p tlsn-hmac-sha256 --lib
           cargo test --locked --manifest-path servers/Cargo.toml --bin tlsn-verifier-server browser::tests
+          cargo test --locked --manifest-path servers/Cargo.toml --bin tlsn-verifier-server admission::tests
+          cargo test --locked --manifest-path servers/Cargo.toml --bin tlsn-verifier-server heartbeat_tests
           cargo test --locked --manifest-path packages/tlsn-mobile/Cargo.toml binding::tests
       - name: Repeat browser source builds
         env:
           CARGO_BUILD_JOBS: '4'
         run: bash scripts/reproduce-web.sh
+      - name: Check browser download size and integrity
+        run: node scripts/check-browser-size.mjs
       - name: Record source and artifact manifest
         run: |
           git rev-parse HEAD > artifacts/SOURCE_COMMIT

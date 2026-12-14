@@ -12,23 +12,70 @@
   TLS metadata. It forwards encrypted TLS records. Certificate verification
   happens inside the client WASM; the relay is not a TLS termination proxy.
 - **MPC verifier** sees authenticated public request bytes, response framing,
-  Friend Code, selected chart/difficulty/type/score/time, and a blinded SHA-256
+  Friend Code, current rating, selected chart/difficulty/type/score/time, and a blinded SHA-256
   equality commitment to the complete hidden Cookie header. Set-Cookie values
   remain hidden. Password submission uses ordinary private TLS, outside the
-  two account/score proof transcripts.
+  three account/rating/score proof transcripts.
 - **Callback consumer** receives a signed result containing the disclosed Friend
-  Code and score. The production Saltqueue service hashes the Friend Code before
-  saving the immutable account association. It rejects equal/lower scores.
+  Code and score. The production Saltqueue service applies a keyed HMAC to the Friend Code before
+  saving the immutable account association. Achievement percentage ranks first;
+  authenticated DX score breaks maimai ties. Results that improve neither are rejected.
 - **Native companion** uses a WebView and OS cookie storage for game sign-in.
   Native cookie retention is controlled by that WebView/platform; it is not the
   browser worker's memory-only session. Do not claim no device cookie persistence
   for the native app. Native login can load the game/provider's own resources.
 
-## What the verifier writes
+## Managed verification
 
-`TLSN_CHALLENGE_DIR` contains attempt/relay counters, accepted account/record parts,
+Cloudflare serves the browser and relays encrypted game traffic. The gateway
+also handles launch tickets, status responses and proof connections. Sign-in HTML
+uses `no-store, no-transform` and a same-origin script policy. Only versioned
+public assets are cached long term. Avoid logging ticket bodies, WebSocket
+messages, signed responses or the contents of game pages.
+
+The Render service verifies each MPC-TLS proof in memory. It sends the accepted
+fields and the blinded session binding to Supabase over an authenticated channel.
+It has a separate compute key. The application signing key stays with the
+issuer and the Supabase function in this flow. Render runs without a persistent
+challenge directory or transcript receipts.
+
+The Supabase Edge Function checks the launch ticket, proof reservations, shared
+binding and challenge policy. Private Postgres rows contain a session ID, ticket
+digest, expiry, relay counts, reservations, accepted proof parts and callback
+state. Parts can include the raw Friend Code, current rating and selected play.
+The signed callback also contains the ticket context. The database does not
+store the original bearer ticket, SEGA password, cookies or private blinder.
+Status responses omit the Friend Code. Callback errors retain only the allowed
+no-improvement reason.
+
+Delivery retries stop at the end of the 30-minute ticket. A scheduled job runs
+every minute to delete expired rows, including completed and abandoned attempts.
+If the scheduler is delayed, expired rows can remain until a successful run.
+This cleanup does not erase accepted scores, account links, infrastructure logs
+or backups. See the [managed deployment guide](PRODUCTION-MANAGED.md) for checks.
+
+### Parser diagnostics
+
+The managed browser reports a category when a field cannot be read. This can
+happen while checking recent plays, before the player approves an upload. The
+native verifier also reports failures when reading authenticated play fields.
+Reports use the current signed ticket for authorization. Browser reports include
+a sequence number. Native reports use the existing proof ID and compute signature.
+Replay markers expire with the verification row.
+
+The private diagnostics table holds hourly counts grouped by the challenge game,
+tier, chart type, processing stage, field, issue and a coarse page-format hint.
+The last report time is rounded to the minute. These counts exclude identifiers,
+tickets, page content, credentials, cookies, song names, scores, ratings, Friend
+Codes and play times. An hourly job removes buckets after 30 days. Scheduler
+delays and backup retention can extend that period. Reporting is best effort
+and never supplies evidence for a score or changes eligibility.
+
+## Standalone storage
+
+`TLSN_CHALLENGE_DIR` contains attempt/relay counters, accepted account/rating/record parts,
 blinded commitments, and authenticated callback envelopes. These include the
-raw Friend Code and selected score fields, plus a signed ticket/user context.
+raw Friend Code, current rating and selected score fields, plus a signed ticket/user context.
 They exclude plaintext passwords, plaintext cookies and the private blinder.
 Pending callbacks survive restarts. A 409 `score_not_improved` becomes a terminal
 rejection; arbitrary callback response bodies are not stored.
@@ -36,9 +83,10 @@ rejection; arbitrary callback response bodies are not stored.
 Optional `TLSN_RECEIPT_DIR` writes authenticated partial-transcript receipts.
 Leave it unset unless required for a private audit. File permissions are 0600,
 state-directory permissions 0700 on Unix. The container runs as UID 10001.
-Operators must restrict and back up state, choose a disclosed retention policy,
-and delete expired parts/backups as appropriate. There is no automatic retention
-period; restart does not erase the durable callback outbox.
+The challenge state directory has an automatic 72-hour retention window with
+hourly cleanup; restart preserves recent pending callbacks. Operators must
+separately restrict optional receipt files, logs and backups and define their
+retention policy. Automatic challenge cleanup does not delete those artifacts.
 
 ## What this does not establish
 
@@ -54,3 +102,12 @@ SEGA password and session cookies on your device and sends them only to SEGA/gam
 servers over TLS. Our relay/verifier receives ciphertext and the game fields you
 approve. You can inspect and build the client yourself.”** Do not replace this
 with an unconditional statement that the page operator can never see credentials.
+
+Rating eligibility also discloses the current player rating from the game home
+page. The verifier keeps it with the signed callback result; the queue checks it
+and stores only the monthly EXPERT qualification marker with an accepted EXPERT
+score, rather than publishing the rating on the leaderboard.
+
+The Saltqueue Worker derives the stored account identifier using HMAC-SHA256
+with domain separation and its private app secret. Rotating that secret requires
+an explicit account-link migration.
