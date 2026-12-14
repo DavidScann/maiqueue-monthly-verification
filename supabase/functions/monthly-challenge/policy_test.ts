@@ -15,6 +15,7 @@ import {
   type Entry,
   key,
   type Part,
+  progress,
   record,
   relay,
   type Role,
@@ -562,4 +563,36 @@ Deno.test("only a new account can restart a partial with no account yet", async 
   admit(entry, "account", retry.proofId);
   await record(t, entry, retry, signingKey, now);
   deepStrictEqual(entry.parts, { account: retry });
+});
+
+Deno.test("only the two fixed ticket windows are valid", async () => {
+  const { t } = fixture();
+  for (const lifetime of [1_800_000, 3_600_000]) {
+    t.expiresAt = t.issuedAt + lifetime;
+    await ticket(signed(t), signingKey, origin, t.expiresAt - 1);
+    await rejects(ticket(signed(t), signingKey, origin, t.expiresAt), denied());
+    t.expiresAt++;
+    await rejects(ticket(signed(t), signingKey, origin, now), denied());
+  }
+});
+Deno.test("resume reveals only accepted roles for the matching commitment and enforces old attempt counts", async () => {
+  const { entry, t, parts } = fixture();
+  for (const role of ["account", "rating"] as const) {
+    await record(t, entry, parts[role], signingKey, now);
+  }
+  for (let n = 5; n <= 8; n++) admit(entry, "record", id(n));
+  deepStrictEqual(progress(entry, parts.account.binding), {
+    completed: ["account", "rating"],
+    exhausted: ["record"],
+    delivering: false,
+  });
+  for (const binding of [undefined, "c".repeat(64)]) {
+    deepStrictEqual(progress(entry, binding).completed, []);
+  }
+  await record(t, entry, parts.record, signingKey, now);
+  deepStrictEqual(progress(entry), {
+    completed: roles,
+    exhausted: [],
+    delivering: true,
+  });
 });

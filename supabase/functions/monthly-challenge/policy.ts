@@ -124,7 +124,7 @@ export async function ticket(
       t.context.length > 0 && enc.encode(t.context).length <= 2048 &&
       Number.isSafeInteger(t.issuedAt) && Number.isSafeInteger(t.expiresAt) &&
       t.issuedAt <= now + 60000 && t.expiresAt > now &&
-      t.expiresAt - t.issuedAt === 1800000 &&
+      [1_800_000, 3_600_000].includes(t.expiresAt - t.issuedAt) &&
       t.callbackUrl ===
         origin + "/api/challenge/tlsn/callback/" + t.sessionId &&
       (t.expertContinuation === undefined ||
@@ -317,4 +317,23 @@ export function status(entry: Entry | undefined, returnUrl: string) {
     error: rejected ? entry.rejection : null,
     state: submitted ? "submitted" : rejected ? "rejected" : "pending",
   };
+}
+
+// An untrusted resume hint can only suppress work on the client. The signed
+// compute parts and their actual commitments remain authoritative in record().
+export function progress(entry?: Entry, binding?: string) {
+  const done = entry?.state === "queued";
+  const matches = entry?.parts.account && binding && hex64.test(binding) &&
+    entry.parts.account.binding === binding;
+  const completed = done
+    ? roles
+    : matches
+    ? roles.filter((role) => entry.parts[role]?.binding === binding)
+    : [];
+  const admissions = Object.values(entry?.admissions ?? {});
+  const exhausted = roles.filter((role) =>
+    !completed.includes(role) &&
+    admissions.filter((a) => admittedRole(a) === role).length >= 5
+  );
+  return { completed, exhausted, delivering: done };
 }

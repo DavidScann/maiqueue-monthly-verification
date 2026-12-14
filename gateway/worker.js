@@ -123,7 +123,15 @@ async function challenge(request, env, ctx, path) {
   try { body = await boundedJson(request, 10000); } catch { return reject(400); }
   if (!validTicket(body?.ticket)) return reject(403);
   if (path === '/diagnostic') return diagnostic(env, body);
-  const response = await policy(env, path === '/status' ? '/status' : '/ticket', { ticket: body.ticket });
+  const query = { ticket: body.ticket };
+  if (path === '/status' && body.resumeV1 === true) {
+    query.resumeV1 = true;
+    if (body.binding !== undefined) {
+      if (typeof body.binding !== 'string' || !/^[a-f0-9]{64}$/.test(body.binding)) return reject(400);
+      query.binding = body.binding;
+    }
+  }
+  const response = await policy(env, path === '/status' ? '/status' : '/ticket', query);
   if (response.status !== 200) {
     await response.body?.cancel();
     return reject([400, 401, 403, 409, 429].includes(response.status) ? response.status : 503);
@@ -132,6 +140,9 @@ async function challenge(request, env, ctx, path) {
   if (path === '/status') return Response.json(data);
   if (data?.managedCompute !== true || data.browserAvailable !== true || !data.challenge) return reject(503);
   if (path === '/ticket') {
+    // Proof ciphertext travels in /verifier. Only private browsing and MPC
+    // use /browser-relay. Never expose an arbitrary TCP proxy route.
+    data.proxyTlsV1 = data.proxyTlsV1 === true && env.PROXY_TLS === 'true';
     ctx.waitUntil(ready(env, 25000));
     return Response.json(data);
   }

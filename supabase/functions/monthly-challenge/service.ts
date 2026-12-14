@@ -7,6 +7,7 @@ import {
   type Entry,
   hash,
   key,
+  progress,
   record,
   relay,
   status,
@@ -207,6 +208,7 @@ export function handler(
   origin: string,
   keys = loadKeys,
   send = fetch,
+  proxyEnabled = false,
 ) {
   let cached: Awaited<ReturnType<typeof keys>> | undefined;
   return async (req: Request) => {
@@ -276,6 +278,8 @@ export function handler(
           challenge: t.challenge,
           expiresAt: t.expiresAt,
           expertContinuation: t.expertContinuation === true,
+          resumeV1: true,
+          proxyTlsV1: proxyEnabled,
           browserAvailable: true,
           managedCompute: true,
           returnUrl,
@@ -294,8 +298,18 @@ export function handler(
       if (path === "/status") {
         const [row] = await sql<
           Entry[]
-        >`select state,rejection,delivery from maiqueue_private.verifications where id=${id} and ticket_hash=${digest}`;
-        return reply(status(row, returnUrl));
+        >`select state,rejection,delivery,admissions,parts from maiqueue_private.verifications where id=${id} and ticket_hash=${digest}`;
+        const result = status(row, returnUrl);
+        if (data.resumeV1 === true && result.state === "pending") {
+          check(
+            data.binding === undefined ||
+              (typeof data.binding === "string" &&
+                /^[0-9a-f]{64}$/.test(data.binding)),
+            400,
+          );
+          return reply({ ...result, ...progress(row, data.binding) });
+        }
+        return reply(result);
       }
       const queued = await sql.begin(async (tx) => {
         if (path !== "/part") {
@@ -311,6 +325,10 @@ export function handler(
           relay(t, row, data.host);
           await tx`update maiqueue_private.verifications set relays=${row.relays} where id=${id}`;
         } else if (path === "/admit") {
+          check(
+            data.protocol === undefined ||
+              (proxyEnabled && data.protocol === "proxy-tls-v1"),
+          );
           admit(row, data.role, data.proofId);
           await tx`update maiqueue_private.verifications set admissions=${
             tx.json(row.admissions)
@@ -338,10 +356,11 @@ export function handler(
         else await delivery;
       }
       return reply(
-        path === "/relay"
-          ? { ready: true }
-          : path === "/admit"
-          ? { ticket: t }
+        path === "/relay" ? { ready: true } : path === "/admit"
+          ? {
+            ticket: t,
+            ...(data.protocol === "proxy-tls-v1" ? { proxyTlsV1: true } : {}),
+          }
           : { ok: true },
       );
     } catch (err) {

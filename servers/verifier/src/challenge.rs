@@ -252,7 +252,7 @@ pub fn verify_ticket(token: &str, secret: &str, origin: &str, now: u64) -> Resul
         || ticket.callback_url != callback
         || ticket.issued_at > now + 60000
         || ticket.expires_at <= now
-        || ticket.expires_at.checked_sub(ticket.issued_at) != Some(1800000)
+        || !matches!(ticket.expires_at.checked_sub(ticket.issued_at), Some(1_800_000 | 3_600_000))
         || !["maimai", "chunithm"].contains(&ticket.challenge.game.as_str())
         || !["MASTER", "EXPERT"].contains(&ticket.challenge.tier.as_str())
     {

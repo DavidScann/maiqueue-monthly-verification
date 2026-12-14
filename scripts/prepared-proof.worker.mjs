@@ -20,26 +20,29 @@ async function run() {
   const game = self.name;
   if (!['maimai', 'chunithm'].includes(game)) throw Error('Unknown game');
   const sessions = [];
+  // Proxy setup counts against the same shaped connection and proof clock.
+  const begin = () => fetch('/begin', { method: 'POST' }).then((r) => r.json());
+  const early = PROXY_FIXTURE ? await begin() : undefined;
   for (const role of roles) {
     const prover = new Prover({
-      mode: 'Mpc',
+      mode: PROXY_FIXTURE ? 'Proxy' : 'Mpc',
       server_name: 'test-server.io',
       root_certs: [ca],
       max_sent_data: game === 'chunithm' ? 512 : 384,
       max_recv_data: 65536,
-      network: 'CompactV2',
+      network: PROXY_FIXTURE ? 'Latency' : 'CompactV2',
       max_sent_records: 4,
       max_recv_records_online: 3,
       max_recv_data_online: 0,
       defer_decryption_from_start: true,
     });
     const io = await connect('/peer/' + role);
-    await prover.setup(io);
+    if (!PROXY_FIXTURE) await prover.setup(io);
     sessions.push({ role, prover, io });
-    report('prepared', { role, sent: io.sentBytes, memory: instance.memory.buffer.byteLength });
+    if (!PROXY_FIXTURE) report('prepared', { role, sent: io.sentBytes, memory: instance.memory.buffer.byteLength });
   }
   // The local harness issues a fresh session ID only after setup has finished.
-  const { session, cookie, paths } = await fetch('/begin', { method: 'POST' }).then((r) => r.json());
+  const { session, cookie, paths } = early ?? await begin();
   if (canonicalCookies(cookie, game) !== cookie) throw Error('Unexpected proof cookie');
   const blinder = crypto.getRandomValues(new Uint8Array(16));
   const bytes = (input) => new TextEncoder().encode(input);
@@ -48,7 +51,8 @@ async function run() {
   );
   const binding = Array.from(digest, (b) => b.toString(16).padStart(2, '0')).join('');
   for (const { role, prover, io } of sessions) {
-    const server = proofTlsRelay(await connect('/origin/' + role));
+    if (PROXY_FIXTURE) await prover.setup(io);
+    const server = PROXY_FIXTURE ? undefined : proofTlsRelay(await connect('/origin/' + role));
     const headers = {
       Host: 'test-server.io',
       Cookie: cookie,
@@ -62,7 +66,7 @@ async function run() {
       method: 'GET',
       headers: Object.fromEntries(Object.entries(headers).map(([k, v]) => [k, [...bytes(v)]])),
     });
-    await server.close();
+    await server?.close();
     if (response.status !== 200) throw Error('fixture failed');
     const { sent, recv } = prover.transcript();
     const page = proofResponse(Uint8Array.from(recv));

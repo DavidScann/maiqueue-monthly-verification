@@ -165,6 +165,46 @@ Deno.test({
       const issueWakeup = async () => {
         await sql`insert into maiqueue_private.wakeups values (encode(sha256(convert_to(${wakeup},'UTF8')),'hex'),now()+interval '5 minutes')`;
       };
+      await test.step("proxy needs signed admission and an explicit policy flag, resume cannot modify proofs", async () => {
+        const f = fixture(), base = { ticket: f.ticket };
+        const disabled = handler(sql, origin),
+          enabled = handler(sql, origin, undefined, fetch, true);
+        const proxy = { ...f.admissions.account, protocol: "proxy-tls-v1" };
+        equal((await post(disabled, "/ticket", base)).proxyTlsV1, false);
+        equal((await post(enabled, "/ticket", base)).proxyTlsV1, true);
+        await post(disabled, "/admit", proxy, 403);
+        await post(enabled, "/admit", proxy, 403, {
+          "x-compute-signature": "wrong",
+        });
+        await post(enabled, "/admit", { ...proxy, protocol: "unknown" }, 403);
+        equal((await post(enabled, "/admit", proxy)).proxyTlsV1, true);
+        await post(enabled, "/part", f.parts.account);
+        const before = await stored(sql, f.sessionId);
+        const resume = {
+          ...base,
+          resumeV1: true,
+          binding: f.parts.account.binding,
+        };
+        const result = await post(enabled, "/status", resume);
+        deepStrictEqual(result, {
+          state: "pending",
+          completed: ["account"],
+          exhausted: [],
+          delivering: false,
+          returnUrl: origin + "?challenge=return",
+          play: null,
+          error: null,
+        });
+        deepStrictEqual(
+          (await post(enabled, "/status", {
+            ...resume,
+            binding: "a".repeat(64),
+          })).completed,
+          [],
+        );
+        await post(enabled, "/status", { ...resume, binding: "invalid" }, 400);
+        deepStrictEqual(await stored(sql, f.sessionId), before);
+      });
       await test.step("browser diagnostic counts distinct candidates, deduplicates retries and keeps verification unchanged", async () => {
         const peer = await connection();
         try {

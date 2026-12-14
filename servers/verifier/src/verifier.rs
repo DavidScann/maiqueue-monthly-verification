@@ -59,6 +59,7 @@ pub async fn verifier<T: AsyncWrite + AsyncRead + Send + Unpin + 'static>(
     max_recv_data: usize,
     _proxy_socket_rx: Option<oneshot::Receiver<TungsteniteStream>>,
     managed: bool,
+    proxy: Option<crate::proxy::Target>,
 ) -> Result<(DnsName, PartialTranscript, Vec<TranscriptCommitment>), eyre::ErrReport> {
     info!(
         "Starting verification with maxSentData={}, maxRecvData={}",
@@ -102,6 +103,7 @@ pub async fn verifier<T: AsyncWrite + AsyncRead + Send + Unpin + 'static>(
             .map_err(|e| eyre!("Commitment failed: {}", e))?
         {
             VerifierCommitStart::Mpc(verifier) => {
+                if proxy.is_some() { return Err(eyre!("Expected Proxy-TLS")); }
                 let cfg = verifier.config();
                 if managed && !supported_managed_mpc(cfg) {
                     return Err(eyre!("Unsupported challenge MPC parameters"));
@@ -135,28 +137,39 @@ pub async fn verifier<T: AsyncWrite + AsyncRead + Send + Unpin + 'static>(
                     .map_err(|e| eyre!("Run failed: {}", e))?
             }
             VerifierCommitStart::Proxy(verifier) => {
-                if managed || std::env::var("TLSN_SHARED_SECRET").is_ok() {
-                    return Err(eyre!("Challenge sessions require MPC-TLS"));
-                }
-                let host = verifier.config().server_name().as_str().to_string();
-                info!("Accepting Proxy TLS commitment for server: {}", host);
+                let offered = verifier.config().server_name().as_str();
+                if let Some(target) = proxy.filter(|_| managed) {
+                    target.check(offered)?;
+                    // Finish the costly mobile setup before opening SEGA TCP.
+                    let accepted = verifier.accept().await?;
+                    let stream = target.connect().await?;
+                    let committed = accepted.run(stream.compat()).await?;
+                    target.verify(committed.tls_transcript(), max_sent_data, max_recv_data)?;
+                    committed
+                } else {
+                    if managed || std::env::var("TLSN_SHARED_SECRET").is_ok() {
+                        return Err(eyre!("Challenge sessions require MPC-TLS"));
+                    }
+                    let host = verifier.config().server_name().as_str().to_string();
+                    info!("Accepting Proxy TLS commitment for server: {}", host);
 
-                let server_addr = format!("{}:443", host);
-                let server_stream =
-                    tokio::net::TcpStream::connect(&server_addr)
+                    let server_addr = format!("{}:443", host);
+                    let server_stream =
+                        tokio::net::TcpStream::connect(&server_addr)
+                            .await
+                            .map_err(|e| {
+                                eyre!("Failed to connect to target server {}: {}", server_addr, e)
+                            })?;
+                    info!("Connected to target server {}", server_addr);
+
+                    verifier
+                        .accept()
                         .await
-                        .map_err(|e| {
-                            eyre!("Failed to connect to target server {}: {}", server_addr, e)
-                        })?;
-                info!("Connected to target server {}", server_addr);
-
-                verifier
-                    .accept()
-                    .await
-                    .map_err(|e| eyre!("Accept failed: {}", e))?
-                    .run(server_stream.compat())
-                    .await
-                    .map_err(|e| eyre!("Run failed: {}", e))?
+                        .map_err(|e| eyre!("Accept failed: {}", e))?
+                        .run(server_stream.compat())
+                        .await
+                        .map_err(|e| eyre!("Run failed: {}", e))?
+                }
             }
         };
 

@@ -14,6 +14,7 @@ import { build } from 'esbuild';
 import { chromium } from 'playwright';
 import { WebSocketServer } from 'ws';
 
+const proxy = process.argv.includes('--proxy');
 const slow = process.argv.includes('--slow');
 const sizes = process.argv.includes('--sizes');
 const zstd = process.argv.includes('--zstd');
@@ -26,6 +27,7 @@ const wasm = 'packages/browser/public/tlsn-wasm/' + version + '/';
 const worker = await build({
   entryPoints: [resolve(import.meta.dirname, 'prepared-proof.worker.mjs')],
   bundle: true,
+  define: { PROXY_FIXTURE: JSON.stringify(proxy) },
   external: ['/tlsn_wasm.js'],
   format: 'esm',
   write: false,
@@ -59,7 +61,7 @@ const buildLog = execFileSync(
   'cargo',
   [
     'test',
-    '--locked',
+    '--locked', '--release',
     '--offline',
     '--no-run',
     '--manifest-path',
@@ -160,7 +162,7 @@ async function startPeer(role, i) {
     ['tests::mpc_upload::browser::browser_peer', '--ignored', '--exact', '--nocapture'],
     {
       cwd: root,
-      env: { ...process.env, TLSN_FIXTURE_ROLE: String(i), TLSN_FIXTURE_GAME: game },
+      env: { ...process.env, TLSN_FIXTURE_ROLE: String(i), TLSN_FIXTURE_GAME: game, TLSN_FIXTURE_PROXY: proxy ? "1" : undefined },
       stdio: ['ignore', 'pipe', 'inherit'],
     },
   );
@@ -181,7 +183,7 @@ async function startPeer(role, i) {
     });
   });
   peers[role] = await ready.promise;
-  for (const side of ['peer', 'origin']) routes.set('/' + side + '/' + role, peers[role][side]);
+  for (const side of (proxy ? ['peer'] : ['peer', 'origin'])) routes.set('/' + side + '/' + role, peers[role][side]);
 }
 
 // A shared rate per direction plus propagation latency. Gaps block both
@@ -206,7 +208,7 @@ function forward(direction, data, before, deliver) {
     return Promise.resolve();
   }
   let at = Math.max(performance.now(), available[direction]);
-  let end = at + (8000 * data.length) / 50000;
+  let end = at + (8000 * data.length) / (proxy && direction === 'down' ? 500000 : 50000);
   for (const [a, b] of gaps) {
     const left = started + a * 1000,
       right = started + b * 1000;
@@ -235,7 +237,7 @@ const http = createServer(async (req, res) => {
         }
         assert.equal(total, bytes.setup.up);
       }
-      report({ event: 'begin', game, slow, version, setup: bytes.setup });
+      report({ event: 'begin', game, slow, proxy, version, setup: bytes.setup });
       res.end(
         JSON.stringify({
           session,
