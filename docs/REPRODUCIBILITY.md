@@ -392,3 +392,138 @@ relay request, then 5,030 more on reload. The largest compressed retry grew
 by 13,530 bytes. Two independent rebuilds matched the local package byte for
 byte. Both games also passed full synthetic browser proofs on fast loopback
 with the final package.
+
+## CompactV3 measurements on December 15, 2026
+
+These are synthetic experiments at commit `117ec3e`. The browser and the
+native test peer must agree on the experimental circuits and check batch
+size. The managed verifier rejects CompactV3. See the
+[protocol review notes](../vendor/TLSN-PATCHES.md) before considering any
+rollout. No game accounts, production tickets or live callbacks are needed.
+
+### Reproduce the experiments
+
+Use the pinned toolchains and the dependencies from the build steps above.
+The native benchmark below runs 20 full proofs and two setup probes per
+iteration. Choose available CPUs on Linux. The browser runs need a locally
+installed Chromium and the Playwright and ws packages used by the fixture.
+
+```sh
+export CARGO_PROFILE_TEST_OPT_LEVEL=2 CARGO_PROFILE_TEST_DEBUG=0
+cargo test --offline --locked --manifest-path vendor/tlsn/Cargo.toml \
+  -p tlsn-mpc-tls -p tlsn-hmac-sha256 -p tlsn-cipher --features experimental-mpc-v3 --lib
+for run in 1 2 3
+do
+  taskset --cpu-list 2-6 cargo test --offline --locked --manifest-path servers/Cargo.toml \
+    --bin tlsn-verifier-server -- --ignored compare_combined_chunithm compare_compact_v3 \
+    setup_only --nocapture --test-threads=1
+done
+node --test scripts/setup-stream-sizes.test.mjs
+EXPERIMENTAL_MPC_V3=1 bash scripts/reproduce-web.sh
+node scripts/check-browser-size.mjs
+export CHROMIUM_PATH=/usr/bin/chromium
+for game in '' --chunithm
+do
+  for profile in --original '' --v3
+  do
+    taskset --cpu-list 2,3 node scripts/test-prepared-proof.mjs --serial --sizes --zstd $game $profile
+  done
+done
+# Restore the default build and check its size and constructor guards.
+unset EXPERIMENTAL_MPC_V3
+bash scripts/reproduce-web.sh
+node scripts/check-browser-size.mjs
+```
+
+For the CPU test, use the 5% Chromium wrapper above with `--serial --v3`
+while the experimental package is built. The optional `--single-core`
+flag sets the fixture worker's reported concurrency and Rayon pool to one.
+It does not enforce a CPU time limit. With `--serial` the timer starts
+before setup and the browser holds one prover at a time. Omitting it keeps
+all three setups outside the timer as in the December 14 experiment.
+
+### Where the upload goes
+
+One serial Chromium run per game and profile, in bytes. Each row includes
+all three proofs and game relay traffic. All use the same short mobile GETs
+within each game. The original Latency profile uses a 512-byte allowance,
+default record counts and 32 online response bytes. Compact profiles use
+384 bytes for maimai and 512 for CHUNITHM with the 4/3 record counts.
+
+| Game | Profile | Setup upload | Later upload | Total upload | Total download |
+| --- | --- | ---: | ---: | ---: | ---: |
+| maimai | Original | 73,849,782 | 1,227,586 | 75,077,368 | 12,789,062 |
+| maimai | CompactV2 | 50,657,426 | 2,189,612 | 52,847,038 | 5,895,250 |
+| maimai | CompactV3 | 46,247,688 | 1,946,803 | 48,194,491 | 5,414,550 |
+| CHUNITHM | Original | 73,850,176 | 1,597,530 | 75,447,706 | 12,854,773 |
+| CHUNITHM | CompactV2 | 54,624,890 | 2,559,774 | 57,184,664 | 6,050,457 |
+| CHUNITHM | CompactV3 | 49,722,218 | 2,271,833 | 51,994,051 | 5,985,575 |
+
+For each role, the serial bridge samples setup until the game connection
+opens. A mux frame begun before the cutoff counts entirely toward setup.
+All 18 stream reports ended on complete frames. The byte totals are measured.
+The operation estimates below use the pinned circuits and stream sizes.
+
+- Original key derivation uses sixteen 725,700-byte streams per proof, or
+  34,833,600 bytes across three proofs. AES uses sixty 164,000-byte streams
+  plus two 41,000-byte key schedules per proof, or 29,766,000 bytes overall.
+  The remaining setup traffic includes GHASH, transfers and mux framing.
+- V3 key derivation uses twelve 520,700-byte streams and four key pads of
+  705,200, 709,300, 713,400 and 713,400 bytes per proof. Total 27,269,100 bytes.
+  AES uses 30 or 38 short blocks of 143,500 bytes, seven 164,000-byte blocks,
+  two 41,000-byte schedules and one 24,600-byte shared prefix per proof.
+  This accounts for 16,678,800 bytes in maimai and 20,122,800 in CHUNITHM.
+- Level 3 streaming Zstd reduced V3 proof traffic from 48,192,662 to
+  47,623,723 bytes for maimai and 51,991,661 to 51,366,646 for CHUNITHM.
+  This excludes the game relay and uses the offline round-trip check above.
+  The browser ships no Zstd encoder.
+
+### Combined native experiments
+
+The following medians cover three trials with a single local TLS session and
+three pipelined GETs. All 60 paired native proofs passed, including checks
+for server identity, hidden ranges and blinded cookie commitments. Download
+is shown separately because it can increase even as upload falls.
+
+| Game | Request budget | V2 upload | V3 setup | V3 upload | V3 download | Ideal V3 upload at 50 kbps |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| maimai | 704 | 21,186,413 | 18,311,782 | 19,194,714 | 1,772,969 | 51.2 min |
+| maimai | 624 exact | 20,015,341 | 17,263,910 | 18,146,838 | 1,765,451 | 48.4 min |
+| CHUNITHM | 1,280 | 27,511,911 | 23,523,914 | 24,731,922 | 1,877,163 | 66.0 min |
+| CHUNITHM | 1,185 exact | 26,340,321 | 22,476,700 | 23,686,804 | 2,348,077 | 63.2 min |
+
+CHUNITHM keeps its synthetic friend list in all requests. These totals
+exclude relay traffic. The exact cases have no request margin. All combined
+cases still rely on known fixture boundaries, require game support for
+pipelining and would need authenticated HTTP framing plus a different
+admission and callback contract. They cannot be selected by the app.
+
+A one-byte allowance with no game traffic produced median setup uploads of
+12,739,284 bytes for V2 and 11,761,992 for V3. Even this V3 probe exceeds the
+11,250,000 bytes available in a perfect 30-minute window at 50 kbps. The
+actual proof limit is 600 seconds, or at most 3,750,000 bytes per proof.
+With `--serial --slow --v3`, the earlier 32,768-gate build
+`01b7dd7962a323c6` stopped in maimai account setup on crossing that queued
+upload limit. This is an early failure based on byte count. The final
+padding optimization saved about 49 KB per proof after setup. It left
+account setup above 15 MB. No end-to-end 2G run passed with setup included.
+
+### Browser memory and startup
+
+With Chromium limited to 5% of one CPU and unrestricted loopback, three
+serial V3 proofs took 307.452 s for maimai and 311.649 s for CHUNITHM from
+fixture issuance. The largest Wasm linear memory samples were 148,307,968
+and 171,638,784 bytes. They exclude browser and OS memory. A quota on desktop
+Linux approximates CPU scarcity. No physical phone was tested. The default
+Android arm64 library was cross-compiled and its host binding tests passed.
+
+Both builds reproduced twice. The default build rejected V3 and passed
+both games' V2 browser proofs. Its cold-start test used the 5% browser
+quota, 50 kbps and 800 ms delay per response. The first login relay opened
+after 239.830 s with 1,318,506 bytes including injected failures. Reload
+added 5,030 bytes and 18.449 s. The separate unthrottled manual retry passed.
+
+| Wasm package | Parts | Brotli bytes | Gzip bytes | Largest compressed retry |
+| --- | ---: | ---: | ---: | ---: |
+| Default `207c44ea8cb404c5` | 12 | 1,267,645 | 1,450,659 | 128,252 |
+| Experimental `d9665397c533f580` | 12 | 1,271,620 | 1,458,984 | 126,823 |
