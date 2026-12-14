@@ -1,5 +1,39 @@
 # Reproducing and comparing builds
 
+## Managed low-data measurements
+
+Run after building the browser with Chromium, Playwright and ws available.
+The browser harness uses a local TLS peer, public fixture keys and synthetic
+pages. The native comparison uses 448-byte requests with a 512-byte allowance.
+
+```sh
+cargo test --locked --release --manifest-path servers/Cargo.toml --bin tlsn-verifier-server compare_setup_and_full_upload -- --ignored --nocapture
+node scripts/test-prepared-proof.mjs --proxy --slow
+node scripts/test-prepared-proof.mjs --proxy --slow --chunithm
+node scripts/test-prepared-proof.mjs --proxy --slow --combined
+```
+
+The Proxy-TLS browser runs include setup, a shared 50 kbps upload, 500 kbps
+download, 400 ms each way and pauses of 8, 12 and 10 seconds on open sockets.
+Counts exclude WebSocket framing, launcher assets, private scanning and callback
+delivery. The setup column in the browser script counts work done before the
+timer starts. All proxy preprocessing falls inside the timed online count.
+
+| Browser fixture | Uploaded bytes | Downloaded bytes | Elapsed |
+| --- | ---: | ---: | ---: |
+| maimai, three proofs | 1,748,261 | 5,142,436 | 432 s |
+| CHUNITHM, three proofs | 1,821,339 | 5,271,401 | 446 s |
+| maimai, two proofs | 1,179,880 | 3,546,746 | 303 s |
+
+The native run measured 75,326,007 bytes for original MPC, 57,059,159 for
+CompactV2 and 1,733,015 for Proxy-TLS. At 6,250 bytes/s the upload alone takes
+about 201, 152 and 4.6 minutes respectively. Network timing and message
+boundaries can change byte counts slightly. An original MPC comparison timed
+out once before the proxy trials. The full repeat passed. These synthetic
+measurements do not establish live account success or origin reachability.
+
+## Build procedure
+
 1. Check out an exact Git commit and inspect NOTICE.md and UPSTREAM.json.
 2. Use the pinned Node/npm/Rust/nightly/wasm-pack/Binaryen versions from README.
    Run `npm ci --ignore-scripts` and Cargo builds with `--locked`. WASM's script

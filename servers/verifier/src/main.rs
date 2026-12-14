@@ -2,6 +2,7 @@ mod admission;
 mod browser;
 mod challenge;
 mod compute;
+mod proxy;
 mod verifier;
 mod ws;
 
@@ -277,6 +278,7 @@ struct SessionConfig {
     max_sent_data: usize,
     // Never deserialized from the client. Only Edge can supply this ticket.
     admission: Option<challenge::Ticket>,
+    proxy: Option<proxy::Target>,
 }
 
 // Range with handler metadata
@@ -384,6 +386,10 @@ enum ServerMessage {
         compact_mpc_v1: Option<bool>,
         #[serde(rename = "compactMpcV2", skip_serializing_if = "Option::is_none")]
         compact_mpc_v2: Option<bool>,
+        #[serde(rename = "proxyTlsV1", skip_serializing_if = "Option::is_none")]
+        proxy_tls_v1: Option<bool>,
+        #[serde(rename = "statusAckV1", skip_serializing_if = "Option::is_none")]
+        status_ack_v1: Option<bool>,
     },
     /// Session completed with results
     SessionCompleted { results: Vec<HandlerResult> },
@@ -740,6 +746,19 @@ async fn handle_session_websocket(mut socket: TungsteniteStream, state: Arc<AppS
     // registration can take the active MPC slot, even after control disconnect.
     static ADMIT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
     let mut admitting = None;
+    let mut proxy = None;
+    let requested_proxy = match session_data.get("protocol").map(String::as_str) {
+        None => false,
+        Some("proxy-tls-v1") => true,
+        _ => {
+            send_error(&mut socket, "Unsupported proof protocol").await;
+            return;
+        }
+    };
+    if requested_proxy && (state.compute.is_none() || std::env::var("TLSN_PROXY_TLS").as_deref() != Ok("true")) {
+        send_error(&mut socket, "Proxy verification unavailable").await;
+        return;
+    }
     let admission = if let Some(edge) = &state.compute {
         let token = session_data.get("challengeTicket").map(String::as_str).unwrap_or_default();
         let role = session_data.get("role").map(String::as_str).unwrap_or_default();
@@ -753,8 +772,17 @@ async fn handle_session_websocket(mut socket: TungsteniteStream, state: Arc<AppS
             send_error(&mut socket, "Verifier busy; retry shortly").await;
             return;
         }
-        match edge.admit(token, role, &session_id).await {
-            Ok(ticket) => Some(ticket),
+        match edge.admit(token, role, &session_id, requested_proxy).await {
+            Ok(ticket) => {
+                if requested_proxy {
+                    let Ok(target) = proxy::Target::configured(&ticket.challenge.game) else {
+                        send_error(&mut socket, "Proxy verification unavailable").await;
+                        return;
+                    };
+                    proxy = Some(target);
+                }
+                Some(ticket)
+            },
             Err(_) => {
                 send_error(&mut socket, "Challenge ticket rejected").await;
                 return;
@@ -804,6 +832,7 @@ async fn handle_session_websocket(mut socket: TungsteniteStream, state: Arc<AppS
         max_recv_data,
         max_sent_data,
         admission,
+        proxy,
     };
 
     // Store session data (so prover can connect)
@@ -826,7 +855,9 @@ async fn handle_session_websocket(mut socket: TungsteniteStream, state: Arc<AppS
     // Publish the session only after the data socket can attach.
     // The upper bound includes legacy request headers. The negotiated GET
     // still has to fit 384 or 512 bytes for compact preprocessing.
-    let compact = (expires.is_some() && matches!(max_sent_data, 512 | 768)).then_some(true);
+    let status_ack = state.compute.is_some()
+        && session_data.get("statusAckV1").map(String::as_str) == Some("true");
+    let compact = (proxy.is_none() && expires.is_some() && matches!(max_sent_data, 512 | 768)).then_some(true);
     if !send_server_message(
         &mut socket,
         &ServerMessage::SessionRegistered {
@@ -835,6 +866,8 @@ async fn handle_session_websocket(mut socket: TungsteniteStream, state: Arc<AppS
             // connection so a browser never has to probe by failing a proof.
             compact_mpc_v1: compact,
             compact_mpc_v2: compact,
+            proxy_tls_v1: proxy.map(|_| true),
+            status_ack_v1: status_ack.then_some(true),
         },
     )
     .await
@@ -865,6 +898,16 @@ async fn handle_session_websocket(mut socket: TungsteniteStream, state: Arc<AppS
         "[{}] Verifier task spawned, waiting for prover connection and reveal config",
         session_id
     );
+
+    if status_ack {
+        // Managed mode has no caller-selected handlers, receipts or webhook.
+        // The TLSN stream authenticates all actual disclosures and commitments.
+        // Empty handler metadata grants no authority to the client. Keep all
+        // request, binding, game and field checks in run_verifier_task.
+        let _ = reveal_config_tx.send(RevealConfig { sent: vec![], recv: vec![] });
+        let _ = timeout(Duration::from_secs(2), socket.close(None)).await;
+        return;
+    }
 
     // The proof can fail before reveal_config. Report that failure immediately
     // instead of leaving the phone waiting on the otherwise idle control socket.
@@ -1316,6 +1359,7 @@ async fn run_verifier_task(
             config.max_recv_data,
             proxy_socket_rx,
             state.compute.is_some(),
+            config.proxy,
         ),
     ).await;
 
@@ -1417,7 +1461,8 @@ async fn run_verifier_task(
                     } else if role == "rating" {
                         (None, Some(challenge::player_rating(&transcript, &ticket)?), None)
                     } else {
-                        (None, None, Some(challenge::parse_play(&transcript, &ticket)?))
+                        let (rating, play) = challenge::record_fields(&transcript, &ticket)?;
+                        (None, rating, Some(play))
                     };
                     let part = challenge::VerifiedPart {
                         ticket: token.clone(),

@@ -172,3 +172,33 @@ async fn signs_only_closed_categories_and_identifiers_even_if_edge_rejects() {
     }
     server.abort();
 }
+
+#[test]
+fn combined_detail_requires_an_authenticated_current_rating_and_matching_chart() {
+    let mut t = ticket("maimai");
+    t.record_rating_v1 = true;
+    t.challenge.tier = "EXPERT".into(); // The chart is still MASTER.
+    let block = r#"<div class="rating_block">15199</div>"#;
+    let detail = format!("{block}{MAI}");
+    let parse = |body: &str| challenge::record_fields(&response(body.as_bytes()), &t);
+    let (rating, play) = parse(&detail).unwrap();
+    assert_eq!(rating.as_deref(), Some("15199"));
+    assert_eq!(play.difficulty, "MASTER");
+    for bad in [
+        MAI.to_owned(),
+        format!("{block}{detail}"),
+        detail.replace("15199", "15200"),
+        detail.replace("rating_block", "peak_rating_block"),
+        detail.replace("master.png", "expert.png"),
+    ] {
+        assert!(parse(&bad).is_err());
+    }
+    t.expert_continuation = true;
+    assert!(
+        challenge::record_fields(&response(detail.replace("15199", "15200").as_bytes()), &t)
+            .is_ok()
+    );
+    let mut other = ticket("chunithm");
+    other.record_rating_v1 = true;
+    assert!(check_ticket(&other).is_err());
+}

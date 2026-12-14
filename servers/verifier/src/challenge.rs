@@ -217,6 +217,8 @@ pub struct Ticket {
     pub version: String,
     #[serde(default)]
     pub expert_continuation: bool,
+    #[serde(default)]
+    pub record_rating_v1: bool,
     pub session_id: String,
     pub context: String,
     pub issued_at: u64,
@@ -246,13 +248,14 @@ pub fn verify_ticket(token: &str, secret: &str, origin: &str, now: u64) -> Resul
     let ticket: Ticket = serde_json::from_str(payload)?;
     uuid::Uuid::parse_str(&ticket.session_id)?;
     let callback = format!("{origin}/api/challenge/tlsn/callback/{}", ticket.session_id);
-    if ticket.version != VERSION
+    if ticket.record_rating_v1 // Standalone callbacks require three proofs.
+        || ticket.version != VERSION
         || ticket.context.len() > 2048
         || ticket.context.is_empty()
         || ticket.callback_url != callback
         || ticket.issued_at > now + 60000
         || ticket.expires_at <= now
-        || ticket.expires_at.checked_sub(ticket.issued_at) != Some(1800000)
+        || !matches!(ticket.expires_at.checked_sub(ticket.issued_at), Some(1_800_000 | 3_600_000))
         || !["maimai", "chunithm"].contains(&ticket.challenge.game.as_str())
         || !["MASTER", "EXPERT"].contains(&ticket.challenge.tier.as_str())
     {
@@ -654,7 +657,7 @@ pub fn account_id(transcript: &PartialTranscript, game: &str) -> Result<String> 
         single(r#"Your Friend Code[^0-9\x00]{0,200}(\d{13})"#, &text)
     }
 }
-/// Parse only the authenticated current-player home block. Hidden bytes, duplicate
+/// Parse only the authenticated current-player rating block. Hidden bytes, duplicate
 /// blocks, malformed digits and peak/friend ratings cannot supply eligibility.
 pub fn player_rating(transcript: &PartialTranscript, ticket: &Ticket) -> Result<String> {
     let text = authenticated_text(transcript)?;
@@ -703,6 +706,17 @@ fn validate_rating(rating: &str, chart: &Chart, expert_continuation: bool) -> Re
     if chart.tier != "MASTER" && !(chart.tier == "EXPERT" && (below_expert_ceiling || expert_continuation)) { return Err(eyre!("rating does not qualify for EXPERT; MASTER is open to everyone")); }
     Ok(())
 }
+/// A signed managed maimai ticket can authorize two proof IDs. Both fields
+/// must come from the same authenticated play-detail response.
+pub fn record_fields(transcript: &PartialTranscript, ticket: &Ticket) -> Result<(Option<String>, Play)> {
+    let play = parse_play(transcript, ticket)?;
+    let rating = if ticket.record_rating_v1 {
+        if ticket.challenge.game != "maimai" { return Err(eyre!("unsupported combined record")); }
+        Some(player_rating(transcript, ticket)?)
+    } else { None };
+    Ok((rating, play))
+}
+
 pub fn parse_play(transcript: &PartialTranscript, ticket: &Ticket) -> Result<Play> {
     use RecordField::*;
     let text = authenticated_text(transcript).map_err(|error| {
@@ -1128,6 +1142,7 @@ mod policy_tests {
         Ticket {
             version: VERSION.into(),
             expert_continuation: false,
+            record_rating_v1: false,
             session_id: uuid::Uuid::new_v4().to_string(),
             context: "server-issued-context".into(),
             issued_at: now_ms() - 1000,

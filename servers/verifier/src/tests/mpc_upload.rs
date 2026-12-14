@@ -318,6 +318,7 @@ struct Transfer {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Profile {
     Original,
+    Proxy,
     Compact,
     Exact,
     Short,
@@ -375,7 +376,7 @@ async fn measure(roles: Range<usize>, profile: Profile, blinder: [u8; 16]) -> Tr
         cfg
     };
     let cfg = match profile {
-        Profile::Original => cfg,
+        Profile::Original | Profile::Proxy => cfg,
         Profile::Compact
         | Profile::Short
         | Profile::Bounded
@@ -422,29 +423,45 @@ async fn measure(roles: Range<usize>, profile: Profile, blinder: [u8; 16]) -> Tr
     let pd = tokio::spawn(tokio::task::unconstrained(pd));
     let vd = tokio::spawn(tokio::task::unconstrained(vd));
     let (client, server) = tokio::io::duplex(4096);
+    let proxy = profile == Profile::Proxy;
+    let (mut mpc_peer, proxy_peer) = if proxy {
+        (None, Some(client))
+    } else {
+        (Some(client), None)
+    };
     let prove = async {
-        let prover = tokio::time::timeout(Duration::from_secs(30), prover.commit(cfg))
-            .await
-            .expect("MPC setup stalled")
+        let tls = TlsClientConfig::builder()
+            .server_name(ServerName::Dns(DOMAIN.try_into().unwrap()))
+            .root_store(roots())
+            .build()
             .unwrap();
+        let (conn, run) = if proxy {
+            let config = tlsn::config::tls_commit::proxy::ProxyTlsConfig::builder()
+                .server_name(DOMAIN.try_into().unwrap())
+                .build()
+                .unwrap();
+            let (conn, driver) = prover.commit(config).await.unwrap().connect(tls).unwrap();
+            (conn, tokio::spawn(driver.into_future()))
+        } else {
+            let (conn, driver) = prover
+                .commit(cfg)
+                .await
+                .unwrap()
+                .connect(tls, mpc_peer.take().unwrap().compat())
+                .unwrap();
+            (conn, tokio::spawn(driver.into_future()))
+        };
         let setup = count.load(Ordering::Relaxed);
-        let (conn, driver) = prover
-            .connect(
-                TlsClientConfig::builder()
-                    .server_name(ServerName::Dns(DOMAIN.try_into().unwrap()))
-                    .root_store(roots())
-                    .build()
-                    .unwrap(),
-                client.compat(),
-            )
-            .unwrap();
         let mut conn = conn.compat();
-        let run = tokio::spawn(driver.into_future());
-        // Deferred decryption requires all GETs before the first response.
         conn.write_all(f.sent.as_bytes()).await.unwrap();
-        conn.shutdown().await.unwrap();
+        if !proxy {
+            conn.shutdown().await.unwrap();
+        }
         let mut page_data = vec![];
         conn.read_to_end(&mut page_data).await.unwrap();
+        if proxy {
+            conn.shutdown().await.unwrap();
+        }
         let mut prover = run.await.unwrap().unwrap();
         assert!(page_data == f.received.as_bytes());
         let tx = prover.transcript();
@@ -477,18 +494,28 @@ async fn measure(roles: Range<usize>, profile: Profile, blinder: [u8; 16]) -> Tr
     };
     let single = roles.len() == 1;
     let verify = tokio::spawn(async move {
-        let VerifierCommitStart::Mpc(v) = verifier.commit().await.unwrap() else {
-            panic!("MPC required")
+        let v = match verifier.commit().await.unwrap() {
+            VerifierCommitStart::Mpc(v) => {
+                assert!(!proxy);
+                assert_eq!(v.config().max_sent_data(), allowance);
+                assert_eq!(v.config().max_recv_data(), LIMIT);
+                assert_eq!(
+                    supported_managed_mpc(v.config()),
+                    single && !matches!(profile, Profile::Bounded | Profile::BoundedShort)
+                );
+                v.accept().await.unwrap().run().await.unwrap()
+            }
+            VerifierCommitStart::Proxy(v) => {
+                assert!(proxy && single);
+                assert_eq!(v.config().server_name().as_str(), DOMAIN);
+                v.accept()
+                    .await
+                    .unwrap()
+                    .run(proxy_peer.unwrap().compat())
+                    .await
+                    .unwrap()
+            }
         };
-        assert_eq!(v.config().max_sent_data(), allowance);
-        assert_eq!(v.config().max_recv_data(), LIMIT);
-        // The experimental three-GET profile must stay out of managed admission.
-        // The GHASH-only comparator is a laboratory control.
-        assert_eq!(
-            supported_managed_mpc(v.config()),
-            single && !matches!(profile, Profile::Bounded | Profile::BoundedShort)
-        );
-        let v = v.accept().await.unwrap().run().await.unwrap();
         let (out, v) = v.verify().await.unwrap().accept().await.unwrap();
         v.close().await.unwrap();
         out
@@ -541,13 +568,14 @@ async fn measure(roles: Range<usize>, profile: Profile, blinder: [u8; 16]) -> Tr
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "runs 32 full MPC proofs against a local TLS fixture"]
+#[ignore = "compares MPC and Proxy proofs against a local TLS fixture"]
 async fn compare_setup_and_full_upload() {
     tokio::time::timeout(Duration::from_secs(300), async {
         use Profile::*;
         let mut sums = std::collections::HashMap::new();
         for profile in [
             Profile::Original,
+            Profile::Proxy,
             Profile::Compact,
             Profile::Short,
             Profile::Bounded,
@@ -608,6 +636,7 @@ async fn compare_setup_and_full_upload() {
             assert!(after.setup < before.setup && after.total < before.total);
             assert!(after.total + after.download < before.total + before.download);
         }
+        assert!(sums[&Proxy].total < sums[&V2].total);
         assert!(sums[&Compact].total < sums[&Original].total);
         assert!(sums[&Short].total < sums[&Compact].total);
         assert!(combined.total < sums[&Short].total);

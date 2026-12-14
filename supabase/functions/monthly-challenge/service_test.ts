@@ -35,7 +35,10 @@ async function connection() {
 function sign(key: string, data: string) {
   return createHmac("sha256", key).update(data).digest("hex");
 }
-function fixture(game: Ticket["challenge"]["game"] = "maimai") {
+function fixture(
+  game: Ticket["challenge"]["game"] = "maimai",
+  combined = false,
+) {
   const now = Date.now();
   const sessionId = crypto.randomUUID();
   const mai = game === "maimai";
@@ -52,6 +55,7 @@ function fixture(game: Ticket["challenge"]["game"] = "maimai") {
   const t: Ticket = {
     sessionId,
     context: "synthetic",
+    ...(combined ? { recordRatingV1: true } : {}),
     version: "1.1.0",
     issuedAt: now - 1000,
     expiresAt: now + 1799000,
@@ -165,6 +169,121 @@ Deno.test({
       const issueWakeup = async () => {
         await sql`insert into maiqueue_private.wakeups values (encode(sha256(convert_to(${wakeup},'UTF8')),'hex'),now()+interval '5 minutes')`;
       };
+      await test.step("the relay budget spans reloads and failure reporting stays separate from proof state", async () => {
+        const f = fixture(), service = handler(sql, origin);
+        const relay = { ticket: f.ticket, host: "maimaidx-eng.com" };
+        await post(service, "/relay", relay);
+        await sql`update maiqueue_private.verifications set relays=1023 where id=${f.sessionId}`;
+        await post(service, "/relay", relay);
+        await post(service, "/relay", relay, 429);
+        const before = await stored(sql, f.sessionId);
+        equal(before.relays, 1024);
+        const failure = {
+          ticket: f.ticket,
+          code: "R-LIMIT",
+          seq: 1,
+          step: "scan",
+          role: "",
+          phase: "",
+          elapsedMs: 1200,
+          relays: 0,
+          online: true,
+          net: "",
+          browser: "",
+          build: "",
+        };
+        await post(service, "/failure", failure);
+        await post(service, "/failure", failure);
+        await post(service, "/failure", { ...failure, page: "private" }, 400);
+        const rows =
+          await sql`select * from maiqueue_private.verification_failures where session_id=${f.sessionId}`;
+        equal(rows.length, 1);
+        equal(rows[0].code, "R-LIMIT");
+        ok(!JSON.stringify(rows).includes(f.ticket));
+        deepStrictEqual(await stored(sql, f.sessionId), before);
+      });
+      await test.step("proxy needs signed admission and an explicit policy flag, resume cannot modify proofs", async () => {
+        const f = fixture(), base = { ticket: f.ticket };
+        const disabled = handler(sql, origin),
+          enabled = handler(sql, origin, undefined, fetch, true);
+        const proxy = { ...f.admissions.account, protocol: "proxy-tls-v1" };
+        equal((await post(disabled, "/ticket", base)).proxyTlsV1, false);
+        equal((await post(enabled, "/ticket", base)).proxyTlsV1, true);
+        await post(disabled, "/admit", proxy, 403);
+        await post(enabled, "/admit", proxy, 403, {
+          "x-compute-signature": "wrong",
+        });
+        await post(enabled, "/admit", { ...proxy, protocol: "unknown" }, 403);
+        equal((await post(enabled, "/admit", proxy)).proxyTlsV1, true);
+        await post(enabled, "/part", f.parts.account);
+        const before = await stored(sql, f.sessionId);
+        const resume = {
+          ...base,
+          resumeV1: true,
+          binding: f.parts.account.binding,
+        };
+        const result = await post(enabled, "/status", resume);
+        deepStrictEqual(result, {
+          state: "pending",
+          completed: ["account"],
+          exhausted: [],
+          delivering: false,
+          returnUrl: origin + "?challenge=return",
+          play: null,
+          error: null,
+        });
+        deepStrictEqual(
+          (await post(enabled, "/status", {
+            ...resume,
+            binding: "a".repeat(64),
+          })).completed,
+          [],
+        );
+        await post(enabled, "/status", { ...resume, binding: "invalid" }, 400);
+        deepStrictEqual(await stored(sql, f.sessionId), before);
+      });
+      await test.step("combined maimai survives restart and sends two actual proof IDs exactly once", async () => {
+        const f = fixture("maimai", true);
+        const calls: Request[] = [];
+        const send: typeof fetch = (url, init) => {
+          calls.push(new Request(url, init));
+          return Promise.resolve(new Response());
+        };
+        const first = handler(sql, origin, undefined, send);
+        const base = { ticket: f.ticket };
+        equal((await post(first, "/ticket", base)).recordRatingV1, true);
+        await post(first, "/admit", f.admissions.rating, 403);
+        await post(first, "/admit", f.admissions.account);
+        await post(first, "/part", f.parts.account);
+        const next = handler(sql, origin, undefined, send);
+        deepStrictEqual(
+          (await post(next, "/status", {
+            ...base,
+            resumeV1: true,
+            binding: f.parts.account.binding,
+          })).completed,
+          ["account"],
+        );
+        await post(next, "/admit", f.admissions.record);
+        await post(next, "/part", f.parts.record, 403);
+        equal(calls.length, 0);
+        const record = { ...f.parts.record, rating: f.rating };
+        await post(next, "/part", record);
+        await post(next, "/part", record);
+        equal(calls.length, 1);
+        const { payload, signature } = await calls[0].json();
+        equal(signature, sign(appKey, "saltqueue:tlsn:result:v1\n" + payload));
+        const result = JSON.parse(payload);
+        deepStrictEqual(result.proofIds, [
+          f.parts.account.proofId,
+          record.proofId,
+        ]);
+        equal(result.play.rating, f.rating);
+        equal(result.recordRatingV1, true);
+        const row = await stored(sql, f.sessionId);
+        equal(row.state, "submitted");
+        ok(!JSON.stringify(row).includes(f.ticket));
+      });
       await test.step("browser diagnostic counts distinct candidates, deduplicates retries and keeps verification unchanged", async () => {
         const peer = await connection();
         try {

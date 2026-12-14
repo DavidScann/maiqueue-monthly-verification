@@ -32,6 +32,12 @@ pub fn supports_compact_mpc_v2() -> bool {
     true
 }
 
+/// The injected verifier stream also carries encrypted origin traffic.
+#[wasm_bindgen]
+pub fn supports_proxy_tls_v1() -> bool {
+    true
+}
+
 /// Initializes the module.
 #[wasm_bindgen]
 pub async fn initialize(

@@ -52,9 +52,12 @@ async function upstream(req) {
       headers: { 'X-Private': 'secret' },
     });
   }
+  if (req.url === edge + '/failure')
+    return new Response('private upstream data', { status: body.ticket === signedTicket ? 200 : 403 });
+  if (req.url === edge + '/relay' && body?.ticket === 'limited') return new Response(null, { status: 429 });
   if (body?.ticket !== ticket) return new Response(null, { status: 403 });
   if (req.url === edge + '/ticket')
-    return Response.json({ managedCompute: true, browserAvailable: true, challenge: { game: 'maimai' } });
+    return Response.json({ proxyTlsV1: true, managedCompute: true, browserAvailable: true, challenge: { game: 'maimai' } });
   if (req.url === edge + '/relay') return Response.json({ ready: body.host === 'maimaidx-eng.com' });
   if (req.url === edge + '/status') return Response.json({ state: 'pending' });
   return new Response(null, { status: 404 });
@@ -120,8 +123,9 @@ test('staging origin handles launch, WASM and browser files with isolation heade
 test('versioned browser assets negotiate compression and assemble into a valid module', async () => {
   const wasm = '/browser/tlsn-wasm/';
   const versions = (await readdir(join(dir, 'dist', wasm))).filter((v) => /^[a-f0-9]{16}$/.test(v));
-  assert.equal(versions.length, 1);
-  const base = wasm + versions[0] + '/';
+  const { version } = JSON.parse(await readFile(join(dir, '../packages/browser/.wasm-manifest.json'), 'utf8'));
+  assert.ok(versions.includes(version));
+  const base = wasm + version + '/';
   const loader = base + 'tlsn_wasm.js';
   const js = await (await fetchLocal(loader)).text();
   assert.match(js, /web_spawn_start_worker/);
@@ -179,7 +183,7 @@ test('ticket authorization precedes warm-up and protects status and readiness', 
   assert.equal((await post('ticket', { ticket: 'x'.repeat(10100) })).status, 400);
   const valid = await post('ticket', { ticket, unrelated: 'discard' }, credentials);
   assert.equal(valid.status, 200);
-  await valid.json();
+  assert.equal((await valid.json()).proxyTlsV1, false);
   for (let n = 0; n < 100 && requests.at(-1)?.url !== compute + '/health'; n++)
     await new Promise((resolve) => setTimeout(resolve, 10));
   assert.deepEqual(requests.at(-2).body, { ticket });
@@ -270,10 +274,11 @@ test('WebSocket upgrades require same origin and route-specific parameters', asy
   }
 });
 test('relay requires validated game and ticket, then passes binary traffic only', async () => {
-  for (const [host, token, ok] of [
-    ['evil.example', ticket, false],
-    ['chunithm-net-eng.com', ticket, false],
-    ['maimaidx-eng.com', 'bad', false],
+  for (const [host, token, ok, code] of [
+    ['evil.example', ticket, false, 'invalid'],
+    ['chunithm-net-eng.com', ticket, false, 'policy'],
+    ['maimaidx-eng.com', 'bad', false, 'expired'],
+    ['maimaidx-eng.com', 'limited', false, 'limit'],
     ['maimaidx-eng.com', ticket, true],
   ]) {
     const before = requests.length;
@@ -287,6 +292,7 @@ test('relay requires validated game and ticket, then passes binary traffic only'
     else assert.equal(requests.at(-1).url, edge + '/relay');
     if (!ok) {
       assert.ok(reply.error);
+      assert.equal(reply.code, code);
       ws.close();
       continue;
     }
@@ -320,4 +326,36 @@ test('relay enforces cumulative limits across multiple frames', async () => {
   ws.send(new Uint8Array(1));
   await closed;
   ws.close();
+});
+
+test('passes only the bounded resume hint to Edge and exposes no separate proxy', async () => {
+  const body = { ticket, resumeV1: true, binding: 'a'.repeat(64) };
+  assert.equal((await post('status', { ...body, unrelated: 'discard' })).status, 200);
+  assert.deepEqual(requests.at(-1).body, body);
+  assert.equal((await post('status', { ...body, binding: 'bad' })).status, 400);
+  assert.equal((await upgrade('/proxy')).status, 404);
+});
+
+const failureReport = {
+  ticket: signedTicket, seq: 1, code: 'R-LIMIT', step: 'scan', role: '', phase: '',
+  elapsedMs: 12345, relays: 192, online: true, net: '4g', browser: 'Safari 16.3 (iOS 16.3)', build: 'pxUqgme8',
+};
+test('failure reports forward only bounded codes and the ticket', async () => {
+  const before = requests.length;
+  for (const invalid of [
+    { seq: 0 }, { seq: 21 }, { code: 'r-limit' }, { code: '<html>' }, { step: 'private' },
+    { role: 'admin' }, { phase: 'Request' }, { elapsedMs: -1 }, { relays: 1.5 }, { online: 'yes' },
+    { net: '5g' }, { browser: 'x'.repeat(97) }, { browser: 'Cookie=a"b' }, { build: '../x' },
+    { page: '<html>' }, { code: undefined },
+  ]) assert.equal((await post('failure', { ...failureReport, ...invalid })).status, 400, JSON.stringify(invalid));
+  assert.equal((await post('failure', { ...failureReport, ticket: 'invalid' })).status, 403);
+  assert.equal(requests.length, before);
+  const result = await post('failure', failureReport, { Origin: origin, ...credentials });
+  assert.equal(result.status, 200);
+  assert.equal(await result.text(), '');
+  const forwarded = requests.at(-1);
+  assert.equal(forwarded.url, edge + '/failure');
+  assert.deepEqual(forwarded.body, failureReport);
+  for (const key of Object.keys(credentials)) assert.equal(forwarded.headers.has(key), false);
+  assert.equal((await post('failure', { ...failureReport, ticket: signedTicket.replace('synthetic', 'expired') })).status, 403);
 });

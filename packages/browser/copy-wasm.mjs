@@ -62,7 +62,8 @@ try {
   assert.equal(pkg.supports_compact_mpc_v2(), true);
   new pkg.Prover({ ...config, max_sent_data: 384, network: 'CompactV2', max_recv_data_online: 0,
     max_sent_records: 4, max_recv_records_online: 3, defer_decryption_from_start: true }).free();
-  assert.throws(() => new pkg.Prover({ ...config, mode: 'Proxy' }), /require MPC/);
+  assert.equal(pkg.supports_proxy_tls_v1(), true);
+  new pkg.Prover({ ...config, mode: 'Proxy' }).free();
   // Exercise the built URI parser without connecting to any external hosts.
   const empty = { read: async () => null, write() {}, close: async () => {} };
   const request = url => pkg.private_https_request(empty, { url, method: 'GET', headers: {} });

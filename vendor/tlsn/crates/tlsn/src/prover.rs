@@ -202,6 +202,7 @@ impl Prover<state::CommitAccepted<Mpc>> {
                 client_to_server,
                 server_to_client,
                 client_closed: false,
+                proxy_eof_pending: false,
                 server_closed: false,
             },
         };
@@ -272,6 +273,7 @@ impl Prover<state::CommitAccepted<Proxy>> {
                 client_to_server,
                 server_to_client,
                 client_closed: false,
+                proxy_eof_pending: true,
                 server_closed: false,
             },
         };
@@ -303,6 +305,19 @@ where
         }
 
         Self::io_from_tls_client(&mut state, cx)?;
+
+        // The proxy verifier joins both copy directions before finalizing.
+        // Once the origin has closed, drain the remaining ciphertext and
+        // signal EOF on this mux stream before waiting for the ZK peer.
+        if *state.server_closed && *state.proxy_eof_pending {
+            if state.tls_client.wants_write_tls()
+                || ready!(state.server_to_client.as_mut().poll_lock_read(cx)).remaining() != 0
+            {
+                return Poll::Pending;
+            }
+            ready!(state.server_socket.as_mut().poll_close(cx))?;
+            *state.proxy_eof_pending = false;
+        }
 
         if *state.server_closed && state.output.is_some() {
             ready!(state.client_io.poll_close(cx))?;
@@ -473,6 +488,8 @@ where
             .server_to_client
             .poll_read_to(cx, state.server_socket.as_mut())
         {
+            // A partial write into the proxy mux may be the last ready event.
+            Poll::Ready(Ok(n)) if n > 0 => cx.waker().wake_by_ref(),
             // do not attempt to write into closed sockets
             Poll::Ready(Err(err)) if matches!(err.kind(), std::io::ErrorKind::BrokenPipe) => {}
             Poll::Ready(Err(err)) if matches!(err.kind(), std::io::ErrorKind::ConnectionReset) => {}

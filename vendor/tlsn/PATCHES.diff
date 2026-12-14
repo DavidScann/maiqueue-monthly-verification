@@ -23,7 +23,8 @@
  name = "mpz-circuits"
  version = "0.1.0-alpha.6"
 -source = "git+https://github.com/privacy-ethereum/mpz?rev=v0.1.0-alpha.6#6ebfe619490c3155a589fc6a3be83b0976de19dc"
- dependencies = [
+-dependencies = [
++dependencies = [
 + "bincode",
 + "miniz_oxide",
   "mpz-circuits-core",
@@ -476,11 +477,14 @@
  
      pub(crate) fn alloc_key_expansion(
          vm: &mut dyn Vm<Binary>,
-+        use_schedule: bool,
-         outer_partial: Sha256,
-         inner_partial: Sha256,
-     ) -> Result<Self, PrfError> {
+-        outer_partial: Sha256,
+-        inner_partial: Sha256,
+-    ) -> Result<Self, PrfError> {
 -        Self::alloc(vm, Self::KEY_LABEL, outer_partial, inner_partial, 40)
++        use_schedule: bool,
++        outer_partial: Sha256,
++        inner_partial: Sha256,
++    ) -> Result<Self, PrfError> {
 +        Self::alloc(
 +            vm,
 +            use_schedule,
@@ -493,11 +497,14 @@
  
      pub(crate) fn alloc_client_finished(
          vm: &mut dyn Vm<Binary>,
-+        use_schedule: bool,
-         outer_partial: Sha256,
-         inner_partial: Sha256,
-     ) -> Result<Self, PrfError> {
+-        outer_partial: Sha256,
+-        inner_partial: Sha256,
+-    ) -> Result<Self, PrfError> {
 -        Self::alloc(vm, Self::CF_LABEL, outer_partial, inner_partial, 12)
++        use_schedule: bool,
++        outer_partial: Sha256,
++        inner_partial: Sha256,
++    ) -> Result<Self, PrfError> {
 +        Self::alloc(
 +            vm,
 +            use_schedule,
@@ -510,11 +517,14 @@
  
      pub(crate) fn alloc_server_finished(
          vm: &mut dyn Vm<Binary>,
-+        use_schedule: bool,
-         outer_partial: Sha256,
-         inner_partial: Sha256,
-     ) -> Result<Self, PrfError> {
+-        outer_partial: Sha256,
+-        inner_partial: Sha256,
+-    ) -> Result<Self, PrfError> {
 -        Self::alloc(vm, Self::SF_LABEL, outer_partial, inner_partial, 12)
++        use_schedule: bool,
++        outer_partial: Sha256,
++        inner_partial: Sha256,
++    ) -> Result<Self, PrfError> {
 +        Self::alloc(
 +            vm,
 +            use_schedule,
@@ -825,7 +835,7 @@
      transcript: &'a Transcript,
      server_identity: bool,
      reveal: Option<(RangeSet<usize>, RangeSet<usize>)>,
-@@ -64,6 +69,7 @@
+@@ -64,11 +69,18 @@
      /// Creates a new builder.
      pub fn new(transcript: &'a Transcript) -> Self {
          Self {
@@ -833,19 +843,17 @@
              transcript,
              server_identity: false,
              reveal: None,
-@@ -72,6 +78,12 @@
-     }
- 
-     /// Proves the server identity.
-+    pub fn hash_blinder(&mut self, blinder: crate::hash::Blinder) -> &mut Self {
-+        self.hash_blinder = Some(blinder);
-+        self
+             transcript_commit: None,
+         }
 +    }
 +
 +    /// Proves the server identity.
-     pub fn server_identity(&mut self) -> &mut Self {
-         self.server_identity = true;
-         self
++    pub fn hash_blinder(&mut self, blinder: crate::hash::Blinder) -> &mut Self {
++        self.hash_blinder = Some(blinder);
++        self
+     }
+ 
+     /// Proves the server identity.
 @@ -149,6 +161,7 @@
      /// Builds the configuration.
      pub fn build(self) -> Result<ProveConfig, ProveConfigError> {
@@ -890,19 +898,19 @@
  }
  
  impl Config {
-@@ -79,6 +81,12 @@
-         self
-     }
- 
-+    /// Expand only the public inputs of reduced-mode HMAC locally.
-+    pub fn public_schedule(&mut self) -> &mut Self {
-+        self.prf = Some(NetworkMode::PublicSchedule);
+@@ -76,6 +78,12 @@
+     /// Optimizes the protocol for low bandwidth networks.
+     pub fn low_bandwidth(&mut self) -> &mut Self {
+         self.prf = Some(NetworkMode::Reduced);
 +        self
 +    }
 +
-     /// Builds the configuration.
-     pub fn build(&self) -> Result<Config, ConfigBuilderError> {
-         let defer_decryption = self.defer_decryption.unwrap_or(true);
++    /// Expand only the public inputs of reduced-mode HMAC locally.
++    pub fn public_schedule(&mut self) -> &mut Self {
++        self.prf = Some(NetworkMode::PublicSchedule);
+         self
+     }
+ 
 @@ -112,6 +120,7 @@
          let prf = self.prf.unwrap_or(NetworkMode::Normal);
  
@@ -924,7 +932,20 @@
      Io(std::io::Error),
 --- a/crates/mpc-tls/src/follower.rs
 +++ b/crates/mpc-tls/src/follower.rs
-@@ -124,14 +124,7 @@
+@@ -30,7 +30,11 @@
+ use tracing::{debug, instrument};
+ 
+ // Maximum handshake time difference in seconds.
+-const MAX_TIME_DIFF: u64 = 5;
++// Maiqueue: phone clocks drift, and on slow mobile uplinks the prover's
++// StartHandshake timestamp can queue behind buffered setup data. Five seconds
++// rejected real players. The time only selects the certificate validity
++// instant, so five minutes of tolerance has no practical security cost.
++const MAX_TIME_DIFF: u64 = 300;
+ 
+ /// MPC-TLS follower.
+ #[derive(Debug)]
+@@ -124,14 +128,7 @@
              let cf_vd = vm.decode(cf_vd).map_err(MpcTlsError::alloc)?;
              let sf_vd = vm.decode(sf_vd).map_err(MpcTlsError::alloc)?;
  
@@ -1182,7 +1203,7 @@
          if i % 2 == 0 {
              // Even power, compute by squaring the square root power.
              let base = shares[i / 2 - 1];
-@@ -348,19 +360,50 @@
+@@ -348,17 +360,48 @@
      };
      use rand::{Rng, SeedableRng, rngs::StdRng};
  
@@ -1202,8 +1223,8 @@
 +        receiver.alloc(online_limit).unwrap();
  
          (sender, receiver)
-     }
- 
++    }
++
 +    #[tokio::test]
 +    async fn bounded_tables_match_reference_and_fail_closed() {
 +        assert_eq!(required_powers(usize::MAX), MAX_POWER);
@@ -1231,11 +1252,9 @@
 +            }
 +            assert!(a.compute(&vec![0; powers * 16 + 1]).is_err());
 +        }
-+    }
-+
+     }
+ 
      #[test]
-     fn test_compute_shares() {
-         let mut rng = StdRng::seed_from_u64(0);
 @@ -396,7 +439,7 @@
  
          let message: Vec<u8> = (0..16).map(|_| rng.random()).collect();
@@ -1367,6 +1386,65 @@
      }
  
      builder.build().unwrap()
+--- a/crates/tlsn/src/prover.rs
++++ b/crates/tlsn/src/prover.rs
+@@ -202,6 +202,7 @@
+                 client_to_server,
+                 server_to_client,
+                 client_closed: false,
++                proxy_eof_pending: false,
+                 server_closed: false,
+             },
+         };
+@@ -272,6 +273,7 @@
+                 client_to_server,
+                 server_to_client,
+                 client_closed: false,
++                proxy_eof_pending: true,
+                 server_closed: false,
+             },
+         };
+@@ -303,6 +305,19 @@
+         }
+ 
+         Self::io_from_tls_client(&mut state, cx)?;
++
++        // The proxy verifier joins both copy directions before finalizing.
++        // Once the origin has closed, drain the remaining ciphertext and
++        // signal EOF on this mux stream before waiting for the ZK peer.
++        if *state.server_closed && *state.proxy_eof_pending {
++            if state.tls_client.wants_write_tls()
++                || ready!(state.server_to_client.as_mut().poll_lock_read(cx)).remaining() != 0
++            {
++                return Poll::Pending;
++            }
++            ready!(state.server_socket.as_mut().poll_close(cx))?;
++            *state.proxy_eof_pending = false;
++        }
+ 
+         if *state.server_closed && state.output.is_some() {
+             ready!(state.client_io.poll_close(cx))?;
+@@ -473,6 +488,8 @@
+             .server_to_client
+             .poll_read_to(cx, state.server_socket.as_mut())
+         {
++            // A partial write into the proxy mux may be the last ready event.
++            Poll::Ready(Ok(n)) if n > 0 => cx.waker().wake_by_ref(),
+             // do not attempt to write into closed sockets
+             Poll::Ready(Err(err)) if matches!(err.kind(), std::io::ErrorKind::BrokenPipe) => {}
+             Poll::Ready(Err(err)) if matches!(err.kind(), std::io::ErrorKind::ConnectionReset) => {}
+--- a/crates/tlsn/src/prover/client/proxy/mod.rs
++++ b/crates/tlsn/src/prover/client/proxy/mod.rs
+@@ -216,6 +216,9 @@
+                         .with_msg("rustls error")
+                         .with_source(err)
+                 })?;
++                if self.server_closed && self.conn.is_handshaking() {
++                    return Poll::Ready(Err(TlsnError::io().with_msg("server closed during TLS handshake")));
++                }
+                 if !self.conn.is_handshaking() {
+                     let now = web_time::UNIX_EPOCH
+                         .elapsed()
 --- a/crates/tlsn/src/prover/prove.rs
 +++ b/crates/tlsn/src/prover/prove.rs
 @@ -87,6 +87,7 @@
@@ -1377,6 +1455,16 @@
              )
              .map_err(|e| {
                  Error::internal()
+--- a/crates/tlsn/src/prover/state.rs
++++ b/crates/tlsn/src/prover/state.rs
+@@ -46,6 +46,7 @@
+         #[pin]
+         pub(crate) server_to_client: DuplexStream,
+         pub(crate) client_closed: bool,
++        pub(crate) proxy_eof_pending: bool,
+         pub(crate) server_closed: bool
+     }
+ }
 --- a/crates/tlsn/src/session.rs
 +++ b/crates/tlsn/src/session.rs
 @@ -48,6 +48,9 @@
@@ -1407,6 +1495,17 @@
  
          vm.assign(blinder_ref, blinder.as_bytes().to_vec())?;
          vm.commit(blinder_ref)?;
+--- a/crates/tlsn/src/verifier.rs
++++ b/crates/tlsn/src/verifier.rs
+@@ -349,7 +349,7 @@
+ 
+         let conn_time = prover_reader
+             .first_read()
+-            .expect("connection time should have been set");
++            .ok_or_else(|| Error::io().with_msg("proxy closed before TLS handshake"))?;
+ 
+         let (mut ctx, mut vm, output, cf_vd_check, sf_vd_check) =
+             verifier.finalize(&sent_buf, &recv_buf, conn_time).await?;
 --- a/crates/wasm/Cargo.toml
 +++ b/crates/wasm/Cargo.toml
 @@ -15,11 +15,18 @@
@@ -1492,10 +1591,11 @@
 -                std::io::ErrorKind::BrokenPipe,
 -                "stream closed",
 -            )));
-+            return Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()));
-         }
+-        }
 -
 -        // Create Uint8Array from buffer.
++            return Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()));
++        }
 +        // The JS channel has accepted this copy. Never submit it again, even if
 +        // a subsequent write gets polled with a different buffer while draining.
          let array = Uint8Array::from(buf);
@@ -1511,18 +1611,22 @@
 -                let err_msg = format!("write error: {:?}", e);
 -                tracing::error!("JsIo write failed: {}", err_msg);
 -                Poll::Ready(Err(std::io::Error::new(std::io::ErrorKind::Other, err_msg)))
+-            }
+-        }
+-    }
+-
+-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+-        // JS streams typically auto-flush.
 +            Ok(result) if result.is_undefined() => {}
 +            Ok(result) => state.pending_write = Some(JsFuture::from(Promise::resolve(&result))),
 +            Err(_) => {
 +                state.closed = true;
 +                return Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()));
-             }
-         }
++            }
++        }
 +        Poll::Ready(Ok(buf.len()))
-     }
- 
--    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
--        // JS streams typically auto-flush.
++    }
++
 +    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
 +        let mut state = self.lock_state()?;
 +        if let Some(err) = &state.error {
@@ -1547,7 +1651,7 @@
              Ok(guard) => guard,
 --- a/crates/wasm/src/lib.rs
 +++ b/crates/wasm/src/lib.rs
-@@ -4,25 +4,44 @@
+@@ -4,17 +4,39 @@
  #![deny(unreachable_pub, unused_must_use, clippy::all)]
  #![allow(non_snake_case)]
  
@@ -1568,7 +1672,7 @@
  
  use wasm_bindgen::prelude::*;
  use wasm_bindgen_futures::JsFuture;
- 
++
 +// Preserve the two-argument initializer without compiling a logging subscriber.
 +#[cfg(feature = "browser-prover")]
 +pub type LoggingConfig = JsValue;
@@ -1579,9 +1683,15 @@
 +    true
 +}
 +
++/// The injected verifier stream also carries encrypted origin traffic.
++#[wasm_bindgen]
++pub fn supports_proxy_tls_v1() -> bool {
++    true
++}
+ 
  /// Initializes the module.
  #[wasm_bindgen]
- pub async fn initialize(
+@@ -22,7 +44,10 @@
      logging_config: Option<LoggingConfig>,
      thread_count: usize,
  ) -> Result<(), JsValue> {
@@ -1653,18 +1763,7 @@
 +}
 --- a/crates/wasm/src/prover/mod.rs
 +++ b/crates/wasm/src/prover/mod.rs
-@@ -105,7 +105,10 @@
-             (ProverMode::Mpc, None) => {
-                 return Err(JsError::new("server_io is required in MPC mode"));
-             }
-+            #[cfg(not(feature = "browser-prover"))]
-             (ProverMode::Proxy, None) => self.inner.send_request_proxy(core_request).await,
-+            #[cfg(feature = "browser-prover")]
-+            (ProverMode::Proxy, None) => return Err(JsError::new("Browser proofs require MPC")),
-             (ProverMode::Proxy, Some(_)) => {
-                 return Err(JsError::new("server_io must not be provided in proxy mode"));
-             }
-@@ -117,6 +120,15 @@
+@@ -117,6 +117,15 @@
          Ok(convert_http_response(core_response))
      }
  
@@ -1680,7 +1779,7 @@
      /// Returns the transcript of the TLS session.
      pub fn transcript(&self) -> Result<Transcript> {
          let core_transcript = self
-@@ -135,6 +147,7 @@
+@@ -135,6 +144,7 @@
      /// hash-committed range (`{ direction, ranges, algorithm, hash, blinder
      /// }`), in the same order as the input `Commit`. The `commitments`
      /// array is empty when no commit was supplied.
@@ -1688,7 +1787,7 @@
      pub async fn reveal(&mut self, reveal: Reveal, commit: Option<Commit>) -> Result<RevealOutput> {
          self.emit_progress("REVEAL", 0.7, "Proving and revealing data...");
  
-@@ -176,11 +189,16 @@
+@@ -176,6 +186,8 @@
          .network(match config.network {
              NetworkSetting::Bandwidth => CoreNetworkSetting::Bandwidth,
              NetworkSetting::Latency => CoreNetworkSetting::Latency,
@@ -1697,22 +1796,15 @@
          });
  
      builder = builder.mode(match config.mode {
-         crate::prover::config::ProverMode::Mpc => tlsn_sdk_core::ProverMode::Mpc,
-+        #[cfg(not(feature = "browser-prover"))]
-         crate::prover::config::ProverMode::Proxy => tlsn_sdk_core::ProverMode::Proxy,
-+        #[cfg(feature = "browser-prover")]
-+        crate::prover::config::ProverMode::Proxy => return Err(JsError::new("Browser proofs require MPC")),
-     });
- 
-     if let Some(value) = config.max_sent_records {
 --- a/crates/wasm/src/types.rs
 +++ b/crates/wasm/src/types.rs
 @@ -208,4 +208,8 @@
      Bandwidth,
      /// Prefers a latency-heavy protocol.
      Latency,
+-}
 +    /// Low bandwidth with bounded GHASH preprocessing on both peers.
 +    BoundedGhash,
 +    /// Bounded GHASH plus public SHA-256 message expansion in the reduced PRF.
 +    CompactV2,
- }
++}

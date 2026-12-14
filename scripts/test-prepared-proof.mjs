@@ -14,11 +14,15 @@ import { build } from 'esbuild';
 import { chromium } from 'playwright';
 import { WebSocketServer } from 'ws';
 
+const proxy = process.argv.includes('--proxy');
 const slow = process.argv.includes('--slow');
 const sizes = process.argv.includes('--sizes');
 const zstd = process.argv.includes('--zstd');
 const game = process.argv.includes('--chunithm') ? 'chunithm' : 'maimai';
-const roles = ['account', 'rating', 'record'];
+const combined = process.argv.includes('--combined');
+if (combined) assert.equal(game, 'maimai');
+const allRoles = ['account', 'rating', 'record'];
+const roles = allRoles.filter(role => !combined || role !== 'rating');
 const root = resolve(import.meta.dirname, '..');
 const read = (path) => readFileSync(resolve(root, path));
 const { version, parts } = JSON.parse(read('packages/browser/.wasm-manifest.json'));
@@ -26,6 +30,7 @@ const wasm = 'packages/browser/public/tlsn-wasm/' + version + '/';
 const worker = await build({
   entryPoints: [resolve(import.meta.dirname, 'prepared-proof.worker.mjs')],
   bundle: true,
+  define: { COMBINED_FIXTURE: JSON.stringify(combined), PROXY_FIXTURE: JSON.stringify(proxy) },
   external: ['/tlsn_wasm.js'],
   format: 'esm',
   write: false,
@@ -59,7 +64,7 @@ const buildLog = execFileSync(
   'cargo',
   [
     'test',
-    '--locked',
+    '--locked', '--release',
     '--offline',
     '--no-run',
     '--manifest-path',
@@ -154,13 +159,14 @@ async function compressionStats(parts) {
   assert.ok(zstdDecompressSync(compressed).equals(source));
   return { raw: source.length, writes: parts.length, whole: whole.length, flushed: compressed.length };
 }
-async function startPeer(role, i) {
+async function startPeer(role) {
+  const i = allRoles.indexOf(role);
   const child = spawn(
     binary,
     ['tests::mpc_upload::browser::browser_peer', '--ignored', '--exact', '--nocapture'],
     {
       cwd: root,
-      env: { ...process.env, TLSN_FIXTURE_ROLE: String(i), TLSN_FIXTURE_GAME: game },
+      env: { ...process.env, TLSN_FIXTURE_ROLE: String(i), TLSN_FIXTURE_GAME: game, TLSN_FIXTURE_PROXY: proxy ? "1" : undefined, TLSN_FIXTURE_COMBINED: combined ? "1" : undefined },
       stdio: ['ignore', 'pipe', 'inherit'],
     },
   );
@@ -181,7 +187,7 @@ async function startPeer(role, i) {
     });
   });
   peers[role] = await ready.promise;
-  for (const side of ['peer', 'origin']) routes.set('/' + side + '/' + role, peers[role][side]);
+  for (const side of (proxy ? ['peer'] : ['peer', 'origin'])) routes.set('/' + side + '/' + role, peers[role][side]);
 }
 
 // A shared rate per direction plus propagation latency. Gaps block both
@@ -206,7 +212,7 @@ function forward(direction, data, before, deliver) {
     return Promise.resolve();
   }
   let at = Math.max(performance.now(), available[direction]);
-  let end = at + (8000 * data.length) / 50000;
+  let end = at + (8000 * data.length) / (proxy && direction === 'down' ? 500000 : 50000);
   for (const [a, b] of gaps) {
     const left = started + a * 1000,
       right = started + b * 1000;
@@ -235,7 +241,7 @@ const http = createServer(async (req, res) => {
         }
         assert.equal(total, bytes.setup.up);
       }
-      report({ event: 'begin', game, slow, version, setup: bytes.setup });
+      report({ event: 'begin', game, slow, proxy, combined, version, setup: bytes.setup });
       res.end(
         JSON.stringify({
           session,
@@ -350,7 +356,7 @@ try {
       }),
     game,
   );
-  assert.equal(checked, 3);
+  assert.equal(checked, roles.length);
   const elapsedMs = Math.round(performance.now() - started);
   if (zstd) {
     assert.equal(samples.size, roles.length);

@@ -41,6 +41,11 @@ async function send(res, bytes, cut) {
 async function serve(req, res) {
   const url = new URL(req.url, 'http://127.0.0.1');
   if (latency) await delay(latency);
+  if (req.method === 'POST' && req.url === '/challenge/failure') {
+    req.resume();
+    res.writeHead(200, headers);
+    return res.end();
+  }
   if (req.method === 'POST' && req.url === '/challenge/ticket') {
     ticketChecks++;
     req.resume();

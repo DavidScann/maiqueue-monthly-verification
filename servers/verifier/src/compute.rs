@@ -17,6 +17,8 @@ pub struct Compute {
 #[derive(Deserialize)]
 struct Admission {
     ticket: Ticket,
+    #[serde(default, rename = "proxyTlsV1")]
+    proxy: bool,
 }
 
 impl Compute {
@@ -95,8 +97,17 @@ impl Compute {
         Ok(response)
     }
 
-    pub async fn admit(&self, ticket: &str, role: &str, proof_id: &str) -> Result<Ticket> {
-        let data = serde_json::json!({"ticket":ticket,"role":role,"proofId":proof_id});
+    pub async fn admit(
+        &self,
+        ticket: &str,
+        role: &str,
+        proof_id: &str,
+        proxy: bool,
+    ) -> Result<Ticket> {
+        let mut data = serde_json::json!({"ticket":ticket,"role":role,"proofId":proof_id});
+        if proxy {
+            data["protocol"] = "proxy-tls-v1".into();
+        }
         let mut response = self.post("/admit", &data).await?;
         let mut body = Vec::new();
         while let Some(chunk) = response.chunk().await? {
@@ -106,7 +117,12 @@ impl Compute {
             );
             body.extend_from_slice(&chunk);
         }
-        let Admission { ticket } = serde_json::from_slice(&body)?;
+        let reply: Admission = serde_json::from_slice(&body)?;
+        ensure!(
+            reply.proxy == proxy,
+            "Edge did not approve the requested protocol"
+        );
+        let ticket = reply.ticket;
         check_ticket(&ticket)?;
         Ok(ticket)
     }
@@ -139,9 +155,13 @@ impl Compute {
 pub fn check_ticket(ticket: &Ticket) -> Result<()> {
     let now = challenge::now_ms();
     if ticket.version != challenge::VERSION
+        || (ticket.record_rating_v1 && ticket.challenge.game != "maimai")
         || ticket.expires_at <= now
         || ticket.issued_at > now + 60_000
-        || ticket.expires_at.checked_sub(ticket.issued_at) != Some(1_800_000)
+        || !matches!(
+            ticket.expires_at.checked_sub(ticket.issued_at),
+            Some(1_800_000 | 3_600_000)
+        )
         || ticket.context.is_empty()
         || ticket.context.len() > 2048
         || uuid::Uuid::parse_str(&ticket.session_id).is_err()

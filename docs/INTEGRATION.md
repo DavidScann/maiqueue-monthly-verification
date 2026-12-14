@@ -6,7 +6,7 @@ DavidScann/saltqueue; the verifier/client build needs none of that checkout.
 `demo/protocol.mjs` is a minimal independent reference consumer and is not a
 production authenticated/durable queue backend.
 
-An authenticated server issues a 30-minute HMAC ticket binding its user, exact
+An authenticated server issues a 30-minute or 60-minute HMAC ticket binding its user, exact
 challenge, nonce/context, recipe version and exact callback URL:
 `<origin>/api/challenge/tlsn/callback/<session UUID>`.
 Ticket encoding is base64url(JSON) + `.` + hex HMAC-SHA256 of
@@ -15,11 +15,11 @@ Open `<verifier>/challenge#ticket=...`; fragments keep tickets out of ordinary
 request paths/referrers. Do not add ticket values to analytics or access logs.
 
 The client privately finds its highest eligible available recent play, then
-proves account, current rating, and record over MPC-TLS with the same complete Cookie header and
+proves account, current rating, and record using the same complete Cookie header and
 private per-ticket blinder. The server authenticates the exact hidden header
 position, all other request bytes, source certificate/host, response framing,
 Friend Code, exact chart, source date and score bounds. A caller cannot upload
-pre-accepted proof parts. Proxy proof mode is rejected in challenge mode.
+pre-accepted proof parts. Standalone challenges require MPC. Managed Proxy-TLS requires explicit authorization at compute and Edge.
 
 The result callback is `{payload: <JSON string>, signature: <hex HMAC>}` using
 `"saltqueue:tlsn:result:v1\n" + payload`. Authenticate before parsing/trusting it.
@@ -41,7 +41,7 @@ For a standalone verifier, configure the following settings.
 - `TLSN_BROWSER_ENABLED=true`, `TLSN_BROWSER_DIR=/app/browser` for browser use.
 - HTTPS/WSS reverse proxy with WebSocket upgrades, COOP/COEP/CSP intact and
   compressed static Wasm transfer. Allow each authenticated proof socket to
-  stay open for the ten-minute proof window plus time to deliver the result.
+  stay open for the 30-minute proof window plus time to deliver the result.
 - Private state retention and backup policy. No public directory listing or
   receipt download endpoint. Keep the signing secret out of images/build arguments.
 
@@ -51,12 +51,13 @@ connection lifetime and per-ticket relay connections. The scanner fetches at mos
 portals. Available-list selection is client-side convenience; source authenticity
 and improvement enforcement remain server-side.
 
-Authenticated proofs have a ten-minute deadline bounded by ticket expiry.
-Two minutes without incoming proof data ends the attempt. The separate control
+Authenticated proofs have a 30-minute deadline bounded by ticket expiry.
+Five minutes without incoming proof data ends the attempt. The legacy control
 socket gets a ping every 20 seconds during setup. These pings never reset the
 proof timer. The browser retries only explicit busy refusals before admission,
 waiting 2, 4, 8 and 16 seconds. An interrupted active MPC stream cannot resume.
-After all three confirmations the browser releases the proof worker and retries
+Managed peers that negotiate `statusAckV1` close the control socket after registration. They verify the actual TLSN disclosures on the proof socket and confirm each role through the ticket status endpoint. A fresh attempt starts at the first missing role for the same binding.
+After all required confirmations the browser releases the proof worker and retries
 only the result check if the network drops. See the [browser measurements](REPRODUCIBILITY.md#browser-size-and-recovery)
 for transfer sizes, test conditions and the remaining upload constraint.
 
@@ -86,13 +87,21 @@ size verification, signing, review and an App Store Connect experience.
 
 ## Verified rating eligibility (recipe 1.1.0)
 
-Each submission now requires three MPC-TLS proofs: stable Friend Code, current
+The default submission requires three proofs for stable Friend Code, current
 rating on the game’s own home page, and the selected score. All three must use
 the same complete Cookie commitment and signed ticket. maimai’s numeric
 `rating_block` and CHUNITHM’s `player_rating_num_block` digit image filenames
 are authenticated; peak rating, browser-supplied values, missing fields and
 ambiguous blocks are rejected. The signed result includes `play.rating` and
 three distinct `proofIds`. Recipe 1.0.0 results cannot submit to the new Worker.
+
+The managed two-proof variant requires a signed `recordRatingV1: true` on a
+maimai ticket. The callback echoes that flag with exactly two distinct IDs in
+account, record order. The record must authenticate both the current rating and
+play. Reject a separate rating part. Old tickets, standalone clients, CHUNITHM
+and the current Saltqueue consumer require three IDs. Enable issuance only when
+the consumer checks the stored opt-in and signed result together. Confirm that
+the detail block represents the signed-in player’s current rating before use.
 
 MASTER is open at every current rating, including after a version rating reset.
 EXPERT requires current rating below 15,200 (maimai) or 16.00 (CHUNITHM) for

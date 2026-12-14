@@ -11,19 +11,35 @@
 - **Ciphertext relay** can see client IP, destination host, timing, volume and
   TLS metadata. It forwards encrypted TLS records. Certificate verification
   happens inside the client WASM; the relay is not a TLS termination proxy.
-- **MPC verifier** sees authenticated public request bytes, response framing,
+- **Proof verifier** sees authenticated public request bytes, response framing,
   Friend Code, current rating, selected chart/difficulty/type/score/time, and a blinded SHA-256
   equality commitment to the complete hidden Cookie header. Set-Cookie values
   remain hidden. Password submission uses ordinary private TLS, outside the
-  three account/rating/score proof transcripts.
+  account, rating and score proofs.
 - **Callback consumer** receives a signed result containing the disclosed Friend
   Code and score. The production Saltqueue service applies a keyed HMAC to the Friend Code before
   saving the immutable account association. Achievement percentage ranks first;
   authenticated DX score breaks maimai ties. Results that improve neither are rejected.
 - **Native companion** uses a WebView and OS cookie storage for game sign-in.
-  Native cookie retention is controlled by that WebView/platform; it is not the
-  browser worker's memory-only session. Do not claim no device cookie persistence
+  The WebView and platform control native cookie retention. Do not claim no device cookie persistence
   for the native app. Native login can load the game/provider's own resources.
+
+## Same-tab recovery
+
+After approval, a managed browser with recovery enabled seals the cookie jar,
+selected detail URL, expiry, reauthentication count and random blinder with
+AES-GCM and a fresh IV. The key derives from the launch ticket in the URL
+fragment. The page stores one ciphertext and expiry in `sessionStorage`.
+Neither the password, form fields, ticket nor game HTML go in this checkpoint.
+It stays in memory if storage is blocked. No checkpoint is uploaded.
+
+The browser clears the checkpoint on completion, cancellation, a newer tab's
+sign-in claim or detected expiry. A suspended or closed page cannot run a
+cleanup timer. On return, expired checkpoints are discarded. Browsers can
+restore tabs or copy their initial storage when duplicating a tab. Anyone with
+both the ticket and the ciphertext could decrypt the jar. Treat the device,
+same-origin code, extensions and browser profile as trusted. Use the clear
+login button on a shared device.
 
 ## Managed verification
 
@@ -33,7 +49,7 @@ uses `no-store, no-transform` and a same-origin script policy. Only versioned
 public assets are cached long term. Avoid logging ticket bodies, WebSocket
 messages, signed responses or the contents of game pages.
 
-The Render service verifies each MPC-TLS proof in memory. It sends the accepted
+The Render service verifies each proof in memory. It sends the accepted
 fields and the blinded session binding to Supabase over an authenticated channel.
 It has a separate compute key. The application signing key stays with the
 issuer and the Supabase function in this flow. Render runs without a persistent
@@ -48,11 +64,22 @@ store the original bearer ticket, SEGA password, cookies or private blinder.
 Status responses omit the Friend Code. Callback errors retain only the allowed
 no-improvement reason.
 
-Delivery retries stop at the end of the 30-minute ticket. A scheduled job runs
+Delivery retries stop at the signed expiry (30 or 60 minutes). A scheduled job runs
 every minute to delete expired rows, including completed and abandoned attempts.
 If the scheduler is delayed, expired rows can remain until a successful run.
 This cleanup does not erase accepted scores, account links, infrastructure logs
 or backups. See the [managed deployment guide](PRODUCTION-MANAGED.md) for checks.
+
+### Failure reports
+
+Managed failure reports use the signed ticket for authorization. The private
+failure table stores session ID, game and bracket, a sequence number, time,
+error and step codes, elapsed time, relay count, browser family and version,
+network category, online status and build ID. The browser currently sends zero
+for the relay count. The copyable timeline stays local. No password, cookie,
+page body, ticket or raw exception is stored in the table. A scheduled job
+removes rows older than 30 days. A two-hour grace period for late failure
+reports does not extend relay, proof or callback authorization.
 
 ### Parser diagnostics
 
@@ -103,8 +130,8 @@ servers over TLS. Our relay/verifier receives ciphertext and the game fields you
 approve. You can inspect and build the client yourself.”** Do not replace this
 with an unconditional statement that the page operator can never see credentials.
 
-Rating eligibility also discloses the current player rating from the game home
-page. The verifier keeps it with the signed callback result; the queue checks it
+Rating eligibility discloses the current player rating from the game home
+page or, for explicitly authorized maimai tickets, from the play detail page. The verifier keeps it with the signed callback result; the queue checks it
 and stores only the monthly EXPERT qualification marker with an accepted EXPERT
 score, rather than publishing the rating on the leaderboard.
 

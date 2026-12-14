@@ -32,8 +32,14 @@ export function preflightRecord(html: string, game: Game) {
   collectFields({ html, framing: [], ranges: () => [] }, game, 'record');
 }
 
-export function proofFields(recv: Uint8Array | ProofResponse, game: Game, role: ProofRole) {
-  return collectFields(recv instanceof Uint8Array ? proofResponse(recv) : recv, game, role);
+export function proofFields(recv: Uint8Array | ProofResponse, game: Game, role: ProofRole, combined = false) {
+  const response = recv instanceof Uint8Array ? proofResponse(recv) : recv;
+  const selected = collectFields(response, game, role);
+  if (combined && role === 'record') {
+    if (game !== 'maimai') throw Error('Unsupported combined record');
+    selected.push(...collectFields(response, game, 'rating'));
+  }
+  return selected;
 }
 
 function collectFields(response: ProofResponse, game: Game, role: ProofRole) {

@@ -13,8 +13,10 @@ import {
   authenticate,
   Denied,
   type Entry,
+  failure,
   key,
   type Part,
+  progress,
   record,
   relay,
   type Role,
@@ -289,9 +291,9 @@ for (const game of ["maimai", "chunithm"] as const) {
       }
       equal(entry.relays, 0);
       relay(t, entry, "lng-tgk-aime-gw.am-all.net");
-      for (let i = 1; i < 192; i++) relay(t, entry, host);
+      for (let i = 1; i < 1024; i++) relay(t, entry, host);
       throws(() => relay(t, entry, host), denied(429));
-      equal(entry.relays, 192);
+      equal(entry.relays, 1024);
       entry.state = "submitted";
       throws(() => relay(t, entry, host), denied(409));
     },
@@ -562,4 +564,141 @@ Deno.test("only a new account can restart a partial with no account yet", async 
   admit(entry, "account", retry.proofId);
   await record(t, entry, retry, signingKey, now);
   deepStrictEqual(entry.parts, { account: retry });
+});
+
+Deno.test("only the two fixed ticket windows are valid", async () => {
+  const { t } = fixture();
+  for (const lifetime of [1_800_000, 3_600_000]) {
+    t.expiresAt = t.issuedAt + lifetime;
+    await ticket(signed(t), signingKey, origin, t.expiresAt - 1);
+    await rejects(ticket(signed(t), signingKey, origin, t.expiresAt), denied());
+    t.expiresAt++;
+    await rejects(ticket(signed(t), signingKey, origin, now), denied());
+  }
+});
+Deno.test("resume reveals only accepted roles for the matching commitment and enforces old attempt counts", async () => {
+  const { entry, t, parts } = fixture();
+  for (const role of ["account", "rating"] as const) {
+    await record(t, entry, parts[role], signingKey, now);
+  }
+  for (let n = 5; n <= 8; n++) admit(entry, "record", id(n));
+  deepStrictEqual(progress(entry, parts.account.binding), {
+    completed: ["account", "rating"],
+    exhausted: ["record"],
+    delivering: false,
+  });
+  for (const binding of [undefined, "c".repeat(64)]) {
+    deepStrictEqual(progress(entry, binding).completed, []);
+  }
+  await record(t, entry, parts.record, signingKey, now);
+  deepStrictEqual(progress(entry), {
+    completed: roles,
+    exhausted: [],
+    delivering: true,
+  });
+});
+
+Deno.test("only issuer-authorized maimai can use one authenticated rating and record proof", async () => {
+  const { t, entry, parts } = fixture("maimai", "EXPERT");
+  const combined = { ...t, recordRatingV1: true };
+  const detail = { ...parts.record, rating: parts.rating.rating };
+  await ticket(signed(combined), signingKey, origin, now);
+  for (
+    const bad of [{ ...fixture("chunithm").t, recordRatingV1: true }, {
+      ...t,
+      recordRatingV1: "true",
+    }]
+  ) {
+    await rejects(ticket(signed(bad), signingKey, origin, now), denied());
+  }
+  await rejects(record(t, entry, detail, signingKey, now), denied());
+  await record(combined, entry, parts.account, signingKey, now);
+  for (
+    const invalid of [parts.record, parts.rating, {
+      ...detail,
+      rating: "15200",
+    }, { ...detail, rating: "NaN" }]
+  ) {
+    await rejects(record(combined, entry, invalid, signingKey, now), denied());
+  }
+  await rejects(
+    record(
+      combined,
+      entry,
+      { ...detail, binding: "f".repeat(64) },
+      signingKey,
+      now,
+    ),
+    denied(409),
+  );
+  equal(entry.state, "pending");
+  await record(combined, entry, detail, signingKey, now);
+  equal(entry.state, "queued");
+  const result = JSON.parse(entry.delivery!.payload);
+  deepStrictEqual(result.proofIds, [
+    parts.account.proofId,
+    parts.record.proofId,
+  ]);
+  equal(result.play.rating, detail.rating);
+  equal(result.recordRatingV1, true);
+  deepStrictEqual(progress(entry, undefined, true).completed, [
+    "account",
+    "record",
+  ]);
+});
+
+Deno.test("failure reports accept bounded codes only, and expired tickets only with grace", async () => {
+  const { t } = fixture();
+  const token = signed(t);
+  const late = t.expiresAt + 60_000;
+  await rejects(ticket(token, signingKey, origin, late), denied());
+  deepStrictEqual(await ticket(token, signingKey, origin, late, 7_200_000), t);
+  await rejects(
+    ticket(token, signingKey, origin, t.expiresAt + 7_200_001, 7_200_000),
+    denied(),
+  );
+  const report = {
+    ticket: token,
+    seq: 1,
+    code: "P-RATING-REQUEST-CONNECTION",
+    step: "proof",
+    role: "rating",
+    phase: "request",
+    elapsedMs: 41_000,
+    relays: 14,
+    online: true,
+    net: "4g",
+    browser: "Chrome 126 (Android 14)",
+    build: "pxUqgme8",
+  };
+  const { ticket: _, ...stored } = report;
+  deepStrictEqual(failure(report), stored);
+  for (
+    const patch of [
+      { seq: 0 },
+      { seq: 21 },
+      { code: "p-rating" },
+      { code: "<script>" },
+      { step: "page" },
+      { role: "admin" },
+      { phase: "Request" },
+      { elapsedMs: -1 },
+      { elapsedMs: 7_200_001 },
+      { relays: 1.5 },
+      { online: "true" },
+      { net: "5g" },
+      { browser: "a".repeat(97) },
+      { browser: 'Cookie="x"' },
+      { build: "../x" },
+      { page: "<html>" },
+    ]
+  ) {
+    throws(
+      () => failure({ ...report, ...patch }),
+      denied(400),
+      JSON.stringify(patch),
+    );
+  }
+  const { build: _b, ...missing } = report;
+  throws(() => failure(missing), denied(400));
 });

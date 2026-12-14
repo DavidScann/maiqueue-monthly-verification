@@ -5,8 +5,10 @@ import {
   check,
   Denied,
   type Entry,
+  failure,
   hash,
   key,
+  progress,
   record,
   relay,
   status,
@@ -207,6 +209,7 @@ export function handler(
   origin: string,
   keys = loadKeys,
   send = fetch,
+  proxyEnabled = false,
 ) {
   let cached: Awaited<ReturnType<typeof keys>> | undefined;
   return async (req: Request) => {
@@ -225,6 +228,7 @@ export function handler(
             "/part",
             "/diagnostic",
             "/diagnostic-native",
+            "/failure",
             "/drain",
           ]
             .includes(path),
@@ -269,19 +273,38 @@ export function handler(
           req.headers.get("x-compute-signature") ?? "",
         );
       }
-      const t = await ticket(data.ticket, app, origin, now);
+      const t = await ticket(
+        data.ticket,
+        app,
+        origin,
+        now,
+        path === "/failure" ? 7200000 : 0,
+      );
       const returnUrl = origin + "?challenge=return";
       if (path === "/ticket") {
         return reply({
           challenge: t.challenge,
           expiresAt: t.expiresAt,
           expertContinuation: t.expertContinuation === true,
+          resumeV1: true,
+          ...(t.recordRatingV1 ? { recordRatingV1: true } : {}),
+          proxyTlsV1: proxyEnabled,
           browserAvailable: true,
           managedCompute: true,
           returnUrl,
         });
       }
       const digest = await hash(data.ticket), id = t.sessionId;
+      if (path === "/failure") {
+        const f = failure(data);
+        // A duplicate sequence number is a retry of the same report.
+        await sql`insert into maiqueue_private.verification_failures
+          (session_id,seq,game,tier,code,step,role,phase,elapsed_ms,relays,online,net,browser,build)
+          values (${id},${f.seq},${t.challenge.game},${t.challenge.tier},${f.code},${f.step},${f.role},
+            ${f.phase},${f.elapsedMs},${f.relays},${f.online},${f.net},${f.browser},${f.build})
+          on conflict (session_id,seq) do nothing`;
+        return reply({ ok: true });
+      }
       if (path === "/diagnostic" || path === "/diagnostic-native") {
         return await diagnostic(
           sql,
@@ -294,8 +317,21 @@ export function handler(
       if (path === "/status") {
         const [row] = await sql<
           Entry[]
-        >`select state,rejection,delivery from maiqueue_private.verifications where id=${id} and ticket_hash=${digest}`;
-        return reply(status(row, returnUrl));
+        >`select state,rejection,delivery,admissions,parts from maiqueue_private.verifications where id=${id} and ticket_hash=${digest}`;
+        const result = status(row, returnUrl);
+        if (data.resumeV1 === true && result.state === "pending") {
+          check(
+            data.binding === undefined ||
+              (typeof data.binding === "string" &&
+                /^[0-9a-f]{64}$/.test(data.binding)),
+            400,
+          );
+          return reply({
+            ...result,
+            ...progress(row, data.binding, t.recordRatingV1),
+          });
+        }
+        return reply(result);
       }
       const queued = await sql.begin(async (tx) => {
         if (path !== "/part") {
@@ -311,6 +347,11 @@ export function handler(
           relay(t, row, data.host);
           await tx`update maiqueue_private.verifications set relays=${row.relays} where id=${id}`;
         } else if (path === "/admit") {
+          check(
+            data.protocol === undefined ||
+              (proxyEnabled && data.protocol === "proxy-tls-v1"),
+          );
+          check(!t.recordRatingV1 || data.role !== "rating");
           admit(row, data.role, data.proofId);
           await tx`update maiqueue_private.verifications set admissions=${
             tx.json(row.admissions)
@@ -338,10 +379,11 @@ export function handler(
         else await delivery;
       }
       return reply(
-        path === "/relay"
-          ? { ready: true }
-          : path === "/admit"
-          ? { ticket: t }
+        path === "/relay" ? { ready: true } : path === "/admit"
+          ? {
+            ticket: t,
+            ...(data.protocol === "proxy-tls-v1" ? { proxyTlsV1: true } : {}),
+          }
           : { ok: true },
       );
     } catch (err) {

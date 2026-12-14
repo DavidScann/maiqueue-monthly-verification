@@ -6,6 +6,7 @@ const { api, terminate } = vi.hoisted(() => ({
   api: {
     init: vi.fn(),
     openLogin: vi.fn(),
+reopen: vi.fn(),
     submit: vi.fn(),
     records: vi.fn(),
     eligibility: vi.fn(),
@@ -16,6 +17,11 @@ const { api, terminate } = vi.hoisted(() => ({
   terminate: vi.fn(),
 }));
 vi.mock("comlink", () => ({ wrap: () => api, proxy: (fn: unknown) => fn }));
+const { sendFailure } = vi.hoisted(() => ({ sendFailure: vi.fn() }));
+vi.mock("./failure-report", async (original) => ({
+  ...(await original<typeof import("./failure-report")>()),
+  sendFailure,
+}));
 const challenge = {
   game: "maimai",
   song: "Test song",
@@ -266,7 +272,7 @@ describe("verification progress", () => {
       expect($("scan-log").childElementCount).toBe(entries);
       expect(terminate).not.toHaveBeenCalled();
     }
-    await vi.advanceTimersByTimeAsync(165_000);
+    await vi.advanceTimersByTimeAsync(330_000);
     expect(terminate).toHaveBeenCalledOnce();
     expect($("error").textContent).toContain("timed out");
   });
@@ -361,7 +367,7 @@ describe("verification progress", () => {
     api.prove.mockImplementationOnce(() => new Promise(() => {}));
     vi.useFakeTimers();
     $("prove").click();
-    await vi.advanceTimersByTimeAsync(165000);
+    await vi.advanceTimersByTimeAsync(330_000);
     expect($("error").textContent).toContain("timed out");
     expect(terminate).toHaveBeenCalled();
     expect($("activity-spinner").hidden).toBe(true);
@@ -448,5 +454,69 @@ describe("managed verifier startup", () => {
     $("prove").click();
     await vi.waitFor(() => expect($("error").textContent).toContain("expired"));
     expect(api.prove).not.toHaveBeenCalled();
+  });
+});
+
+it('reopens the approved play after interruption and rechecks delivery without reproving', async () => {
+  await signIn();
+  api.prove.mockRejectedValueOnce(Error('Connection closed'));
+  $("prove").click();
+  await vi.waitFor(() => expect($("resume").hidden).toBe(false));
+  api.init.mockResolvedValueOnce({challenge, managedCompute: true, resumeV1: true, restored: true,
+    recordRatingV1: true, proxyTlsV1: true, completed: ['account']});
+  api.reopen.mockResolvedValueOnce(record);
+  $("resume").click();
+  await vi.waitFor(() => expect($("approval").hidden).toBe(false));
+  expect($("resume-note").textContent).toContain('1 of 2 proofs saved');
+  expect($("resume-note").textContent).toContain('rating and score');
+  expect(api.submit).toHaveBeenCalledOnce();
+  expect(api.openLogin).toHaveBeenCalledOnce();
+  const fetcher = vi.fn().mockResolvedValueOnce(Response.json({ready:true}))
+    .mockImplementation(() => Promise.resolve(Response.json({state:'pending'})));
+  vi.stubGlobal('fetch', fetcher);
+  vi.useFakeTimers();
+  $("prove").click();
+  await vi.advanceTimersByTimeAsync(61000);
+  expect($("resume").textContent).toContain('check delivery again');
+  expect($("activity-status").textContent).toContain('stopped');
+  fetcher.mockResolvedValueOnce(Response.json({state:'submitted',play:{achievement:'99.7376'}, returnUrl:'https://queue.test/'}));
+  $("resume").click();
+  await vi.advanceTimersByTimeAsync(0);
+  expect($("done").hidden).toBe(false);
+  expect(api.prove).toHaveBeenCalledTimes(2);
+  expect(api.init).toHaveBeenCalledTimes(2);
+});
+
+describe("failure reports", () => {
+  it("codes the shown error and offers a copyable report without the password or ticket", async () => {
+    await vi.waitFor(() => expect($("login").hidden).toBe(false));
+    api.submit.mockRejectedValueOnce(Error("This verification link has used up its SEGA connections. Return to maiqueue and start the verification again. (code R-LIMIT)"));
+    (document.getElementById("sega-id") as HTMLInputElement).value = "sid";
+    (document.getElementById("password") as HTMLInputElement).value = "private-password";
+    (document.getElementById("credentials") as HTMLFormElement).requestSubmit();
+    await vi.waitFor(() => expect($("error").textContent).toContain("(code R-LIMIT)"));
+    expect($("error").textContent!.match(/\(code/g)).toHaveLength(1);
+    expect($("report").hidden).toBe(false);
+    const report = $("report-text").textContent!;
+    expect(report).toContain("code: R-LIMIT");
+    expect(report).toContain("step: signin");
+    expect(report).toContain("timeline:");
+    expect(report).not.toContain("private-password");
+    expect(report).not.toContain("synthetic-test-ticket");
+    expect(sendFailure).toHaveBeenCalledTimes(1);
+    const [ticket, failure] = sendFailure.mock.calls[0];
+    expect(ticket).toBe("synthetic-test-ticket");
+    expect(failure).toMatchObject({ code: "R-LIMIT", context: { step: "signin", role: "", phase: "" } });
+  });
+  it("names the proof role and phase when a proof fails without its own code", async () => {
+    await signIn();
+    let report: (event: any) => void = () => {};
+    api.prove.mockImplementationOnce((_, onProgress) => { report = onProgress; return new Promise(() => {}); });
+    $("prove").click();
+    report({ role: "account", phase: "complete" });
+    report({ role: "rating", phase: "prepare" });
+    report({ role: "rating", phase: "failed", reason: "connection" });
+    await vi.waitFor(() => expect($("error").textContent).toContain("(code P-RATING-PREPARE-CONNECTION)"));
+    expect(sendFailure.mock.calls.at(-1)![1]).toMatchObject({ code: "P-RATING-PREPARE-CONNECTION", context: { step: "proof", role: "rating", phase: "prepare" } });
   });
 });

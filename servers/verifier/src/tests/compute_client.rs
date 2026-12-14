@@ -32,6 +32,10 @@ fn checks_ticket_at_proof_time_for_both_games() {
             "callbackUrl":"https://queue.test/callback"
         })).unwrap();
         assert!(check_ticket(&t).is_ok());
+        t.expires_at = now + 3_600_000;
+        assert!(check_ticket(&t).is_ok());
+        t.expires_at += 1;
+        assert!(check_ticket(&t).is_err());
         t.expires_at = now - 1;
         t.issued_at = t.expires_at - 1800000;
         assert!(check_ticket(&t).is_err());
@@ -241,7 +245,7 @@ async fn managed_verifier_refuses_proxy_and_oversized_commitments_before_setup()
         });
         let result = tokio::time::timeout(
             Duration::from_secs(3),
-            crate::verifier::verifier(server, limit, 65536, None, true),
+            crate::verifier::verifier(server, limit, 65536, None, true, None),
         )
         .await
         .unwrap();

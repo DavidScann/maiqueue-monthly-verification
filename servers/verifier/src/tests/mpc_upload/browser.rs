@@ -66,7 +66,7 @@ fn check_request(
     (at..at + expected_cookie.len(), session.to_owned())
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "called by the local browser benchmark"]
 async fn browser_peer() {
     let Ok(index) = std::env::var("TLSN_FIXTURE_ROLE") else {
@@ -74,12 +74,27 @@ async fn browser_peer() {
     };
     let i: usize = index.parse().unwrap();
     let game = std::env::var("TLSN_FIXTURE_GAME").unwrap_or_else(|_| "maimai".to_owned());
+    let combined = std::env::var_os("TLSN_FIXTURE_COMBINED").is_some();
+    let detail = format!("{}{}", FIELDS[1], FIELDS[2]);
+    let mut fields = FIELDS;
+    if combined {
+        assert_eq!(game, "maimai");
+        assert_ne!(i, 1);
+        fields[2] = &detail;
+    }
     let (path, cookie, budget, f) = match game.as_str() {
         "maimai" => (
             PATHS[i],
             COOKIE.to_owned(),
             384,
-            Fixture::new(i..i + 1, RequestShape::Mobile),
+            Fixture::for_game(
+                i..i + 1,
+                RequestShape::Mobile,
+                &PATHS,
+                &fields,
+                COOKIE,
+                "9876",
+            ),
         ),
         "chunithm" => {
             // Keep the full synthetic friend list. The longest GET on this
@@ -116,15 +131,37 @@ async fn browser_peer() {
                 .unwrap(),
         )
         .unwrap();
-    let VerifierCommitStart::Mpc(v) = verifier.commit().await.unwrap() else {
-        panic!("MPC required")
-    };
-    assert!(supported_managed_mpc(v.config()));
-    assert_eq!(v.config().max_sent_data(), budget);
-    assert_eq!(v.config().max_recv_data(), LIMIT);
-    assert!(matches!(v.config().network(), NetworkSetting::CompactV2));
+    let proxy = std::env::var_os("TLSN_FIXTURE_PROXY").is_some();
     let verify = async {
-        let v = v.accept().await.unwrap().run().await.unwrap();
+        let v = match verifier.commit().await.unwrap() {
+            VerifierCommitStart::Mpc(v) => {
+                assert!(!proxy && supported_managed_mpc(v.config()));
+                assert_eq!(v.config().max_sent_data(), budget);
+                assert_eq!(v.config().max_recv_data(), LIMIT);
+                assert!(matches!(v.config().network(), NetworkSetting::CompactV2));
+                v.accept().await.unwrap().run().await.unwrap()
+            }
+            VerifierCommitStart::Proxy(v) => {
+                assert!(proxy);
+                assert_eq!(v.config().server_name().as_str(), DOMAIN);
+                let v = v.accept().await.unwrap();
+                let socket = tokio::net::TcpStream::connect(origin.local_addr().unwrap())
+                    .await
+                    .unwrap();
+                let v = v
+                    .run(crate::proxy::Bounded::new(socket).compat())
+                    .await
+                    .unwrap();
+                let roots = tlsn::webpki::ServerCertVerifier::new(&roots()).unwrap();
+                let verify = |name, limit| {
+                    crate::proxy::verify_observed(v.tls_transcript(), name, limit, LIMIT, &roots)
+                };
+                verify(DOMAIN, budget).unwrap();
+                assert!(verify("wrong.example", budget).is_err());
+                assert!(verify(DOMAIN, 1).is_err());
+                v
+            }
+        };
         let (out, v) = v.verify().await.unwrap().accept().await.unwrap();
         v.close().await.unwrap();
         handle.close();
@@ -172,6 +209,9 @@ async fn browser_peer() {
             .all(|g| r.end <= g.start || r.start >= g.end));
     }
     check_fields(&f, &tx, i..i + 1, &game);
+    if combined && i == 2 {
+        check_fields(&f, &tx, 1..2, &game);
+    }
     println!(
         "\n{}",
         json!({"verified":true,"session":session,"binding":hex::encode(h.hash.value.as_bytes())})
