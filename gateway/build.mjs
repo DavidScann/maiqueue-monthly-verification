@@ -1,5 +1,5 @@
 // Stage only public launcher files and the matching, complete browser build.
-import { access, cp, mkdir, readdir, rm } from 'node:fs/promises';
+import { access, cp, mkdir, readdir, readFile, rm } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 
 const root = resolve(import.meta.dirname, '..');
@@ -39,6 +39,30 @@ if (files.includes('tlsn_wasm_bg.wasm')) {
   }
 }
 await Promise.all(assets.map(([file]) => access(file)));
+// The prior release is a separate, verified input. Carry only immutable
+// browser assets, never its HTML, configuration, scripts outside assets, or links.
+const prior = process.env.PREVIOUS_GATEWAY_DIST;
+const previous = [];
+if (prior) {
+  const base = resolve(prior);
+  if (base === dist) throw Error('Keep the previous release in a separate directory');
+  for (const file of await readdir(base, { recursive: true, withFileTypes: true })) {
+    if (file.isSymbolicLink()) throw Error('Unexpected prior symlink');
+    if (!file.isFile()) continue;
+    const path = join(file.parentPath, file.name);
+    const name = path.slice(base.length + 1);
+    if (/^browser\/(?:assets\/[\w.-]+-[\w-]+\.(?:js|css)|tlsn-wasm\/[a-f0-9]{16}\/(?:tlsn_wasm\.js|\d+\.wasm))(?:\.br|\.gz)?$/.test(name)) {
+      previous.push([path, name]);
+    }
+  }
+  if (!previous.length) throw Error('Missing prior immutable assets');
+}
 await rm(dist, { recursive: true, force: true });
 await mkdir(dist, { recursive: true });
 for (const [file, name] of assets) await cp(file, join(dist, name), { recursive: true });
+
+for (const [file, name] of previous) {
+  const target = join(dist, name);
+  await cp(file, target, { force: false });
+  if (!(await readFile(file)).equals(await readFile(target))) throw Error('Immutable asset collision ' + name);
+}
