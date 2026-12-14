@@ -1334,7 +1334,13 @@ async fn run_verifier_task(
                     }
                 }
                 .await;
-                if policy.is_err() {
+                if let Err(error) = policy {
+                    if let (Some(edge), Some(record_error)) = (
+                        &state.compute,
+                        error.downcast_ref::<challenge::RecordError>(),
+                    ) {
+                        edge.report_record_error(token, &session_id, record_error);
+                    }
                     warn!("challenge policy rejected authenticated proof");
                     let _ = result_tx.send(VerificationResult {
                         results: vec![],

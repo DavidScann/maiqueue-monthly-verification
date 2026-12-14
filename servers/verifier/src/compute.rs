@@ -6,7 +6,7 @@ use hmac::{Hmac, Mac};
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
-use std::{env, time::Duration};
+use std::{env, sync::Arc, time::Duration};
 
 pub struct Compute {
     client: Client,
@@ -114,6 +114,26 @@ impl Compute {
     pub async fn submit(&self, part: &VerifiedPart) -> Result<()> {
         self.post("/part", part).await.map(|_| ())
     }
+
+    pub fn report_record_error(
+        self: &Arc<Self>,
+        ticket: &str,
+        proof_id: &str,
+        error: &challenge::RecordError,
+    ) {
+        // Never retain the transcript or error chain. A slow or unavailable
+        // diagnostic endpoint must not hold up rejection or the next proof.
+        let body = serde_json::json!({
+            "ticket": ticket,
+            "proofId": proof_id,
+            "field": error.field,
+            "issue": error.issue,
+        });
+        let edge = Arc::clone(self);
+        tokio::spawn(async move {
+            let _ = edge.post("/diagnostic-native", &body).await;
+        });
+    }
 }
 
 pub fn check_ticket(ticket: &Ticket) -> Result<()> {
@@ -136,3 +156,7 @@ pub fn check_ticket(ticket: &Ticket) -> Result<()> {
 #[cfg(test)]
 #[path = "tests/compute_client.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "tests/record_diagnostics.rs"]
+mod record_diagnostics;

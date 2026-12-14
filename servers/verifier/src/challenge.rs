@@ -425,18 +425,97 @@ pub struct Play {
     pub rating: Option<String>,
     pub played_at: String,
 }
+
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecordField {
+    Record,
+    SongTitle,
+    Difficulty,
+    ChartType,
+    PlayTime,
+    Achievement,
+    Score,
+    DxScore,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FieldIssue {
+    Missing,
+    Multiple,
+    Invalid,
+}
+
+// Only record extraction creates this error. Keep all source values and raw
+// parser errors out of it, including when a numeric conversion fails.
+#[derive(Debug)]
+pub struct RecordError {
+    pub field: RecordField,
+    pub issue: FieldIssue,
+}
+
+impl std::fmt::Display for RecordError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("could not parse game record")
+    }
+}
+impl std::error::Error for RecordError {}
+
+impl RecordField {
+    fn extract(self, pattern: &str, text: &str) -> Result<String> {
+        let re = regex::Regex::new(pattern)?;
+        unique_capture(&re, text).map_err(|issue| {
+            // A disclosed field with an unrecognized format is distinct from
+            // an absent field. Hints affect diagnostics only, never acceptance.
+            let malformed = match self {
+                Self::PlayTime => {
+                    text.contains(r#"class="v_b""#) || text.contains(r#"class="box01 w420""#)
+                }
+                Self::Achievement => text.contains(r#"class="playlog_achievement_txt"#),
+                Self::Score => text.contains(r#"class="play_musicdata_score_text""#),
+                Self::DxScore => text.contains("/playlog/deluxscore.png"),
+                _ => false,
+            };
+            if matches!(issue, FieldIssue::Missing) && malformed {
+                self.invalid().into()
+            } else {
+                RecordError { field: self, issue }.into()
+            }
+        })
+    }
+
+    fn invalid(self) -> RecordError {
+        RecordError {
+            field: self,
+            issue: FieldIssue::Invalid,
+        }
+    }
+
+    fn number(self, value: &str) -> Result<u32, RecordError> {
+        value.parse().map_err(|_| self.invalid())
+    }
+}
+
 fn single(pattern: &str, text: &str) -> Result<String> {
     let re = regex::Regex::new(pattern)?;
+    unique_capture(&re, text).map_err(|issue| match issue {
+        FieldIssue::Multiple => eyre!("ambiguous game field"),
+        _ => eyre!("required game field missing"),
+    })
+}
+
+fn unique_capture(re: &regex::Regex, text: &str) -> Result<String, FieldIssue> {
     // A wildcard such as [^>]* must never match across a disclosure gap.
     let mut values = text.split('\0').flat_map(|run| re.captures_iter(run));
     let value = values
         .next()
         .and_then(|v| v.get(1))
-        .ok_or_else(|| eyre!("required game field missing"))?
+        .ok_or(FieldIssue::Missing)?
         .as_str()
         .to_owned();
     if values.next().is_some() {
-        return Err(eyre!("ambiguous game field"));
+        return Err(FieldIssue::Multiple);
     }
     Ok(value)
 }
@@ -625,27 +704,34 @@ fn validate_rating(rating: &str, chart: &Chart, expert_continuation: bool) -> Re
     Ok(())
 }
 pub fn parse_play(transcript: &PartialTranscript, ticket: &Ticket) -> Result<Play> {
-    let text = authenticated_text(transcript)?;
+    use RecordField::*;
+    let text = authenticated_text(transcript).map_err(|error| {
+        if error.is::<std::string::FromUtf8Error>() {
+            Record.invalid().into()
+        } else {
+            error
+        }
+    })?;
     let mai = ticket.challenge.game == "maimai";
     let song = if mai {
-        single(
+        SongTitle.extract(
             r#"<div\s+class="basic_block m_5 m_t_17 m_r_60 p_5 p_l_10 f_13 break">(?:[^\x00]{0,500}?</div>\s*</div>)?\s*([^<>\x00]+)</div>"#,
             &text,
         )?
     } else {
-        single(
+        SongTitle.extract(
             r#"<div\s+class="play_musicdata_title">([^<>\x00]+)</div>"#,
             &text,
         )?
     };
     let song = html_escape::decode_html_entities(song.trim()).into_owned();
     let difficulty = if mai {
-        single(
+        Difficulty.extract(
             r#"src="https://maimaidx-eng\.com/maimai-mobile/img/diff_(basic|advanced|expert|master|remaster)\.png"#,
             &text,
         )?
     } else {
-        single(
+        Difficulty.extract(
             r#"src="https://chunithm-net-eng\.com/mobile/images/musiclevel_(basic|advanced|expert|master|ultima)\.png"#,
             &text,
         )?
@@ -656,7 +742,7 @@ pub fn parse_play(transcript: &PartialTranscript, ticket: &Ticket) -> Result<Pla
         difficulty.to_uppercase()
     };
     let chart_type = if mai {
-        if single(
+        if ChartType.extract(
             r#"src="https://maimaidx-eng\.com/maimai-mobile/img/music_(dx|standard)\.png"#,
             &text,
         )? == "dx"
@@ -669,22 +755,23 @@ pub fn parse_play(transcript: &PartialTranscript, ticket: &Ticket) -> Result<Pla
         "STD"
     };
     let date = if mai {
-        single(
+        PlayTime.extract(
             r#"<span\s+class="v_b">\s*(\d{4}/\d{2}/\d{2} \d{2}:\d{2})\s*</span>"#,
             &text,
         )?
     } else {
-        single(r#"<div\s+class="box01 w420">\s*<div\s+class="box_inner01">\s*(\d{4}/\d{2}/\d{2} \d{2}:\d{2})\s*</div>"#, &text)?
+        PlayTime.extract(r#"<div\s+class="box01 w420">\s*<div\s+class="box_inner01">\s*(\d{4}/\d{2}/\d{2} \d{2}:\d{2})\s*</div>"#, &text)?
     };
     // International portals render Japan time. Cross-check live dates against
     // maimai's epoch record id in device validation before rollout.
-    let local = chrono::NaiveDateTime::parse_from_str(&date, "%Y/%m/%d %H:%M")?;
+    let local = chrono::NaiveDateTime::parse_from_str(&date, "%Y/%m/%d %H:%M")
+        .map_err(|_| PlayTime.invalid())?;
     use chrono::TimeZone;
     let stamp = chrono::FixedOffset::east_opt(9 * 3600)
         .unwrap()
         .from_local_datetime(&local)
         .single()
-        .ok_or_else(|| eyre!("invalid play date"))?;
+        .ok_or_else(|| PlayTime.invalid())?;
     let starts = chrono::DateTime::parse_from_rfc3339(&ticket.challenge.starts_at)?;
     let ends = chrono::DateTime::parse_from_rfc3339(&ticket.challenge.ends_at)?;
     let now = std::time::SystemTime::now()
@@ -702,42 +789,44 @@ pub fn parse_play(transcript: &PartialTranscript, ticket: &Ticket) -> Result<Pla
     let (achievement, score) = if mai {
         // The page can render a plain percentage or style the fraction separately.
         // Match one whole element before extracting its two numeric components.
-        let achievement = single(
+        let achievement = Achievement.extract(
             r#"(<div\s+class="playlog_achievement_txt t_r">\s*\d{1,3}\s*<span\s+class="f_20">\s*\.\d{4}%\s*</span>\s*</div>|<div\s+class="playlog_achievement_txt(?: t_r)?">\s*\d{1,3}\.\d{4}%\s*</div>)"#,
             &text,
         )?;
-        let raw = single(r#">\s*(\d{1,3})\s*[<.]"#, &achievement)?;
-        let fraction = single(r"\.(\d{4})%", &achievement)?;
+        let raw = Achievement.extract(r#">\s*(\d{1,3})\s*[<.]"#, &achievement)?;
+        let fraction = Achievement.extract(r"\.(\d{4})%", &achievement)?;
         let value = format!("{raw}.{fraction}");
-        if raw.parse::<u32>()? * 10000 + fraction.parse::<u32>()? > 1010000 {
-            return Err(eyre!("score out of bounds"));
+        if Achievement.number(&raw)? * 10000 + Achievement.number(&fraction)? > 1010000 {
+            return Err(Achievement.invalid().into());
         }
         (Some(value), None)
     } else {
-        let raw = single(
+        let raw = Score.extract(
             r#"<div\s+class="play_musicdata_score_text">([0-9,]+)</div>"#,
             &text,
         )?
         .replace(',', "");
-        if raw.parse::<u32>()? > 1010000 {
-            return Err(eyre!("score out of bounds"));
+        if Score.number(&raw)? > 1010000 {
+            return Err(Score.invalid().into());
         }
         (None, Some(raw))
     };
     let dx_score = if mai {
         // New personal bests have one optional SEGA badge between the label and score.
         // Match the pair together so the numerator and limit come from the same field.
-        let pair = single(concat!(
+        let pair = DxScore.extract(concat!(
             r#"<img\s+(?:class="[\w -]+"\s+)?src="https://maimaidx-eng\.com/maimai-mobile/img/playlog/deluxscore\.png"[^<>]*>\s*"#,
             r#"(?:<img\s+src="https://maimaidx-eng\.com/maimai-mobile/img/playlog/newrecord\.png"(?:\s+class="[a-zA-Z0-9_ -]+")?\s*/?>\s*)?"#,
             r#"<div\s+class="white p_r_5 f_15 f_r">\s*([0-9,]+\s*/\s*[0-9,]+)\s*</div>"#,
         ), &text)?;
-        let (raw, maximum) = pair.split_once('/').ok_or_else(|| eyre!("missing DX score"))?;
+        let (raw, maximum) = pair.split_once('/').ok_or_else(|| DxScore.invalid())?;
         let raw = raw.trim().replace(',', "");
         let maximum = maximum.trim().replace(',', "");
-        let value: u32 = raw.parse()?;
-        let maximum: u32 = maximum.parse()?;
-        if maximum == 0 || maximum > 9_999_999 || value > maximum { return Err(eyre!("DX score out of bounds")); }
+        let value = DxScore.number(&raw)?;
+        let maximum = DxScore.number(&maximum)?;
+        if maximum == 0 || maximum > 9_999_999 || value > maximum {
+            return Err(DxScore.invalid().into());
+        }
         Some(raw)
     } else { None };
     Ok(Play {
