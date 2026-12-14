@@ -380,6 +380,10 @@ enum ServerMessage {
     SessionRegistered {
         #[serde(rename = "sessionId")]
         session_id: String,
+        #[serde(rename = "compactMpcV1", skip_serializing_if = "Option::is_none")]
+        compact_mpc_v1: Option<bool>,
+        #[serde(rename = "compactMpcV2", skip_serializing_if = "Option::is_none")]
+        compact_mpc_v2: Option<bool>,
     },
     /// Session completed with results
     SessionCompleted { results: Vec<HandlerResult> },
@@ -577,6 +581,95 @@ async fn send_error(socket: &mut TungsteniteStream, message: &str) {
     .await;
 }
 
+// Proof bytes travel on /verifier. Keep the separate /session connection
+// alive during setup without treating control frames as proof activity.
+async fn next_reveal_message<S>(
+    socket: &mut async_tungstenite::WebSocketStream<S>,
+    authenticated: bool,
+) -> Option<async_tungstenite::tungstenite::Result<Message>>
+where
+    S: futures_util::io::AsyncRead + futures_util::io::AsyncWrite + Unpin,
+{
+    use futures_util::StreamExt;
+    use tokio::time::{interval_at, Instant, MissedTickBehavior};
+
+    if !authenticated {
+        return socket.next().await;
+    }
+    let period = Duration::from_secs(20);
+    let mut heartbeat = interval_at(Instant::now() + period, period);
+    heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = heartbeat.tick() => {
+                if let Err(error) = socket.send(Message::Ping(Default::default())).await {
+                    return Some(Err(error));
+                }
+            }
+            message = socket.next() => match message {
+                // Tungstenite replies to incoming pings on its next poll.
+                // Yield so even a stream of pongs cannot starve the outer select.
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => tokio::task::yield_now().await,
+                other => return other,
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod heartbeat_tests {
+    use super::*;
+    use async_tungstenite::{tokio::TokioAdapter, tungstenite::protocol::Role, WebSocketStream};
+    use futures_util::StreamExt;
+
+    #[tokio::test(start_paused = true)]
+    async fn authenticated_control_heartbeats_preserve_the_next_message() {
+        let (a, b) = tokio::io::duplex(1024);
+        let mut server =
+            WebSocketStream::from_raw_socket(TokioAdapter::new(a), Role::Server, None).await;
+        let mut client =
+            WebSocketStream::from_raw_socket(TokioAdapter::new(b), Role::Client, None).await;
+        let start = tokio::time::Instant::now();
+        let peer = async {
+            for seconds in [20, 40] {
+                let message = client.next().await.unwrap().unwrap();
+                assert_eq!(message, Message::Ping(Default::default()));
+                assert_eq!(start.elapsed(), Duration::from_secs(seconds));
+                client.flush().await.unwrap(); // Automatically queued pong.
+            }
+            client
+                .send(Message::Text("reveal_config".into()))
+                .await
+                .unwrap();
+        };
+        let (message, ()) = timeout(Duration::from_secs(45), async {
+            tokio::join!(next_reveal_message(&mut server, true), peer)
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            message.unwrap().unwrap(),
+            Message::Text("reveal_config".into())
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn blocked_ping_cannot_extend_the_proof_deadline() {
+        // One byte of space cannot hold a complete ping. Keep the peer idle.
+        let (a, mut peer) = tokio::io::duplex(1);
+        let mut server =
+            WebSocketStream::from_raw_socket(TokioAdapter::new(a), Role::Server, None).await;
+        let start = tokio::time::Instant::now();
+        let limit = Duration::from_secs(23);
+        assert!(timeout(limit, next_reveal_message(&mut server, true))
+            .await
+            .is_err());
+        assert_eq!(start.elapsed(), limit);
+        drop(server);
+        assert_eq!(peer.read_u8().await.unwrap(), 0x89); // FIN + Ping
+    }
+}
+
 // Handle the session WebSocket connection with typed message protocol
 async fn handle_session_websocket(mut socket: TungsteniteStream, state: Arc<AppState>) {
     use futures_util::StreamExt;
@@ -731,10 +824,17 @@ async fn handle_session_websocket(mut socket: TungsteniteStream, state: Arc<AppS
     );
 
     // Publish the session only after the data socket can attach.
+    // The upper bound includes legacy request headers. The negotiated GET
+    // still has to fit 384 or 512 bytes for compact preprocessing.
+    let compact = (expires.is_some() && matches!(max_sent_data, 512 | 768)).then_some(true);
     if !send_server_message(
         &mut socket,
         &ServerMessage::SessionRegistered {
             session_id: session_id.clone(),
+            // A registration can consume an attempt. Negotiate on this same
+            // connection so a browser never has to probe by failing a proof.
+            compact_mpc_v1: compact,
+            compact_mpc_v2: compact,
         },
     )
     .await
@@ -768,17 +868,20 @@ async fn handle_session_websocket(mut socket: TungsteniteStream, state: Arc<AppS
 
     // The proof can fail before reveal_config. Report that failure immediately
     // instead of leaving the phone waiting on the otherwise idle control socket.
+    // The same deadline and early failure also bound blocked heartbeat writes.
     let message = tokio::select! {
+        biased;
+        _ = tokio::time::sleep_until(deadline) => {
+            let _ = timeout(Duration::from_secs(5), send_error(&mut socket, "Verification timed out")).await;
+            return;
+        }
         result = &mut result_rx => {
             let error = result.ok().and_then(|r| r.error);
-            send_error(&mut socket, error.as_deref().unwrap_or("Verification failed")).await;
+            let message = error.as_deref().unwrap_or("Verification failed");
+            let _ = timeout(Duration::from_secs(5), send_error(&mut socket, message)).await;
             return;
         }
-        message = socket.next() => message,
-        _ = tokio::time::sleep_until(deadline) => {
-            send_error(&mut socket, "Verification timed out").await;
-            return;
-        }
+        message = next_reveal_message(&mut socket, expires.is_some()) => message,
     };
     let reveal_msg = match message {
         Some(Ok(Message::Text(text))) => text,
