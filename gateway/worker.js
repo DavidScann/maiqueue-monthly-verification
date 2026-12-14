@@ -1,11 +1,3 @@
-import { connect } from 'cloudflare:sockets';
-
-const hosts = new Set(['maimaidx-eng.com', 'chunithm-net-eng.com', 'lng-tgk-aime-gw.am-all.net']);
-const maxTraffic = 4 * 1024 * 1024;
-// Local overload protection only. Supabase enforces the durable per-ticket budget.
-let registering = 0;
-let active = 0;
-
 const versioned = /^\/browser\/(?:assets\/[\w.-]+\.(?:js|css)|tlsn-wasm\/[a-f0-9]{16}\/(?:tlsn_wasm\.js|\d+\.wasm))$/;
 
 function preferredEncoding(request) {
@@ -118,11 +110,39 @@ async function diagnostic(env, body) {
   return new Response(null, { status });
 }
 
+// Failure reports carry short codes only: never page text, cookies or the
+// SEGA login. The ticket authorizes one bounded report stream per session.
+const failureSteps = new Set(['load', 'signin', 'scan', 'select', 'proof', 'save', 'other']);
+const failureFields = {
+  seq: v => Number.isSafeInteger(v) && v >= 1 && v <= 20,
+  code: v => typeof v === 'string' && /^[A-Z0-9][A-Z0-9-]{1,47}$/.test(v),
+  step: v => failureSteps.has(v),
+  role: v => v === '' || ['account', 'rating', 'record'].includes(v),
+  phase: v => typeof v === 'string' && /^[a-z]{0,16}$/.test(v),
+  elapsedMs: v => Number.isSafeInteger(v) && v >= 0 && v <= 7200000,
+  relays: v => Number.isSafeInteger(v) && v >= 0 && v <= 4096,
+  online: v => typeof v === 'boolean',
+  net: v => ['', 'slow-2g', '2g', '3g', '4g'].includes(v),
+  browser: v => typeof v === 'string' && /^[\w .()/:;,+-]{0,96}$/.test(v),
+  build: v => typeof v === 'string' && /^[\w-]{0,32}$/.test(v),
+};
+async function failure(env, body) {
+  const { ticket, ...report } = body;
+  if (!/^[A-Za-z0-9_-]+\.[a-f0-9]{64}$/.test(ticket)) return reject(403);
+  const keys = Object.keys(failureFields);
+  if (Object.keys(report).length !== keys.length || !keys.every(k => failureFields[k](report[k]))) return reject(400);
+  const response = await policy(env, '/failure', { ticket, ...report });
+  await response.body?.cancel();
+  const status = [200, 400, 401, 403, 409, 413, 429].includes(response.status) ? response.status : 503;
+  return new Response(null, { status });
+}
+
 async function challenge(request, env, ctx, path) {
   let body;
   try { body = await boundedJson(request, 10000); } catch { return reject(400); }
   if (!validTicket(body?.ticket)) return reject(403);
   if (path === '/diagnostic') return diagnostic(env, body);
+  if (path === '/failure') return failure(env, body);
   const response = await policy(env, path === '/status' ? '/status' : '/ticket', { ticket: body.ticket });
   if (response.status !== 200) {
     await response.body?.cancel();
@@ -135,86 +155,14 @@ async function challenge(request, env, ctx, path) {
     ctx.waitUntil(ready(env, 25000));
     return Response.json(data);
   }
-  // This wait happens only after approval. No launch or proof attempt is consumed.
+  // The browser waits before sign-in and again before proving. Only health
+  // checks repeat while compute wakes up. No relay or proof attempt is consumed.
   const deadline = Date.now() + 90000;
   while (!request.signal.aborted && Date.now() < deadline) {
     if (await ready(env, Math.max(1, Math.min(12000, deadline - Date.now())))) return Response.json({ ready: true });
     await new Promise((resolve) => setTimeout(resolve, 4000));
   }
   return reject(503);
-}
-
-function relay(env) {
-  if (registering >= 32) return reject(429);
-  const { 0: client, 1: ws } = new WebSocketPair();
-  ws.binaryType = 'arraybuffer';
-  ws.accept();
-  registering++;
-  let started = false, admitted = false, closed = false;
-  let socket, writer;
-  let sent = 0, received = 0;
-  let timer = setTimeout(close, 3000);
-
-  function close() {
-    if (closed) return;
-    closed = true;
-    clearTimeout(timer);
-    if (admitted) active--;
-    else registering--;
-    if (socket) void socket.close().catch(() => {});
-    try { ws.close(1000); } catch { /* client already disconnected */ }
-  }
-  function denied() {
-    if (closed) return;
-    try { ws.send(JSON.stringify({error: 'Browser connection rejected'})); } catch { /* disconnected */ }
-    close();
-  }
-  async function start(data) {
-    if (typeof data !== 'string' || data.length > 10000) return denied();
-    const {ticket,host} = JSON.parse(data);
-    if (!hosts.has(host) || !validTicket(ticket) || active >= 8) return denied();
-    clearTimeout(timer);
-    timer = setTimeout(denied, 14000);
-    // Edge verifies the ticket, its exact game hostname and the per-ticket limit.
-    const response = await policy(env, '/relay', {ticket,host});
-    if (response.status !== 200 || (await boundedJson(response, 1024))?.ready !== true) return denied();
-    if (closed || active >= 8) return denied();
-    registering--;
-    active++;
-    admitted = true;
-    // The browser owns TLS and validates the certificate. Forward ciphertext unchanged.
-    socket = connect({ hostname: host, port: 443 }, { secureTransport: 'off', allowHalfOpen: false });
-    void socket.closed.catch(close);
-    await socket.opened;
-    if (closed) return;
-    clearTimeout(timer);
-    timer = setTimeout(close, 120000);
-    writer = socket.writable.getWriter();
-    ws.send(JSON.stringify({ ready: true }));
-    const reader = socket.readable.getReader();
-    try {
-      while (!closed) {
-        const {done, value} = await reader.read();
-        if (done || (received += value.byteLength) > maxTraffic) break;
-        ws.send(value);
-      }
-    } finally { close(); }
-  }
-  ws.addEventListener('close', close);
-  ws.addEventListener('error', close);
-  ws.addEventListener('message', ({ data }) => {
-    if (closed) return;
-    if (!started) {
-      started = true;
-      void start(data).catch(denied);
-    } else if (!writer || !(data instanceof ArrayBuffer) || !data.byteLength || (sent += data.byteLength) > maxTraffic) {
-      close();
-    } else {
-      // The stream serializes writes. Total queued input is bounded by maxTraffic.
-      void writer.write(new Uint8Array(data)).catch(close);
-    }
-  });
-  return new Response(null, {status: 101, webSocket: client});
 }
 
 async function route(request, env, ctx, url) {
@@ -229,18 +177,24 @@ async function route(request, env, ctx, url) {
     /^\?retry=[1-9][0-9]{0,8}$/.test(url.search);
   if (path !== '/verifier' && url.search && !retry) return reject(400);
   if (upgrade && request.method === 'GET') {
-    if (path === '/browser-relay') return relay(env);
-    if (path !== '/session' && path !== '/verifier') return reject(404);
+    // Compute authorizes each relay once with Edge before connecting to the
+    // ticket's game or sign-in host. The browser owns TLS on every connection.
+    if (path !== '/session' && path !== '/verifier' && path !== '/browser-relay') return reject(404);
     if (path === '/verifier' && !/^\?sessionId=[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(url.search)) return reject(400);
     // Pass through the upgrade without copying cookies, authorization or client headers.
     const upstream = await fetch(endpoint(env.COMPUTE_URL, path + url.search), {
       headers: { Upgrade: 'websocket' }, redirect: 'manual',
     });
-    if (upstream.status === 101 && upstream.webSocket) return upstream;
+    if (upstream.status === 101 && upstream.webSocket) {
+      if (path !== '/browser-relay') return upstream;
+      // Preserve the binary stream and registration reply without copying
+      // upstream cookies or other HTTP headers into the browser response.
+      return new Response(null, { status: 101, webSocket: upstream.webSocket });
+    }
     await upstream.body?.cancel();
-    return reject(503);
+    return reject(path === '/browser-relay' && upstream.status === 429 ? 429 : 503);
   }
-  if (request.method === 'POST' && ['/challenge/ticket', '/challenge/ready', '/challenge/status', '/challenge/diagnostic'].includes(path)) {
+  if (request.method === 'POST' && ['/challenge/ticket', '/challenge/ready', '/challenge/status', '/challenge/diagnostic', '/challenge/failure'].includes(path)) {
     return challenge(request, env, ctx, path.slice('/challenge'.length));
   }
   if (request.method !== 'GET' && request.method !== 'HEAD') return reject(404);

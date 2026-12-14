@@ -5,6 +5,7 @@ import {
   check,
   Denied,
   type Entry,
+  failure,
   hash,
   key,
   record,
@@ -225,6 +226,7 @@ export function handler(
             "/part",
             "/diagnostic",
             "/diagnostic-native",
+            "/failure",
             "/drain",
           ]
             .includes(path),
@@ -269,7 +271,13 @@ export function handler(
           req.headers.get("x-compute-signature") ?? "",
         );
       }
-      const t = await ticket(data.ticket, app, origin, now);
+      const t = await ticket(
+        data.ticket,
+        app,
+        origin,
+        now,
+        path === "/failure" ? 7200000 : 0,
+      );
       const returnUrl = origin + "?challenge=return";
       if (path === "/ticket") {
         return reply({
@@ -282,6 +290,16 @@ export function handler(
         });
       }
       const digest = await hash(data.ticket), id = t.sessionId;
+      if (path === "/failure") {
+        const f = failure(data);
+        // A duplicate sequence number is a retry of the same report.
+        await sql`insert into maiqueue_private.verification_failures
+          (session_id,seq,game,tier,code,step,role,phase,elapsed_ms,relays,online,net,browser,build)
+          values (${id},${f.seq},${t.challenge.game},${t.challenge.tier},${f.code},${f.step},${f.role},
+            ${f.phase},${f.elapsedMs},${f.relays},${f.online},${f.net},${f.browser},${f.build})
+          on conflict (session_id,seq) do nothing`;
+        return reply({ ok: true });
+      }
       if (path === "/diagnostic" || path === "/diagnostic-native") {
         return await diagnostic(
           sql,

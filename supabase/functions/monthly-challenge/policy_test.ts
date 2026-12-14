@@ -12,6 +12,7 @@ import {
   admit,
   authenticate,
   Denied,
+  failure,
   type Entry,
   key,
   type Part,
@@ -256,15 +257,15 @@ Deno.test("native compute HMAC covers the exact endpoint and serialized body", a
   await rejects(authenticate(signingKey, request, "invalid"), denied());
 });
 
-Deno.test("five independent admissions per role, idempotent IDs and pending-only admission", () => {
+Deno.test("ten independent admissions per role, idempotent IDs and pending-only admission", () => {
   const entry = empty();
   throws(() => admit(entry, "rating", "invalid"), denied());
   for (const [index, role] of roles.entries()) {
-    for (let i = 1; i <= 5; i++) admit(entry, role, id(10 * index + i));
-    admit(entry, role, id(10 * index + 5));
-    throws(() => admit(entry, role, id(10 * index + 6)), denied(429));
+    for (let i = 1; i <= 10; i++) admit(entry, role, id(100 * index + i));
+    admit(entry, role, id(100 * index + 10));
+    throws(() => admit(entry, role, id(100 * index + 11)), denied(429));
   }
-  equal(Object.keys(entry.admissions).length, 15);
+  equal(Object.keys(entry.admissions).length, 30);
   throws(() => admit(entry, "record", id(1)), denied(409));
   entry.state = "queued";
   throws(() => admit(entry, "account", id(1)), denied(409));
@@ -509,15 +510,15 @@ Deno.test("an account retry replaces stale partials, fences all old IDs and keep
     }
     deepStrictEqual(entry, saved);
     for (const [i, role] of roles.entries()) {
-      for (let j = role === "account" ? 3 : 1; j < 5; j++) {
-        admit(entry, role, id(10 * i + 10 + j));
+      for (let j = role === "account" ? 3 : 1; j < 10; j++) {
+        admit(entry, role, id(1000 + 100 * i + j));
       }
-      throws(() => admit(entry, role, id(50)), denied(429));
+      throws(() => admit(entry, role, id(5000)), denied(429));
     }
     await record(
       t,
       entry,
-      { ...parts.rating, proofId: id(21), binding },
+      { ...parts.rating, proofId: id(1101), binding },
       signingKey,
       now,
     );
@@ -525,21 +526,21 @@ Deno.test("an account retry replaces stale partials, fences all old IDs and keep
     await record(
       t,
       entry,
-      { ...parts.record, proofId: id(31), binding },
+      { ...parts.record, proofId: id(1201), binding },
       signingKey,
       now,
     );
     ok(entry.delivery);
     deepStrictEqual(JSON.parse(entry.delivery.payload).proofIds, [
       id(5),
-      id(21),
-      id(31),
+      id(1101),
+      id(1201),
     ]);
     for (const state of ["queued", "submitted", "rejected", "expired"]) {
       entry.state = state;
       const done = structuredClone(entry);
       await rejects(
-        record(t, entry, { ...retry, proofId: id(13) }, signingKey, now),
+        record(t, entry, { ...retry, proofId: id(1003) }, signingKey, now),
         denied(409),
       );
       await record(t, entry, retry, signingKey, now);
@@ -562,4 +563,28 @@ Deno.test("only a new account can restart a partial with no account yet", async 
   admit(entry, "account", retry.proofId);
   await record(t, entry, retry, signingKey, now);
   deepStrictEqual(entry.parts, { account: retry });
+});
+
+Deno.test("failure reports accept bounded codes only, and expired tickets only with grace", async () => {
+  const { t } = fixture();
+  const token = signed(t);
+  const late = t.expiresAt + 60_000;
+  await rejects(ticket(token, signingKey, origin, late), denied());
+  deepStrictEqual(await ticket(token, signingKey, origin, late, 7_200_000), t);
+  await rejects(ticket(token, signingKey, origin, t.expiresAt + 7_200_001, 7_200_000), denied());
+  const report = {
+    ticket: token, seq: 1, code: "P-RATING-REQUEST-CONNECTION", step: "proof",
+    role: "rating", phase: "request", elapsedMs: 41_000, relays: 14, online: true,
+    net: "4g", browser: "Chrome 126 (Android 14)", build: "pxUqgme8",
+  };
+  const { ticket: _, ...stored } = report;
+  deepStrictEqual(failure(report), stored);
+  for (const patch of [
+    { seq: 0 }, { seq: 21 }, { code: "p-rating" }, { code: "<script>" }, { step: "page" },
+    { role: "admin" }, { phase: "Request" }, { elapsedMs: -1 }, { elapsedMs: 7_200_001 },
+    { relays: 1.5 }, { online: "true" }, { net: "5g" }, { browser: "a".repeat(97) },
+    { browser: "Cookie=\"x\"" }, { build: "../x" }, { page: "<html>" },
+  ]) throws(() => failure({ ...report, ...patch }), denied(400), JSON.stringify(patch));
+  const { build: _b, ...missing } = report;
+  throws(() => failure(missing), denied(400));
 });

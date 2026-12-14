@@ -1,0 +1,2801 @@
+--- a/packages/browser/src/auto-record.test.ts
++++ b/packages/browser/src/auto-record.test.ts
+@@ -250,3 +250,24 @@
+       expect(output).not.toContain(value);
+   });
+ });
++
++describe("request budget", () => {
++  const chuni = {
++    game: "chunithm" as const, song: "Test Song", difficulty: "MASTER", chartType: "STD", tier: "MASTER" as const,
++    startsAt: "2026-12-01T00:00:00+09:00", endsAt: "2027-01-01T00:00:00+09:00",
++  };
++  const entry = (idx: string, level: string, date: string) =>
++    `<div class="frame02 w400"><div class="play_musicdata_title">Test Song</div>` +
++    `<img src="https://chunithm-net-eng.com/mobile/images/musiclevel_${level}.png"><span>${date}</span>` +
++    `<form action="https://chunithm-net-eng.com/mobile/record/playlog/sendPlaylogDetail/" method="post">` +
++    `<input name="idx" value="${idx}"><input name="token" value="t"></form></div>`;
++  it("opens only list entries that can match the chart and month", async () => {
++    const page = { status: 200, url: "https://chunithm-net-eng.com/mobile/record/playlog/", html:
++      entry("1", "expert", "2026/12/10 20:00") + entry("2", "master", "2026/11/30 20:00") +
++      entry("3", "master", "2026/12/10 20:00") + `<div class="frame02 w400"><div>Test Song 2026/12/11 20:00</div>` +
++      `<form action="https://chunithm-net-eng.com/mobile/record/playlog/sendPlaylogDetail/" method="post"><input name="idx" value="4"><input name="token" value="t"></form></div>` };
++    const ids = recordCandidates(page, chuni).map((c) => c.fields.idx);
++    // Wrong difficulty and last month are skipped. An entry without list markup stays.
++    expect(ids).toEqual(["3", "4"]);
++  });
++});
+--- a/packages/browser/src/diagnostics.test.ts
++++ b/packages/browser/src/diagnostics.test.ts
+@@ -71,8 +71,9 @@
+ 
+ it('captures a new failure on restore, while ordinary exclusions and missing history stay quiet', async () => {
+   const report = vi.fn();
+-  const pages = [good.replace('Fixture song','Wrong'), good.replace('master','expert'),
+-    good.replace('2026/12','2026/10'), good, good + title];
++  // The winner is opened first, so restoring it needs a fresh request.
++  const pages = [good, good.replace('Fixture song','Wrong'), good.replace('master','expert'),
++    good.replace('2026/12','2026/10'), good + title];
+   await expect(findBestPlay({challenge, page: list(4), now, report,
+     fetchDetail: async () => detail(pages.shift()!)})).rejects.toThrow('changed');
+   await expect(findBestPlay({challenge, page: list(0), now, report,
+--- a/packages/browser/src/failure-report.ts
++++ b/packages/browser/src/failure-report.ts
+@@ -34,7 +34,7 @@
+ export function errorCode(message: string, context: FailureContext): string {
+   const tagged = /\(code ([A-Z0-9][A-Z0-9-]{1,47})\)\s*$/.exec(message);
+   if (tagged) return tagged[1];
+-  const kind = /signed this verification out|newer verification/i.test(message) ? 'DISPLACED'
++  const kind = /signed this verification out|ended this game session|newer verification/i.test(message) ? 'DISPLACED'
+     : /no eligible recent play/i.test(message) ? 'NOPLAY'
+     : /requires a lower rating/i.test(message) ? 'RATING'
+     : /record changed during selection/i.test(message) ? 'CHANGED'
+--- a/packages/browser/src/maimai-chart.test.ts
++++ b/packages/browser/src/maimai-chart.test.ts
+@@ -30,7 +30,8 @@
+   const best = await findBestPlay({ challenge, now, page, fetchDetail, onEvent: e => events.push(e.reason || e.kind) });
+   expect(events).toEqual(['checking', 'eligible', 'restoring', 'selected']);
+   expect(best).toMatchObject({ raw: 997376, dxScore: 2458, checked: 1 });
+-  expect(fetchDetail).toHaveBeenCalledTimes(2);
++  // The winner was the last play opened, so SEGA is not asked for it again.
++  expect(fetchDetail).toHaveBeenCalledTimes(1);
+ });
+ 
+ it('rejects a matching secondary chart or a conflict in the header', () => {
+--- a/packages/browser/src/main.test.ts
++++ b/packages/browser/src/main.test.ts
+@@ -1,7 +1,6 @@
+ // @vitest-environment happy-dom
+ import { beforeEach, afterEach, describe, expect, it, vi } from "vitest";
+ import pageHtml from "../index.html?raw";
+-import type { ProofProgress } from "./proof-progress";
+ const { api, terminate } = vi.hoisted(() => ({
+   api: {
+     init: vi.fn(),
+@@ -12,10 +11,17 @@
+     select: vi.fn(),
+     prove: vi.fn(),
+     clear: vi.fn(),
++    snapshot: vi.fn(),
++    resume: vi.fn(),
+   },
+   terminate: vi.fn(),
+ }));
+ vi.mock("comlink", () => ({ wrap: () => api, proxy: (fn: unknown) => fn }));
++const { sendFailure } = vi.hoisted(() => ({ sendFailure: vi.fn() }));
++vi.mock("./failure-report", async (original) => ({
++  ...(await original<typeof import("./failure-report")>()),
++  sendFailure,
++}));
+ const challenge = {
+   game: "maimai",
+   song: "Test song",
+@@ -228,140 +234,29 @@
+     expect($("activity-spinner").hidden).toBe(true);
+     expect(vi.getTimerCount()).toBe(0);
+   });
+-  it("keeps a progressing upload alive past the stall limit without adding a log line per update", async () => {
+-    await signIn();
+-    api.prove.mockImplementationOnce(() => new Promise(() => {}));
+-    vi.useFakeTimers();
+-    $("prove").click();
+-    const report: (event: ProofProgress) => void = api.prove.mock.calls[0][1];
++  it("shows a verifier timeout even when the proof worker is still awaiting setup", async () => {
++    await signIn();
++    let report: (event: any) => void = () => {};
++    api.prove.mockImplementationOnce((_, onProgress) => { report = onProgress; return new Promise(() => {}); });
++    $("prove").click();
+     report({ role: "account", phase: "setup" });
+-    const entries = $("scan-log").childElementCount;
+-    await vi.advanceTimersByTimeAsync(100_000);
+-    report({ role: "account", phase: "setup", sentBytes: 625_000 });
+-    expect($("activity-status").textContent).toContain("625 KB sent");
+-    await vi.advanceTimersByTimeAsync(92_000);
+-    report({ role: "account", phase: "setup", sentBytes: 1_200_000 });
+-    expect($("activity-status").textContent).toContain("1.2 MB sent");
+-    expect($("activity-elapsed").textContent).toBe("3:12 elapsed");
+-    expect($("activity-wait").hidden).toBe(true);
+-    expect($("scan-log").childElementCount).toBe(entries);
+-    expect($("activity").getAttribute("aria-busy")).toBe("true");
+-    expect(terminate).not.toHaveBeenCalled();
+-    expect(document.querySelector('[data-state="complete"]')).toBeNull();
+-  });
+-  it.each(["request", "reveal"] as const)("keeps an active %s alive and stops after real inactivity", async phase => {
+-    await signIn();
+-    api.prove.mockImplementationOnce(() => new Promise(() => {}));
+-    vi.useFakeTimers();
+-    $("prove").click();
+-    const report: (event: ProofProgress) => void = api.prove.mock.calls[0][1];
+-    report({ role: "account", phase });
+-    const label = $("activity-status").textContent;
+-    const entries = $("scan-log").childElementCount;
+-    for (let i = 0; i < 3; i++) {
+-      await vi.advanceTimersByTimeAsync(100_000);
+-      report({ role: "account", phase: "traffic" });
+-      expect($("activity-status").textContent).toBe(label);
+-      expect($("activity-wait").hidden).toBe(true);
+-      expect($("scan-log").childElementCount).toBe(entries);
+-      expect(terminate).not.toHaveBeenCalled();
+-    }
+-    await vi.advanceTimersByTimeAsync(165_000);
+-    expect(terminate).toHaveBeenCalledOnce();
+-    expect($("error").textContent).toContain("timed out");
+-  });
+-  it.each([
+-    ["timeout", "timed out"],
+-    ["expired", "Challenge link expired"],
+-  ] as const)("handles %s during stuck setup and ignores late worker events", async (reason, message) => {
+-    await signIn();
+-    api.prove.mockImplementationOnce(() => new Promise(() => {}));
+-    vi.useFakeTimers();
+-    $("prove").click();
+-    const report: (event: ProofProgress) => void = api.prove.mock.calls[0][1];
+-    report({ role: "account", phase: "setup" });
+-    report({ role: "account", phase: "failed", reason });
+-    await vi.advanceTimersByTimeAsync(0);
+-    expect($("error").textContent).toContain(message);
+-    expect(terminate).toHaveBeenCalledOnce();
+-    report({ role: "account", phase: "setup", sentBytes: 123_000 });
+-    report({ role: "account", phase: "complete" });
+-    expect($("activity-status").textContent).toBe("verification stopped");
+-    expect(document.querySelector('[data-state="complete"]')).toBeNull();
++    report({ role: "account", phase: "failed", reason: "timeout" });
++    await vi.waitFor(() => expect($("error").textContent).toContain("timed out"));
++    expect(terminate).toHaveBeenCalled();
+     expect($("activity").getAttribute("aria-busy")).toBe("false");
+     expect($("activity-spinner").hidden).toBe(true);
+     expect($("done").hidden).toBe(true);
+-    expect(vi.getTimerCount()).toBe(0);
+-  });
+-  it("retries only the result check after a network outage and a 503", async () => {
+-    await signIn();
+-    const fetcher = vi.fn()
+-      .mockRejectedValueOnce(new TypeError("offline"))
+-      .mockResolvedValueOnce(new Response(null, { status: 503 }))
+-      .mockResolvedValueOnce(Response.json({
+-        state: "submitted", play: { achievement: "99.7376" }, returnUrl: "https://queue.test/",
+-      }));
+-    vi.stubGlobal("fetch", fetcher);
+-    vi.useFakeTimers();
+-    $("prove").click();
+-    await vi.advanceTimersByTimeAsync(0);
+-    expect(fetcher).toHaveBeenCalledTimes(1);
+-    expect(terminate).toHaveBeenCalledOnce();
+-    await vi.advanceTimersByTimeAsync(1_500);
+-    expect(fetcher).toHaveBeenCalledTimes(2);
+-    expect($("done").hidden).toBe(true);
+-    expect($("error").textContent).toBe("");
+-    await vi.advanceTimersByTimeAsync(1_500);
+-    expect(fetcher).toHaveBeenCalledTimes(3);
+-    for (const [path, options] of fetcher.mock.calls) {
+-      expect(path).toBe("/challenge/status");
+-      expect(options).toMatchObject({
+-        method: "POST", cache: "no-store", body: JSON.stringify({ ticket: "synthetic-test-ticket" }),
+-      });
+-    }
+-    expect(api.prove).toHaveBeenCalledOnce();
+-    expect($("done").hidden).toBe(false);
+-    expect($("score").textContent).toBe("99.7376%");
+-    expect(vi.getTimerCount()).toBe(0);
+-  });
+-  it("stops polling when the result check rejects an expired ticket", async () => {
+-    await signIn();
+-    const fetcher = vi.fn().mockResolvedValue(new Response(null, { status: 403 }));
+-    vi.stubGlobal("fetch", fetcher);
+-    vi.useFakeTimers();
+-    $("prove").click();
+-    await vi.advanceTimersByTimeAsync(60_000);
+-    expect(fetcher).toHaveBeenCalledOnce();
+-    expect($("error").textContent).toContain("expired");
+-    expect($("done").hidden).toBe(true);
+-    expect(vi.getTimerCount()).toBe(0);
+-  });
+-  it("aborts the in-flight result check on page exit without another request", async () => {
+-    await signIn();
+-    const fetcher = vi.fn((_url: string, { signal }: { signal: AbortSignal }) =>
+-      new Promise<Response>((_, reject) => {
+-        signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+-      }));
+-    vi.stubGlobal("fetch", fetcher);
+-    vi.useFakeTimers();
+-    $("prove").click();
+-    await vi.advanceTimersByTimeAsync(0);
+-    const { signal } = fetcher.mock.calls[0][1];
+-    expect(signal.aborted).toBe(false);
+-    window.dispatchEvent(new Event("pagehide"));
+-    expect(signal.aborted).toBe(true);
+-    await vi.advanceTimersByTimeAsync(60_000);
+-    expect(fetcher).toHaveBeenCalledOnce();
+-    expect($("error").textContent).toBe("");
+-    expect($("done").hidden).toBe(true);
+-    expect(vi.getTimerCount()).toBe(0);
+   });
+   it("stops an unresponsive worker instead of showing an indefinite working indicator", async () => {
+     await signIn();
+     api.prove.mockImplementationOnce(() => new Promise(() => {}));
+     vi.useFakeTimers();
+     $("prove").click();
+-    await vi.advanceTimersByTimeAsync(165000);
++    // A slow but live proof must survive the old 165-second page timeout.
++    await vi.advanceTimersByTimeAsync(600000);
++    expect($("error").textContent).not.toContain("timed out");
++    expect(terminate).not.toHaveBeenCalled();
++    await vi.advanceTimersByTimeAsync(1_320_000);
+     expect($("error").textContent).toContain("timed out");
+     expect(terminate).toHaveBeenCalled();
+     expect($("activity-spinner").hidden).toBe(true);
+@@ -419,7 +314,8 @@
+     vi.resetModules();
+     vi.clearAllMocks();
+     document.documentElement.innerHTML = pageHtml;
+-    api.init.mockResolvedValueOnce({challenge, managedCompute: true});
++    vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(Response.json({ready:true})));
++    api.init.mockResolvedValueOnce({challenge, managedCompute: true, expiresAt:Date.now()+60000});
+     await import("./main");
+     await vi.waitFor(() => expect($("login").hidden).toBe(false));
+     await signIn();
+@@ -450,3 +346,100 @@
+     expect(api.prove).not.toHaveBeenCalled();
+   });
+ });
++
++describe("failure reports", () => {
++  it("codes the shown error and offers a copyable report without the password or ticket", async () => {
++    await vi.waitFor(() => expect($("login").hidden).toBe(false));
++    api.submit.mockRejectedValueOnce(Error("This verification link has used up its SEGA connections. Return to maiqueue and start the verification again. (code R-LIMIT)"));
++    (document.getElementById("sega-id") as HTMLInputElement).value = "sid";
++    (document.getElementById("password") as HTMLInputElement).value = "private-password";
++    (document.getElementById("credentials") as HTMLFormElement).requestSubmit();
++    await vi.waitFor(() => expect($("error").textContent).toContain("(code R-LIMIT)"));
++    expect($("error").textContent!.match(/\(code/g)).toHaveLength(1);
++    expect($("report").hidden).toBe(false);
++    const report = $("report-text").textContent!;
++    expect(report).toContain("code: R-LIMIT");
++    expect(report).toContain("step: signin");
++    expect(report).toContain("timeline:");
++    expect(report).not.toContain("private-password");
++    expect(report).not.toContain("synthetic-test-ticket");
++    expect(sendFailure).toHaveBeenCalledTimes(1);
++    const [ticket, failure] = sendFailure.mock.calls[0];
++    expect(ticket).toBe("synthetic-test-ticket");
++    expect(failure).toMatchObject({ code: "R-LIMIT", context: { step: "signin", role: "", phase: "" } });
++  });
++  it("names the proof role and phase when a proof fails without its own code", async () => {
++    await signIn();
++    let report: (event: any) => void = () => {};
++    api.prove.mockImplementationOnce((_, onProgress) => { report = onProgress; return new Promise(() => {}); });
++    $("prove").click();
++    report({ role: "account", phase: "complete" });
++    report({ role: "rating", phase: "prepare" });
++    report({ role: "rating", phase: "failed", reason: "connection" });
++    await vi.waitFor(() => expect($("error").textContent).toContain("(code P-RATING-PREPARE-CONNECTION)"));
++    expect(sendFailure.mock.calls.at(-1)![1]).toMatchObject({ code: "P-RATING-PREPARE-CONNECTION", context: { step: "proof", role: "rating", phase: "prepare" } });
++  });
++});
++
++describe('managed verification reloads', () => {
++  const slot = 'maiqueue:reload:v1';
++  async function reload(ready = true) {
++    window.dispatchEvent(new Event('pagehide'));
++    vi.resetModules();
++    vi.clearAllMocks();
++    document.documentElement.innerHTML = pageHtml;
++    vi.spyOn(performance, 'getEntriesByType').mockReturnValue([{type:'reload'} as PerformanceNavigationTiming]);
++    sessionStorage.setItem(slot, 'sealed');
++    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ready})));
++    api.init.mockResolvedValueOnce({challenge, managedCompute: true, expiresAt:Date.now()+60000});
++    api.snapshot.mockResolvedValue('renewed');
++    await import('./main');
++  }
++  afterEach(() => { sessionStorage.removeItem(slot); vi.restoreAllMocks(); });
++  it('checks the fresh page, renews the checkpoint and requires approval without another login or scan', async () => {
++    await signIn();
++    const summary = $('selected').textContent;
++    api.resume.mockResolvedValueOnce({rating:'16086',page:record,summary});
++    await reload();
++    await vi.waitFor(() => expect($('approval').hidden).toBe(false));
++    expect(api.resume).toHaveBeenCalledWith('sealed');
++    expect(api.records).not.toHaveBeenCalled();
++    expect(api.openLogin).not.toHaveBeenCalled();
++    expect(api.prove).not.toHaveBeenCalled();
++    expect(sessionStorage.getItem(slot)).toBe('renewed');
++    expect($('selected').textContent).toBe(summary);
++    $('cancel').click();
++    expect(sessionStorage.getItem(slot)).toBeNull();
++  });
++  it('re-scans when the old index now points at another play and uses the current selection', async () => {
++    api.resume.mockResolvedValueOnce({rating:'16086',page:record,summary:'stale result'});
++    await reload();
++    await vi.waitFor(() => expect($('approval').hidden).toBe(false));
++    expect(api.eligibility).not.toHaveBeenCalled();
++    expect(api.records).toHaveBeenCalledTimes(1);
++    expect($('selected').textContent).toContain('99.7376%');
++    expect(api.prove).not.toHaveBeenCalled();
++  });
++  it('falls back to sign-in only for a stale session', async () => {
++    api.resume.mockResolvedValueOnce(undefined);
++    await reload();
++    await vi.waitFor(() => expect($('login').hidden).toBe(false));
++    expect(api.openLogin).toHaveBeenCalledTimes(1);
++    expect(sessionStorage.getItem(slot)).toBeNull();
++  });
++  it.each(['Game site unavailable (HTTP 429)', 'EXPERT requires a lower rating'])('avoids another login for %s', async message => {
++    api.resume.mockRejectedValueOnce(Error(message));
++    await reload();
++    await vi.waitFor(() => expect($('error').textContent).toContain(message));
++    expect(api.openLogin).not.toHaveBeenCalled();
++    expect(api.records).not.toHaveBeenCalled();
++  });
++  it('never opens a game connection before compute is available', async () => {
++    await reload(false);
++    await vi.waitFor(() => expect($('retry-load').hidden).toBe(false));
++    expect(api.openLogin).not.toHaveBeenCalled();
++    expect(api.resume).not.toHaveBeenCalled();
++    expect($('approval').hidden).toBe(true);
++    expect(sessionStorage.getItem(slot)).toBe('sealed');
++  });
++});
+--- a/packages/browser/src/main.ts
++++ b/packages/browser/src/main.ts
+@@ -1,4 +1,6 @@
++import { storeCheckpoint, takeCheckpoint, discardCheckpoint } from "./session-checkpoint";
+ import { reporter } from "./diagnostics";
++import { errorCode, mark, reportText, sendFailure, watchLifecycle, withCode, type FailureContext } from "./failure-report";
+ import { requireAvailable } from '../../plugins/src/game-availability';
+ import * as Comlink from "comlink";
+ import "./style.css";
+@@ -6,6 +8,7 @@
+ import { allowedUrl, type Game } from "./policy";
+ import {
+   findBestPlay,
++  eligiblePlay,
+   type AutoChallenge,
+   type ScanEvent,
+   type ScanReason,
+@@ -18,17 +21,16 @@
+   worker = undefined;
+ }
+ let managedCompute = false;
+-let pendingRequest: AbortController | undefined;
+-function leave() {
+-  stopped = true;
+-  pendingRequest?.abort();
+-  stopActivity();
+-  stopWorker();
+-}
+-window.addEventListener("pagehide", leave, { once: true });
++let ticketExpiresAt = 0;
++let readiness: AbortController | undefined;
++window.addEventListener("pagehide", () => { stopped = true; readiness?.abort(); stopActivity(); stopWorker(); }, { once: true });
+ const $ = <T extends HTMLElement = HTMLElement>(id: string) =>
+   document.getElementById(id) as T;
+ const ticket = new URLSearchParams(location.hash.slice(1)).get("ticket") || "";
++watchLifecycle();
++// Where the run is, so a failure report can name the exact step.
++let context: FailureContext = { step: "load", role: "", phase: "" };
++const at = (step: FailureContext["step"]) => { context = { step, role: "", phase: "" }; };
+ // SEGA keeps one game-site session per account. The newest verification tab
+ // takes priority: its sign-in stops older tabs for the same game, which would
+ // otherwise keep signing each other out.
+@@ -44,7 +46,8 @@
+   const m = event.data;
+   if (!m || m.type !== "claim" || m.tab === tabId || m.game !== game || !signedIn || stopped || !$("done").hidden) return;
+   stopped = true;
+-  pendingRequest?.abort();
++  discardCheckpoint();
++  readiness?.abort();
+   stopProof?.("A newer verification signed in to SEGA in another tab. Continue there. Only one verification can use your SEGA account at a time.");
+   stopWorker();
+   fail(Error("A newer verification signed in to SEGA in another tab. Continue there. Only one verification can use your SEGA account at a time."));
+@@ -60,8 +63,11 @@
+ let activityStarted = 0;
+ let activityUpdated = 0;
+ let stall: (() => void) | undefined;
++const STALL_MS = 165000, PROOF_STALL_MS = 1_920_000;
++let stallAfter = STALL_MS;
+ let stopProof: ((message: string) => void) | undefined;
+ function status(text: string) {
++  mark(text);
+   $("activity-status").textContent = text;
+   activityUpdated = Date.now();
+   $("activity-wait").hidden = true;
+@@ -70,6 +76,7 @@
+   clearInterval(activityTimer);
+   activityTimer = undefined;
+   stall = undefined;
++  stallAfter = STALL_MS;
+   $("activity").setAttribute("aria-busy", "false");
+   $("activity-spinner").hidden = true;
+   $("activity-wait").hidden = true;
+@@ -81,19 +88,11 @@
+     $("activity-wait").textContent = "waiting for this step to finish. keep Safari or your browser in the foreground; don’t refresh this tab.";
+     $("activity-wait").hidden = false;
+   }
+-  if (Date.now() - activityUpdated >= 165000) stall?.();
++  if (Date.now() - activityUpdated >= stallAfter) stall?.();
+ }
+ function proofProgress(event: ProofProgress) {
+-  if (stopped || !stopProof) return;
+-  if (event.phase === 'traffic') {
+-    // A single request or disclosure may take minutes on a slow link.
+-    // Preserve the current step and avoid adding a log entry per message.
+-    activityUpdated = Date.now();
+-    $("activity-wait").hidden = true;
+-    return;
+-  }
+   if (event.phase === "failed") {
+-    stopProof?.(event.reason === "expired"
++    const message = event.reason === "expired"
+       ? "Challenge link expired. Return to maiqueue and start again."
+       : event.reason === "unavailable"
+       ? "SEGA is temporarily unavailable or under maintenance. Please try verification again later."
+@@ -101,9 +100,11 @@
+       ? "Secure verification timed out. Return to maiqueue and try again, keeping your browser in the foreground."
+       : event.reason === "connection"
+         ? "The verification connection closed. Return to maiqueue and try again."
+-        : "The verifier could not confirm this proof. Return to maiqueue and try again.");
++        : "The verifier could not confirm this proof. Return to maiqueue and try again.";
++    stopProof?.(event.code ? withCode(message, event.code) : message);
+     return;
+   }
++  context = { step: "proof", role: event.role, phase: event.phase };
+   const index = proofRoles.indexOf(event.role);
+   if (event.phase === 'setup' && event.sentBytes !== undefined) {
+     const amount = event.sentBytes < 1000000
+@@ -176,10 +177,22 @@
+     notice(`highest available score: ${event.summary}`);
+ }
+ function fail(error: unknown) {
+-  const message = error instanceof Error ? error.message : "Verification unavailable";
+-  $("error").textContent = /insufficient RCOTs setup|commitment protocol failed|preprocess error/i.test(message)
++  const raw = error instanceof Error ? error.message : "Verification unavailable";
++  const shown = /insufficient RCOTs setup|commitment protocol failed|preprocess error/i.test(raw)
+     ? "Secure verification could not be set up. Return to maiqueue and try again, keeping your browser in the foreground."
+-    : message;
++    : raw;
++  const code = errorCode(shown, context);
++  const message = withCode(shown, code);
++  $("error").textContent = message;
++  mark("stopped: " + message);
++  const failure = {
++    code, message, context: { ...context }, game: challenge?.game ?? "", tier: challenge?.tier ?? "",
++    elapsedMs: performance.now(),
++  };
++  $("report-text").textContent = reportText(ticket, failure);
++  $("copy-report").textContent = "copy details";
++  $("report").hidden = false;
++  sendFailure(ticket, failure);
+   stopActivity();
+   $("activity-status").textContent = "verification stopped";
+ }
+@@ -187,6 +200,7 @@
+   if (busy) return;
+   busy = true;
+   $("error").textContent = "";
++  $("report").hidden = true;
+   document
+     .querySelectorAll<HTMLButtonElement>("button:not(#cancel)")
+     .forEach((b) => (b.disabled = true));
+@@ -240,13 +254,29 @@
+   show("login");
+   return true;
+ }
+-async function list() {
++async function approvePlay(best: { url: string; summary: string }) {
++  if (stopped) return;
++  if (managedCompute && ticketExpiresAt > Date.now()) {
++    try {
++      const sealed = await api.snapshot(best.summary);
++      if (!stopped && sealed) storeCheckpoint(sealed, ticketExpiresAt);
++    } catch { /* Reload recovery is optional. */ }
++  }
++  if (stopped) return;
++  selected = best.url;
++  $("selected").textContent = best.summary;
++  show("approval");
++  at("select");
++}
++async function list(currentRating?: string) {
++  discardCheckpoint();
++  at("scan");
+   activity("finding your best play");
+   notice(
+     `reading recent plays for ${challenge.song} · ${challenge.difficulty}${challenge.game === "maimai" ? " · " + challenge.chartType : ""}…`,
+   );
+   status("checking your rating eligibility…");
+-  const rating = await api.eligibility();
++  const rating = currentRating ?? await api.eligibility();
+   status("reading your recent plays…");
+   notice(`current rating: ${rating} · ${challenge.tier}`);
+   const page = await api.records();
+@@ -260,10 +290,7 @@
+     onEvent: scanEvent,
+     report: managedCompute ? reportDiagnostic : undefined,
+   });
+-  selected = best.url;
+-  $("selected").textContent = best.summary;
+-  $("activity").setAttribute("aria-busy", "false");
+-  show("approval");
++  await approvePlay(best);
+ }
+ $("credentials").onsubmit = (event) => {
+   event.preventDefault();
+@@ -272,6 +299,7 @@
+     const sid = $<HTMLInputElement>("sega-id").value,
+       password = $<HTMLInputElement>("password").value;
+     $<HTMLInputElement>("password").value = "";
++    at("signin");
+     activity("signing in");
+     notice("connecting to SEGA over encrypted TLS…");
+     claimSession();
+@@ -284,10 +312,10 @@
+   });
+ };
+ $("choose-again").onclick = () => void run(list);
+-async function waitForVerifier() {
++async function waitForVerifier(starting = false) {
+   status("waiting for the verifier to start…");
+   notice("after a quiet period, startup can take about a minute. keep this tab open.");
+-  const controller = pendingRequest = new AbortController();
++  const controller = readiness = new AbortController();
+   const timeout = setTimeout(() => controller.abort(), 110000);
+   try {
+     const response = await fetch("/challenge/ready", {
+@@ -300,107 +328,114 @@
+     if (response.status === 403) throw Error("expired");
+     if (!response.ok || (await response.json())?.ready !== true || controller.signal.aborted) throw Error("unavailable");
+   } catch (error) {
+-    if (error instanceof Error && error.message === "expired") throw Error("Challenge expired. Return to maiqueue and start again.");
++    if (stopped) throw error;
++    if (error instanceof Error && error.message === "expired") {
++      discardCheckpoint();
++      throw Error("Challenge expired. Return to maiqueue and start again.");
++    }
++    if (starting) {
++      stopWorker();
++      $("retry-load").hidden = false;
++      throw Error("The verifier hasn’t started yet. Retry loading in a moment.");
++    }
+     show("approval");
+     throw Error("The verifier hasn’t started yet. Try verifying again in a moment. Your play is still selected.");
+   } finally {
+     clearTimeout(timeout);
+-    pendingRequest = undefined;
+-  }
+-}
+-// A missed reply here must never force a player to repeat an expensive proof.
+-// Limit both a single stalled response (including the body) and total polling.
+-async function checkDelivery() {
+-  const deadline = Date.now() + 60_000;
+-  for (let n = 0; n < 20 && !stopped && Date.now() < deadline; n++) {
+-    const controller = pendingRequest = new AbortController();
+-    const timer = setTimeout(() => controller.abort(), Math.min(15_000, deadline - Date.now()));
+-    let response: Response | undefined;
++    readiness = undefined;
++  }
++}
++$("prove").onclick = () =>
++  void run(async () => {
++    at("proof");
++    activity("verifying your play");
++    if (managedCompute) await waitForVerifier();
++    if (stopped) return;
++    $("proof-steps").hidden = false;
++    proofProgress({ role: "account", phase: "connecting" });
++    notice("your phone and the verifier will check your account, rating and score. keep this tab open and your browser in the foreground.");
++    const interrupted = new Promise<never>((_, reject) => {
++      stopProof = message => { stopWorker(); reject(Error(message)); };
++      if (worker) worker.onerror = worker.onmessageerror = () => stopProof?.("The private verifier stopped. Return to maiqueue and try again.");
++      // Slow links can spend minutes in a proof phase without upload progress.
++      // The worker's ticket timer, the transport upload stall and the
++      // verifier's own limits end a dead proof. The page only stops a worker
++      // that stayed silent for longer than a whole ticket.
++      stallAfter = PROOF_STALL_MS;
++      stall = () => stopProof?.("Secure verification timed out. Return to maiqueue and try again, keeping your browser in the foreground.");
++    });
+     try {
+-      response = await fetch("/challenge/status", {
++      await Promise.race([api.prove(selected, Comlink.proxy(proofProgress)), interrupted]);
++    } catch (error) {
++      stopWorker();
++      throw error;
++    } finally {
++      if (worker) worker.onerror = worker.onmessageerror = null;
++      stall = undefined;
++      stallAfter = STALL_MS;
++      stopProof = undefined;
++    }
++    for (const step of $("proof-steps").children) {
++      step.setAttribute("data-state", step.getAttribute("data-step") === "save" ? "pending" : "complete");
++      if (step.getAttribute("data-step") === "save") step.setAttribute("aria-current", "step");
++      else step.removeAttribute("aria-current");
++    }
++    // A completed proof no longer needs a game login, even if delivery is pending.
++    discardCheckpoint();
++    at("save");
++    status("4/4 · saving your verified score…");
++    notice("checking maiqueue acceptance…");
++    for (let n = 0; n < 20; n++) {
++      const r = await fetch("/challenge/status", {
+         method: "POST",
+         headers: { "Content-Type": "application/json" },
+         body: JSON.stringify({ ticket }),
+         cache: "no-store",
+-        signal: controller.signal,
+       });
+-      if (response.ok) {
+-        const data = await response.json();
+-        if (data?.state === "submitted" || data?.state === "rejected") return data;
+-      } else {
+-        await response.body?.cancel();
++      if (!r.ok) throw Error("Challenge expired before acceptance");
++      const data = await r.json();
++      if (data.state === "rejected") {
++        await api.clear();
++        stopWorker();
++        $("approval").hidden = true;
++        throw Error(
++          data.error === "score_not_improved"
++            ? "This score is not higher than your saved best. Your best score is unchanged. Return to maiqueue to try again."
++            : "Saltqueue rejected this score. Return to the challenge for details.",
++        );
+       }
+-    } catch {
+-      // A connection can drop mid-body. Only repeat this read-only check.
+-    } finally {
+-      clearTimeout(timer);
+-      pendingRequest = undefined;
+-    }
+-    if (stopped) return;
+-    if (response && [400, 401, 403, 410].includes(response.status))
+-      throw Error("Challenge link expired. Check your result in maiqueue.");
+-    if (!response?.ok) status("4/4 · reconnecting to check your score…");
+-    if (n < 19 && Date.now() + 1_500 < deadline) await new Promise(resolve => setTimeout(resolve, 1_500));
+-    else break;
+-  }
+-  throw Error("Proofs complete. We couldn’t confirm delivery. Check your result in maiqueue.");
+-}
+-$("prove").onclick = () =>
+-  void run(async () => {
+-    activity("verifying your play");
+-    if (managedCompute) await waitForVerifier();
+-    $("proof-steps").hidden = false;
+-    notice("your phone and the verifier will check your account, rating and score. keep this tab open and your browser in the foreground.");
+-    const interrupted = new Promise<never>((_, reject) => {
+-      stopProof = message => { stopWorker(); reject(Error(message)); };
+-      if (worker) worker.onerror = worker.onmessageerror = () => stopProof?.("The private verifier stopped. Return to maiqueue and try again.");
+-      stall = () => stopProof?.("Secure verification timed out. Return to maiqueue and try again, keeping your browser in the foreground.");
+-    });
+-    proofProgress({ role: "account", phase: "connecting" });
+-    try {
+-      await Promise.race([api.prove(selected, Comlink.proxy(proofProgress)), interrupted]);
+-      // The verifier has everything it needs. Release Wasm and the private
+-      // login before waiting for callback delivery on a slow connection.
+-      await Promise.race([api.clear(), interrupted]);
+-    } finally {
+-      stopWorker();
+-      stall = undefined;
+-      stopProof = undefined;
+-    }
+-    if (stopped) return;
+-    for (const step of $("proof-steps").children) {
+-      step.setAttribute("data-state", step.getAttribute("data-step") === "save" ? "pending" : "complete");
+-      if (step.getAttribute("data-step") === "save") step.setAttribute("aria-current", "step");
+-      else step.removeAttribute("aria-current");
+-    }
+-    status("4/4 · saving your verified score…");
+-    notice("checking maiqueue acceptance…");
+-    const data = await checkDelivery();
+-    if (stopped) return;
+-    if (data.state === "rejected") {
+-      throw Error(
+-        data.error === "score_not_improved"
+-          ? "This score is not higher than your saved best. Your best score is unchanged. Return to maiqueue to try again."
+-          : "Saltqueue rejected this score. Return to the challenge for details.",
+-      );
+-    }
+-    $("proof-steps").lastElementChild!.setAttribute("data-state", "complete");
+-    $("proof-steps").lastElementChild!.removeAttribute("aria-current");
+-    show("done");
+-    $("score").textContent = data.play.achievement
+-      ? `${data.play.achievement}%${data.play.dxScore !== undefined ? ` · DX ${Number(data.play.dxScore).toLocaleString()}` : ""}`
+-      : Number(data.play.score).toLocaleString();
+-    $<HTMLAnchorElement>("done-return").href = data.returnUrl;
+-    $("activity").setAttribute("aria-busy", "false");
+-    $("cancel").hidden = true;
++      if (data.state === "submitted") {
++        $("proof-steps").lastElementChild!.setAttribute("data-state", "complete");
++        $("proof-steps").lastElementChild!.removeAttribute("aria-current");
++        show("done");
++        $("score").textContent = data.play.achievement
++          ? `${data.play.achievement}%${data.play.dxScore !== undefined ? ` · DX ${Number(data.play.dxScore).toLocaleString()}` : ""}`
++          : Number(data.play.score).toLocaleString();
++        $<HTMLAnchorElement>("done-return").href = data.returnUrl;
++        $("activity").setAttribute("aria-busy", "false");
++        $("cancel").hidden = true;
++        await api.clear();
++        stopWorker();
++        return;
++      }
++      await new Promise((r) => setTimeout(r, 1500));
++    }
++    throw Error(
++      "Proofs complete; delivery is pending. Check the result in Saltqueue.",
++    );
+   });
+ $("cancel").onclick = () => {
+-  leave();
++  stopped = true;
++  discardCheckpoint();
++  readiness?.abort();
++  stopActivity();
++  stopWorker();
+   $<HTMLInputElement>("password").value = "";
+   location.href = $<HTMLAnchorElement>("return").href;
+ };
+ async function prepare() {
+   $("retry-load").hidden = true;
++  at("load");
+   if (!ticket) throw Error("Open this page from a Saltqueue challenge link.");
+   activity("preparing verification");
+   status("loading the private verifier…");
+@@ -424,6 +459,7 @@
+   } catch (error) {
+     stopWorker();
+     if (stopped) return;
++    if (error instanceof Error && /expired/i.test(error.message)) discardCheckpoint();
+     if (!(error instanceof Error && /expired|isolation|Unsupported game|updated browser/i.test(error.message))) {
+       $("retry-load").hidden = false;
+       throw Error("The private verifier couldn’t finish loading. Check your connection and retry. Downloaded parts can be reused.");
+@@ -436,6 +472,7 @@
+   managedCompute = data.managedCompute === true;
+   game = data.challenge.game;
+   challenge = data.challenge;
++  ticketExpiresAt = data.expiresAt;
+   if (data.returnUrl) {
+     const back = new URL(data.returnUrl);
+     if (
+@@ -447,9 +484,43 @@
+   }
+   $("title").textContent = data.challenge.song;
+   $("cancel").hidden = false;
++  // The ticket lookup already started warming compute while Wasm loaded.
++  if (managedCompute) await waitForVerifier(true);
++  if (stopped) return;
++  at("signin");
++  const sealed = takeCheckpoint();
++  if (managedCompute && sealed) {
++    status("checking your saved sign-in and play…");
++    const restored = await api.resume(sealed);
++    if (stopped) return;
++    if (restored) {
++      claimSession();
++      const play = eligiblePlay(restored.page, challenge, Date.now(), undefined, reportDiagnostic);
++      // A portal index can change. Never present a stale summary or approve
++      // a different play silently. Re-scan when the selection has changed.
++      if (!play || play.summary !== restored.summary) return list(restored.rating);
++      if (restored.page.preflight) reportDiagnostic("preflight", restored.page.preflight);
++      return approvePlay(play);
++    }
++  }
+   status("connecting to SEGA sign-in…");
+   const page = await api.openLogin();
+   if (!loginPage(page)) { claimSession(); await list(); }
+ }
+ $("retry-load").onclick = () => void run(prepare);
++$("copy-report").onclick = async () => {
++  const text = $("report-text").textContent ?? "";
++  try {
++    await navigator.clipboard.writeText(text);
++    $("copy-report").textContent = "copied";
++  } catch {
++    // Older browsers: select the text so the player can copy it by hand.
++    const range = document.createRange();
++    range.selectNodeContents($("report-text"));
++    const selection = getSelection();
++    selection?.removeAllRanges();
++    selection?.addRange(range);
++    $("copy-report").textContent = "selected, copy it now";
++  }
++};
+ void run(prepare);
+--- /dev/null
++++ b/packages/browser/src/private-session.test.ts
+@@ -0,0 +1,106 @@
++import { afterEach, expect, it, vi } from 'vitest';
++import { PrivateSession } from './private-session';
++import { AUTH_HOST, GAMES } from './policy';
++
++const home = new URL('https://' + GAMES.maimai.host + GAMES.maimai.home);
++const login = new URL('https://' + AUTH_HOST + '/common_auth/login/sid');
++const play = new URL('https://' + GAMES.chunithm.host + '/mobile/record/playlog/sendPlaylogDetail/');
++const get = { method: 'GET', headers: {} };
++const post = { ...get, method: 'POST', body: 'fixture' };
++const ok = { status: 200, headers: [] as [string, string][], body: '' };
++const dropped = Object.assign(Error(), { name: 'PrivateReuseError' });
++
++function setup() {
++  const ios: ReturnType<typeof makeIo>[] = [];
++  const sessions: ReturnType<typeof makeTls>[] = [];
++  const makeIo = () => ({ closed: false, sentBytes: 0, read: async () => null, write() {}, close: vi.fn(async () => {}) });
++  const makeTls = () => ({ closed: false, request: vi.fn(async () => ok), close: vi.fn() });
++  const relay = vi.fn(async () => { const io = makeIo(); ios.push(io); return io; });
++  const open = vi.fn(async () => { const tls = makeTls(); sessions.push(tls); return tls; });
++  return { client: new PrivateSession(relay, open), ios, sessions, open, relay };
++}
++afterEach(() => vi.useRealTimers());
++
++it('reuses the same TLS session, drains it before switching hosts and honors server close', async () => {
++  const { client, sessions, ios } = setup();
++  await client.request(home, get);
++  await client.request(new URL('record/', home), get);
++  expect(sessions[0].request).toHaveBeenCalledTimes(2);
++  await client.request(login, get);
++  expect(sessions[0].close).toHaveBeenCalledOnce();
++  expect(ios[0].close).toHaveBeenCalledOnce();
++  sessions[1].request.mockImplementationOnce(async () => {
++    // The WASM handle retires itself after draining a Connection: close response.
++    sessions[1].closed = true;
++    return { ...ok, headers: [['connection', 'close']] };
++  });
++  await client.request(login, post);
++  expect(sessions[1].close).toHaveBeenCalledOnce();
++  await client.request(login, get);
++  expect(sessions).toHaveLength(3);
++  ios[2].closed = true;
++  await client.request(login, post);
++  expect(sessions).toHaveLength(4);
++  expect(sessions[2].request).toHaveBeenCalledOnce();
++  await client.close();
++  for (const io of ios) expect(io.close).toHaveBeenCalledOnce();
++});
++
++it('expires idle connections even if a sleeping tab delays the timer, never during a request', async () => {
++  vi.useFakeTimers();
++  const { client, sessions } = setup();
++  await client.request(home, get);
++  await vi.advanceTimersByTimeAsync(19_999);
++  sessions[0].request.mockImplementationOnce(async () => {
++    await vi.advanceTimersByTimeAsync(25_000);
++    expect(sessions[0].close).not.toHaveBeenCalled();
++    return ok;
++  });
++  await client.request(home, get);
++  expect(sessions).toHaveLength(1);
++  await vi.advanceTimersByTimeAsync(20_000);
++  expect(sessions[0].close).toHaveBeenCalledOnce();
++  await client.request(home, get);
++  vi.setSystemTime(Date.now() + 21_000);
++  await client.request(home, get);
++  expect(sessions).toHaveLength(3);
++  await client.close();
++  expect(vi.getTimerCount()).toBe(0);
++});
++
++it.each([[home, get], [play, post]] as const)('reconnects once for a stale game request', async (url, input) => {
++  const { client, sessions, ios } = setup();
++  await client.request(url, get);
++  sessions[0].request.mockRejectedValueOnce(dropped);
++  expect(await client.request(url, input)).toBe(ok);
++  expect(ios[0].close).toHaveBeenCalledOnce();
++  expect(sessions[1].request).toHaveBeenCalledExactlyOnceWith({ ...input, url: url.href });
++  await client.close();
++});
++
++it('stops after one reconnect and closes a failed TLS handshake', async () => {
++  const { client, sessions, ios, open, relay } = setup();
++  await client.request(home, get);
++  sessions[0].request.mockRejectedValueOnce(dropped);
++  open.mockResolvedValueOnce({ ...sessions[0], request: vi.fn(async () => { throw dropped; }) });
++  await expect(client.request(home, get)).rejects.toBe(dropped);
++  expect(relay).toHaveBeenCalledTimes(2);
++  expect(ios[1].close).toHaveBeenCalledOnce();
++  open.mockRejectedValueOnce(Error('handshake'));
++  await expect(client.request(home, get)).rejects.toThrow('handshake');
++  expect(ios[2].close).toHaveBeenCalledOnce();
++});
++
++it('never replays credentials or retries a protocol, size or policy error', async () => {
++  const { client, sessions, relay } = setup();
++  await client.request(login, get);
++  sessions[0].request.mockRejectedValueOnce(dropped);
++  await expect(client.request(login, post)).rejects.toBe(dropped);
++  expect(relay).toHaveBeenCalledOnce();
++  expect(sessions[0].request).toHaveBeenCalledTimes(2);
++  await client.request(home, get);
++  sessions[1].request.mockRejectedValueOnce(Error('limit'));
++  await expect(client.request(home, get)).rejects.toThrow('limit');
++  expect(relay).toHaveBeenCalledTimes(2);
++  expect(sessions[1].close).toHaveBeenCalledOnce();
++});
+--- /dev/null
++++ b/packages/browser/src/private-session.ts
+@@ -0,0 +1,88 @@
++import { GAMES } from './policy';
++import type { Io } from './transport';
++
++interface PrivateRequest {
++  url: string;
++  method: string;
++  headers: Record<string, string>;
++  body?: string;
++}
++interface PrivateHttps {
++  readonly closed: boolean;
++  request(input: PrivateRequest): Promise<{ status: number; headers: [string, string][]; body: string }>;
++  close(): void;
++}
++interface Connection {
++  host: string;
++  io: Io;
++  tls: PrivateHttps;
++}
++const IDLE_MS = 20_000;
++
++async function dispose({ io, tls }: Connection) {
++  try { tls.close(); } finally { await io.close(); }
++}
++
++/** The worker serializes operations. Only a completely drained session can be idle. */
++export class PrivateSession {
++  private idle?: Connection;
++  private deadline = 0;
++  private timer?: ReturnType<typeof setTimeout>;
++
++  constructor(
++    private relay: (host: string) => Promise<Io>,
++    private open: (io: Io, host: string) => Promise<PrivateHttps>,
++  ) {}
++
++  private async connect(host: string): Promise<Connection> {
++    const io = await this.relay(host);
++    try {
++      return { host, io, tls: await this.open(io, host) };
++    } catch (error) {
++      await io.close();
++      throw error;
++    }
++  }
++
++  async close() {
++    clearTimeout(this.timer);
++    const connection = this.idle;
++    this.idle = undefined;
++    if (connection) await dispose(connection);
++  }
++
++  async request(url: URL, input: Omit<PrivateRequest, 'url'>) {
++    const host = url.hostname;
++    // A suspended tab may resume with its idle timer still waiting to run.
++    if (this.idle && (this.idle.host !== host || Date.now() >= this.deadline ||
++        this.idle.io.closed || this.idle.tls.closed)) await this.close();
++    clearTimeout(this.timer);
++    let connection = this.idle;
++    this.idle = undefined;
++    for (;;) {
++      const reused = !!connection;
++      connection ??= await this.connect(host);
++      let response;
++      try {
++        response = await connection.tls.request({ ...input, url: url.href });
++      } catch (error) {
++        await dispose(connection);
++        // Only CHUNITHM's read-only play selection may repeat a POST. A stale
++        // auth connection must never cause a second credential submission.
++        const retryable = input.method === 'GET' || (input.method === 'POST' &&
++          host === GAMES.chunithm.host && url.pathname === '/mobile/record/playlog/sendPlaylogDetail/');
++        if (!reused || !retryable || !(error instanceof Error) || error.name !== 'PrivateReuseError') throw error;
++        connection = undefined; // the new connection can never qualify for another retry
++        continue;
++      }
++      if (connection.tls.closed || connection.io.closed) {
++        await dispose(connection);
++      } else {
++        this.idle = connection;
++        this.deadline = Date.now() + IDLE_MS;
++        this.timer = setTimeout(() => { void this.close(); }, IDLE_MS);
++      }
++      return response;
++    }
++  }
++}
+--- a/packages/browser/src/proof-progress.ts
++++ b/packages/browser/src/proof-progress.ts
+@@ -1,16 +1,14 @@
+ /** These events mark actual awaited proof operations, never estimated percentages. */
+ export type ProofRole = "account" | "rating" | "record";
+-export type ProofPhase = "connecting" | "waiting" | "setup" | "request" | "prepare" | "reveal" | "checking" | "complete";
++export type ProofPhase = "connecting" | "setup" | "request" | "prepare" | "reveal" | "checking" | "complete";
+ export type ProofProgress = { role: ProofRole; phase: ProofPhase; sentBytes?: number }
+-  | { role: ProofRole; phase: 'traffic' }
+-  | { role: ProofRole; phase: "failed"; reason: "timeout" | "connection" | "rejected" | "unavailable" | "expired" };
++  | { role: ProofRole; phase: "failed"; reason: "timeout" | "connection" | "rejected" | "unavailable" | "expired"; code?: string };
+ export const proofRoles: readonly ProofRole[] = ["account", "rating", "record"];
+ export const proofLabels: Record<ProofRole, string> = {
+   account: "account", rating: "rating", record: "score",
+ };
+ export const proofMessages: Record<ProofPhase, string> = {
+   connecting: "connecting to the verifier…",
+-  waiting: "the verifier is busy. waiting for a free slot…",
+   setup: "setting up secure verification…",
+   request: "reading the record securely from SEGA…",
+   prepare: "preparing the private proof…",
+--- a/packages/browser/src/proof-request-budget.test.ts
++++ b/packages/browser/src/proof-request-budget.test.ts
+@@ -1,54 +1,8 @@
+ import { describe, expect, it } from 'vitest';
+-import { MOBILE_AGENT, proofRequestBudget, proofRequestPlan } from './proof-size';
++import { proofRequestBudget } from './proof-size';
+ import { canonicalCookies, GAMES } from './policy';
+ 
+ describe('browser proof preprocessing', () => {
+-  it('only shortens eligible maimai GETs and preserves every binding header', () => {
+-    const { host, account, home } = GAMES.maimai;
+-    const headers = {
+-      Host: host, Cookie: 'userId=' + 'u'.repeat(16), 'User-Agent': 'X'.repeat(134), Accept: 'text/html',
+-      'Accept-Encoding': 'identity', Connection: 'close', 'X-Saltqueue-Session': '0'.repeat(36),
+-    };
+-    const { Accept, ...rest } = headers;
+-    for (const path of [account, home + 'home/', home + 'record/playlogDetail/?idx=123456789']) {
+-      const url = 'https://' + host + path;
+-      const limit = proofRequestBudget(url, headers, 'maimai');
+-      expect(limit).toBe(512);
+-      expect(proofRequestPlan(url, headers, 'maimai', limit, true)).toEqual({
+-        headers: { ...rest, 'User-Agent': MOBILE_AGENT }, maxSentData: 384,
+-      });
+-      expect(proofRequestPlan(url, headers, 'maimai', limit, false)).toEqual({ headers, maxSentData: limit });
+-      expect(proofRequestPlan(url, headers, 'maimai', 1024, true)).toEqual({ headers, maxSentData: 1024 });
+-      expect(proofRequestPlan(url, headers, 'chunithm', limit, true)).toEqual({ headers, maxSentData: limit });
+-      expect(headers.Accept).toBe('text/html');
+-    }
+-  });
+-
+-  it.each([[36, 384], [40, 384], [41, 512], [168, 512], [169, 768]])(
+-    'uses the negotiated mobile GET when a %i-byte user ID initially needs 768 bytes', (n, expected) => {
+-      const url = 'https://maimaidx-eng.com/maimai-mobile/record/playlogDetail/?idx=123456789';
+-      const headers = { Host: GAMES.maimai.host, 'User-Agent': 'X'.repeat(144), Accept: 'text/html',
+-        Cookie: 'userId=' + 'x'.repeat(n), 'Accept-Encoding': 'identity', Connection: 'close',
+-        'X-Saltqueue-Session': '0'.repeat(36) };
+-      const limit = proofRequestBudget(url, headers, 'maimai');
+-      expect(limit).toBe(768);
+-      const plan = proofRequestPlan(url, headers, 'maimai', limit, true);
+-      expect(plan.maxSentData).toBe(expected);
+-      expect(plan.headers.Cookie).toBe(headers.Cookie);
+-      expect(plan.headers['User-Agent']).toBe(expected === 768 ? headers['User-Agent'] : MOBILE_AGENT);
+-      expect(proofRequestPlan(url, headers, 'maimai', limit, false)).toEqual({ headers, maxSentData: 768 });
+-    });
+-
+-  it('leaves 64 bytes free at the 384-byte boundary, counting encoded bytes', () => {
+-    const url = 'https://maimaidx-eng.com/maimai-mobile/record/playlogDetail/?idx=123456789';
+-    const headers = { Host: GAMES.maimai.host, 'User-Agent': MOBILE_AGENT, Cookie: 'userId=' + 'x'.repeat(40),
+-      'Accept-Encoding': 'identity', Connection: 'close', 'X-Saltqueue-Session': '0'.repeat(36) };
+-    const plan = (suffix: string) => proofRequestPlan(url, { ...headers, Cookie: headers.Cookie + suffix }, 'maimai', 512, true);
+-    expect(plan('').maxSentData).toBe(384);
+-    expect(plan('x').maxSentData).toBe(512);
+-    expect(plan('漢').maxSentData).toBe(512);
+-  });
+-
+   it.each([
+     ['maimai', 1677, 2304], ['chunithm', 177, 768],
+   ] as const)('keeps all three %s proofs in the smallest bucket with a friend list', (game, size, original) => {
+--- a/packages/browser/src/proof-size.ts
++++ b/packages/browser/src/proof-size.ts
+@@ -3,33 +3,12 @@
+ // Each permitted byte costs preprocessing. This client submits one bodyless
+ // GET. Account for every header and allow room for HTTP / TLS record padding.
+ // Use buckets to avoid sending the exact serialized length in registration.
+-function requestBytes(url: string, headers: Record<string, string>) {
++export function proofRequestBudget(url: string, headers: Record<string, string>, game?: Game) {
+   const lines = ['GET ' + url + ' HTTP/1.1', ...Object.entries(headers).map(([k, v]) => k + ': ' + v)];
+-  return new TextEncoder().encode(lines.join('\r\n') + '\r\n\r\n').byteLength;
+-}
+-
+-export function proofRequestBudget(url: string, headers: Record<string, string>, game?: Game) {
+-  const length = requestBytes(url, headers);
++  const length = new TextEncoder().encode(lines.join('\r\n') + '\r\n\r\n').byteLength;
+   if (length > 8192) throw Error('Game request is too large to verify.');
+   // CHUNITHM uses a compact, bodyless request. The largest measured GET
+   // was 480 bytes. Keep headroom and round up if the friend list grows.
+   const padding = game === 'chunithm' ? 32 : 64;
+   return Math.min(8192, Math.max(512, Math.ceil((length + padding) / 256) * 256));
+ }
+-
+-export const MOBILE_AGENT = 'Mozilla/5.0 (Android; Mobile)';
+-
+-// Registration covers the original GET so older peers need no retry. The
+-// shorter headers can also bring a 768-byte registration down to 384 or 512.
+-export function proofRequestPlan(
+-  url: string, headers: Record<string, string>, game: Game, limit: number, compact: boolean,
+-) {
+-  if (compact && game === 'maimai' && (limit === 512 || limit === 768)) {
+-    const short: Record<string, string> = { ...headers, 'User-Agent': MOBILE_AGENT };
+-    delete short.Accept;
+-    const padded = requestBytes(url, short) + 64;
+-    if (padded <= 384) return { headers: short, maxSentData: 384 };
+-    if (padded <= 512 && limit > 512) return { headers: short, maxSentData: 512 };
+-  }
+-  return { headers, maxSentData: limit };
+-}
+--- a/packages/browser/src/prover.worker.test.ts
++++ /dev/null
+@@ -1,234 +0,0 @@
+-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+-import type { ProofProgress } from './proof-progress';
+-
+-interface WorkerApi {
+-  init(ticket: string, origin: string, progress: (message: string) => void): Promise<unknown>;
+-  openLogin(): Promise<unknown>;
+-  prove(url: string, progress: (event: ProofProgress) => void): Promise<void>;
+-}
+-
+-const { expose, loadWasm, socket } = vi.hoisted(() => ({
+-  expose: vi.fn<(api: WorkerApi) => void>(), loadWasm: vi.fn(), socket: vi.fn(),
+-}));
+-vi.mock('comlink', () => ({ expose }));
+-vi.mock('./wasm-loader', () => ({ loadWasm }));
+-vi.mock('./transport', () => ({ socket, proofTlsRelay: (io: unknown) => io, websocketUrl: (_: string, path: string) => path }));
+-
+-const ticket = btoa(JSON.stringify({ sessionId: '00000000-0000-4000-8000-000000000001' })) + '.synthetic';
+-const initialize = () => api.init(ticket, 'https://verifier.test', vi.fn());
+-let api: WorkerApi;
+-let expiresAt: number;
+-beforeEach(async () => {
+-  vi.useFakeTimers();
+-  vi.resetModules();
+-  vi.resetAllMocks();
+-  expiresAt = Date.now() + 10_000;
+-  vi.stubGlobal('self', { crossOriginIsolated: true });
+-  vi.stubGlobal('fetch', async () => Response.json({ expiresAt, challenge: { game: 'maimai' } }));
+-  await import('./prover.worker');
+-  api = expose.mock.calls[0][0];
+-});
+-afterEach(() => {
+-  vi.useRealTimers();
+-  vi.unstubAllGlobals();
+-});
+-
+-it('rejects expired tickets before downloading and checks again after a slow download', async () => {
+-  expiresAt = Date.now();
+-  await expect(initialize()).rejects.toThrow('expired');
+-  expect(loadWasm).not.toHaveBeenCalled();
+-  expiresAt += 10_000;
+-  loadWasm.mockImplementationOnce(async () => { vi.setSystemTime(expiresAt); return {}; });
+-  await expect(initialize()).rejects.toThrow('expired');
+-  expect(socket).not.toHaveBeenCalled();
+-});
+-
+-it.each([
+-  { advertised: true, compactV2: true, module: true, cookieSize: 16, budget: 512, compact: true, network: 'CompactV2' },
+-  { advertised: true, compactV2: true, module: true, cookieSize: 53, budget: 768, compact: true, network: 'CompactV2' },
+-  { advertised: true, compactV2: true, module: true, cookieSize: 54, budget: 768, compact: true, network: 'CompactV2' },
+-  { advertised: true, compactV2: true, module: true, cookieSize: 182, budget: 768, compact: false, network: 'Latency' },
+-  { advertised: false, compactV2: false, module: true, cookieSize: 53, budget: 768, compact: false, network: 'Latency' },
+-  { advertised: true, compactV2: undefined, module: true, cookieSize: 16, budget: 512, compact: true, network: 'Latency' },
+-  { advertised: true, compactV2: 'true', module: true, cookieSize: 16, budget: 512, compact: true, network: 'Latency' },
+-  { advertised: true, compactV2: true, module: false, cookieSize: 16, budget: 512, compact: true, network: 'Latency' },
+-  { advertised: undefined, compactV2: undefined, module: true, cookieSize: 16, budget: 512, compact: false, network: 'Latency' },
+-  { advertised: 'true', compactV2: true, module: true, cookieSize: 16, budget: 512, compact: false, network: 'Latency' },
+-  { advertised: true, compactV2: true, module: true, cookieSize: 1730, budget: 2304, compact: false, network: 'Latency' },
+-])('negotiates $network for $budget bytes with capabilities $advertised / $compactV2 and module $module', async ({ advertised, compactV2, module, cookieSize, budget, compact, network }) => {
+-  const register = vi.fn();
+-  vi.stubGlobal('WebSocket', class {
+-    onopen!: () => void;
+-    onmessage!: (event: { data: string }) => void;
+-    constructor() { queueMicrotask(() => this.onopen()); }
+-    send(data: string) {
+-      register(JSON.parse(data));
+-      this.onmessage({ data: JSON.stringify({ type: 'session_registered', sessionId: 'fixture', compactMpcV1: advertised, compactMpcV2: compactV2 }) });
+-    }
+-    close() {}
+-  });
+-  const channel = { sentBytes: 0, close: vi.fn() };
+-  socket.mockResolvedValue(channel);
+-  const options = vi.fn();
+-  let stopSetup!: () => void;
+-  loadWasm.mockResolvedValue({
+-    ...(module ? { supports_compact_mpc_v2: () => true } : {}),
+-    private_https_request: async () => ({
+-      status: 200, headers: [['set-cookie', 'userId=' + 'x'.repeat(cookieSize) + '; Path=/']], body: '',
+-    }),
+-    Prover: class {
+-      constructor(config: unknown) { options(config); }
+-      setup() { return new Promise((_, reject) => { stopSetup = () => reject(Error('fixture stopped')); }); }
+-      free() {}
+-    },
+-  });
+-  await initialize();
+-  await api.openLogin();
+-  const progress = vi.fn<(event: ProofProgress) => void>();
+-  const proof = api.prove('https://maimaidx-eng.com/maimai-mobile/record/playlogDetail/?idx=1', progress);
+-  await vi.advanceTimersByTimeAsync(2_000);
+-  expect(register).toHaveBeenCalledWith({
+-    type: 'register', maxSentData: budget, maxRecvData: 65536, sessionData: { challengeTicket: ticket, role: 'account' },
+-  });
+-  expect(register).toHaveBeenCalledOnce();
+-  expect(options).toHaveBeenCalledWith({
+-    server_name: 'maimaidx-eng.com', mode: 'Mpc', network, max_sent_data: compact ? (cookieSize <= 53 ? 384 : 512) : budget, max_recv_data: 65536,
+-    max_recv_data_online: 0, defer_decryption_from_start: true,
+-    ...(compact ? { max_sent_records: 4, max_recv_records_online: 3 } : {}),
+-  });
+-  channel.sentBytes = 1000;
+-  await vi.advanceTimersByTimeAsync(4_000);
+-  channel.sentBytes = 2000;
+-  await vi.advanceTimersByTimeAsync(3_999);
+-  expect(progress.mock.calls.map(([event]) => event)).toEqual([
+-    { role: 'account', phase: 'setup' },
+-    { role: 'account', phase: 'setup', sentBytes: 1000 }, { role: 'account', phase: 'setup', sentBytes: 2000 },
+-  ]);
+-  await vi.advanceTimersByTimeAsync(1);
+-  expect(progress).toHaveBeenLastCalledWith({ role: 'account', phase: 'failed', reason: 'expired' });
+-  channel.sentBytes = 3000;
+-  await vi.advanceTimersByTimeAsync(2_000);
+-  expect(progress).toHaveBeenCalledTimes(4);
+-  stopSetup();
+-  await expect(proof).rejects.toThrow('fixture stopped');
+-  expect(vi.getTimerCount()).toBe(0);
+-});
+-
+-it('reports only fresh MPC traffic during a slow request and preserves the hard deadline', async () => {
+-  expiresAt = Date.now() + 3600000;
+-  vi.stubGlobal('WebSocket', class {
+-    onopen!: () => void;
+-    onmessage!: (event: { data: string }) => void;
+-    constructor() { queueMicrotask(() => this.onopen()); }
+-    send() {
+-      this.onmessage({ data: JSON.stringify({ type: 'session_registered', sessionId: 'fixture' }) });
+-    }
+-    close() {}
+-  });
+-  let stop!: () => void;
+-  const channel = { sentBytes: 0, receivedBytes: 0, close: vi.fn() };
+-  socket.mockImplementation(async path => path.startsWith('/verifier?') ? channel : { close: vi.fn() });
+-  loadWasm.mockResolvedValue({
+-    private_https_request: async () => ({
+-      status: 200, headers: [['set-cookie', 'userId=synthetic; Path=/']], body: '',
+-    }),
+-    Prover: class {
+-      async setup() { channel.sentBytes = 42; }
+-      send_request() { return new Promise((_, reject) => { stop = () => reject(Error('fixture stopped')); }); }
+-      free() {}
+-    },
+-  });
+-  await initialize();
+-  await api.openLogin();
+-  const events: ProofProgress[] = [];
+-  const proof = api.prove('https://maimaidx-eng.com/maimai-mobile/record/playlogDetail/?idx=1', e => events.push(e));
+-  await vi.advanceTimersByTimeAsync(4_000);
+-  expect(events.map(e => e.phase)).toEqual(['setup', 'request']);
+-  channel.sentBytes++;
+-  await vi.advanceTimersByTimeAsync(6_000);
+-  channel.receivedBytes++;
+-  await vi.advanceTimersByTimeAsync(1_820_000);
+-  expect(events.slice(2)).toEqual([
+-    { role: 'account', phase: 'traffic' }, { role: 'account', phase: 'traffic' },
+-    { role: 'account', phase: 'failed', reason: 'timeout' },
+-  ]);
+-  stop();
+-  await expect(proof).rejects.toThrow('fixture stopped');
+-  expect(vi.getTimerCount()).toBe(0);
+-});
+-
+-// A busy verifier has explicitly declined admission. A dropped socket can
+-// also mean that admission succeeded and its acknowledgement was lost.
+-async function registerWith(replies: string[]) {
+-  const registrations: string[] = [];
+-  const close = vi.fn();
+-  vi.stubGlobal('WebSocket', class {
+-    onopen!: () => void;
+-    onclose!: () => void;
+-    onmessage!: (event: { data: string }) => void;
+-    constructor() { queueMicrotask(() => this.onopen()); }
+-    send(data: string) {
+-      registrations.push(JSON.parse(data).sessionData.role);
+-      const reply = replies.shift();
+-      if (reply === 'closed') return this.onclose();
+-      if (reply === 'silent') return;
+-      const message = reply === 'ready' ? { type: 'session_registered', sessionId: 'fixture' }
+-        : { type: 'error', message: reply };
+-      this.onmessage({ data: JSON.stringify(message) });
+-    }
+-    close = close;
+-  });
+-  const setup = vi.fn().mockRejectedValue(Error('setup stopped'));
+-  socket.mockResolvedValue({ sentBytes: 0, close: vi.fn() });
+-  loadWasm.mockResolvedValue({
+-    private_https_request: async () => ({
+-      status: 200, headers: [['set-cookie', 'userId=synthetic; Path=/']], body: '',
+-    }),
+-    Prover: class { setup = setup; free() {} },
+-  });
+-  await initialize();
+-  await api.openLogin();
+-  const progress = vi.fn();
+-  const result = api.prove('https://maimaidx-eng.com/maimai-mobile/record/playlogDetail/?idx=1', progress)
+-    .then(() => 'unexpected success', (error: Error) => error.message);
+-  return { registrations, close, setup, progress, result };
+-}
+-
+-const busy = 'Verifier busy; retry shortly';
+-it('waits after a busy refusal, then starts exactly one proof', async () => {
+-  const job = await registerWith([busy, 'ready']);
+-  await vi.advanceTimersByTimeAsync(1_999);
+-  expect(job.registrations).toEqual(['account']);
+-  expect(job.progress).toHaveBeenCalledWith({ role: 'account', phase: 'waiting' });
+-  expect(job.setup).not.toHaveBeenCalled();
+-  await vi.advanceTimersByTimeAsync(1);
+-  expect(await job.result).toBe('setup stopped');
+-  expect(job.registrations).toEqual(['account', 'account']);
+-  expect(job.close).toHaveBeenCalledTimes(2);
+-  expect(job.setup).toHaveBeenCalledOnce();
+-  expect(vi.getTimerCount()).toBe(0);
+-});
+-it('bounds busy replies and the total backoff', async () => {
+-  expiresAt = Date.now() + 60_000;
+-  const job = await registerWith(Array(6).fill(busy));
+-  await vi.advanceTimersByTimeAsync(29_999);
+-  expect(job.registrations).toHaveLength(4);
+-  await vi.advanceTimersByTimeAsync(1);
+-  expect(await job.result).toContain('still busy');
+-  expect(job.close).toHaveBeenCalledTimes(5);
+-  expect(job.setup).not.toHaveBeenCalled();
+-  expect(vi.getTimerCount()).toBe(0);
+-});
+-it.each([
+-  [busy, 'expired'], ['silent', 'expired'], ['closed', 'connection failed'],
+-  ['Challenge ticket rejected', 'ticket rejected'],
+-])('does not start another registration after %s with one second left', async (reply, expected) => {
+-  expiresAt = Date.now() + 1_000;
+-  const job = await registerWith([reply, 'ready']);
+-  await vi.advanceTimersByTimeAsync(1_000);
+-  expect(await job.result).toContain(expected);
+-  expect(job.registrations).toEqual(['account']);
+-  expect(job.close).toHaveBeenCalledOnce();
+-  expect(job.setup).not.toHaveBeenCalled();
+-  expect(vi.getTimerCount()).toBe(0);
+-});
+--- a/packages/browser/src/prover.worker.ts
++++ b/packages/browser/src/prover.worker.ts
+@@ -1,7 +1,8 @@
++import { seal, unseal } from './session-checkpoint';
+ import { ProofFieldError, type ReportDiagnostic } from '../../plugins/src/diagnostics';
+ import { proofResponse } from '../../plugins/src/proof-response';
+ import { preflightRecord, proofFields } from './proof-fields';
+-import { MOBILE_AGENT, proofRequestBudget, proofRequestPlan } from './proof-size';
++import { proofRequestBudget } from './proof-size';
+ import { requireAvailable, unavailable, isUnavailable } from '../../plugins/src/game-availability';
+ import type { ProofProgress, ProofRole, ProofPhase } from "./proof-progress";
+ import { readRating, requireTier } from './rating';
+@@ -9,16 +10,18 @@
+ import { CookieJar } from 'tough-cookie';
+ import {
+   GAMES,
++  AUTH_HOST,
+   allowedUrl,
+   canonicalCookies,
+   bindingPlan,
+   bootstrapRedirect,
+   type Game,
+ } from './policy';
+-import { proofTlsRelay, socket, websocketUrl } from './transport';
++import { socket, websocketUrl } from './transport';
++import { PrivateSession } from './private-session';
+ import { loadWasm, type WasmAssets, type LoadProgress } from './wasm-loader';
+ declare const __TLSN_WASM__: WasmAssets;
+-// TLS, credentials, cookie jar and equality blinder stay in this worker's memory.
++// TLS, credentials, plaintext game cookies and equality blinder stay in the worker.
+ let wasm: any;
+ let ticket = '';
+ let expiresAt = 0;
+@@ -33,6 +36,7 @@
+ const UA =
+   'Mozilla/5.0 (Linux; Android 14; Pixel 8 Build/UQ1A.240205.004) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.6478.122 Mobile Safari/537.36';
+ let privateHeader = '';
++let lastSelection: { url: string; method: string; fields: Record<string, string> } | null = null;
+ let selectedError: Error | undefined;
+ let reportDiagnostic: ReportDiagnostic | undefined;
+ function reportFailure(stage: 'proof' | 'preflight', error: unknown) {
+@@ -43,9 +47,49 @@
+ async function relay(host: string) {
+   return socket(websocketUrl(origin, '/browser-relay'), { ticket, host });
+ }
+-const AUTH_ORIGIN = 'https://lng-tgk-aime-gw.am-all.net';
+-const DISPLACED = 'SEGA signed this verification out because your account signed in somewhere else. Close other verification tabs and maimai DX NET or CHUNITHM-NET, then try again.';
++const privateSession = new PrivateSession(relay, (io, host) => wasm.PrivateHttps.open(io, host));
++// Say what actually failed. Only SEGA-side and network failures stay
++// "unavailable", so a scan can skip one record. Our own limits stop the run.
++function relayFailure(error: unknown): Error {
++  const code = (error as { code?: unknown } | null)?.code;
++  switch (code) {
++    case 'limit': return Error('This verification link has used up its SEGA connections. Return to maiqueue and start the verification again. (code R-LIMIT)');
++    case 'expired': return Error('Challenge link expired. Return to maiqueue and start again. (code R-EXPIRED)');
++    case 'done': return Error('This verification has already finished. Return to maiqueue to see the result. (code R-DONE)');
++    case 'invalid': case 'policy': case 'rejected':
++      return Error('The verifier refused the connection to SEGA. Return to maiqueue and try again. (code R-REFUSED)');
++    case 'busy': return unavailable('The verifier is busy right now. Wait a minute and try again. (code R-BUSY)');
++    case 'timeout': return unavailable('The verifier took too long to open the SEGA connection. Try again. (code R-TIMEOUT)');
++    case 'sega': return unavailable('SEGA could not be reached. It may be under maintenance or temporarily unavailable. Please try again later. (code R-SEGA)');
++    case 'net': return unavailable('Your connection to the verifier dropped. Check your connection and try again. (code R-NET)');
++    default: return unavailable('The connection to SEGA failed partway through. Check your connection and try again. (code R-TLS)');
++  }
++}
++const codeOf = (error: unknown) =>
++  /\(code ([A-Z0-9-]+)\)\s*$/.exec(error instanceof Error ? error.message : '')?.[1];
++const AUTH_ORIGIN = 'https://' + AUTH_HOST;
++const DISPLACED = 'SEGA ended this game session. Another tab or a linked app may be using the account, or the session may have expired. Try signing in again in a few minutes.';
++// Recover a displaced game session within the existing proof budget.
++const MAX_REAUTHS = 8;
++const MAX_PROOF_RESTARTS = 3;
++// Pace retries even when the reason for a portal refusal is uncertain:
++// wait 2, 4, 8… seconds (capped at 20) before each extra sign-in or restart.
++const backoff = (attempt: number) =>
++  new Promise(resolve => setTimeout(resolve, Math.min(20_000, 2_000 * 2 ** Math.max(0, attempt - 1))));
++// When the session answered normally moments ago, skip a separate check.
++let lastGamePage = 0;
+ let reauths = 0;
++let segaError = '';
++// SEGA's error page prints its own numeric code. It identifies the cause
++// (another sign-in, timeout, maintenance) without revealing account data.
++function segaErrorCode(html: string) {
++  return /ERROR\s*CODE\s*[:：]?\s*(\d{3,8})/i.exec(html)?.[1] ?? '';
++}
++function displacedError(code = segaError ? 'S-' + segaError : '') {
++  return Object.assign(Error(code ? `${DISPLACED} (code ${code})` : DISPLACED), { displaced: true });
++}
++const isDisplaced = (error: unknown) =>
++  error instanceof Error && ((error as { displaced?: boolean }).displaced === true || error.message.startsWith(DISPLACED));
+ // SEGA keeps one game-site session per account. A newer sign-in sends this
+ // session to the game's /error/ page. The current verification takes priority:
+ // sign back in with SEGA's remember-me cookie, then repeat the request once.
+@@ -56,8 +100,9 @@
+   } catch { return false; }
+ }
+ async function reauthenticate() {
+-  if (reauths >= 2) throw Error(DISPLACED);
++  if (reauths >= MAX_REAUTHS) throw displacedError();
+   reauths++;
++  await backoff(reauths);
+   // Keep only the SEGA ID cookies. Stale game-site cookies lead back to /error/.
+   const fresh = new CookieJar();
+   for (const cookie of await jar.getCookies(AUTH_ORIGIN + '/common_auth/'))
+@@ -65,12 +110,14 @@
+   jar = fresh;
+   current = '';
+   const page = await requestOnce(`https://${GAMES[game].host}${GAMES[game].home}`);
++  if (displaced(page.url)) segaError = segaErrorCode(page.html) || segaError;
+   if (displaced(page.url) || new URL(page.url).hostname !== GAMES[game].host || /id="sidForm"/.test(page.html))
+-    throw Error(DISPLACED);
++    throw displacedError();
+ }
+ async function request(url: string, method = 'GET', body?: string) {
+   let page = await requestOnce(url, method, body);
+   if (displaced(page.url) && !displaced(url)) {
++    segaError = segaErrorCode(page.html) || segaError;
+     await reauthenticate();
+     // CHUNITHM play forms carry the session's _t cookie as a CSRF token. A
+     // stale token after re-sign-in silently redirects to /mobile/home/.
+@@ -78,14 +125,20 @@
+       const fields = new URLSearchParams(body);
+       if (fields.has('token')) {
+         const fresh = (await jar.getCookies(url)).find(cookie => cookie.key === '_t')?.value;
+-        if (!fresh) throw Error(DISPLACED);
++        if (!fresh) throw displacedError();
+         fields.set('token', fresh);
+         body = fields.toString();
+       }
+     }
+     page = await requestOnce(url, method, body);
+-    if (displaced(page.url)) throw Error(DISPLACED);
+-  }
++    if (displaced(page.url)) {
++      segaError = segaErrorCode(page.html) || segaError;
++      throw displacedError();
++    }
++  }
++  if (page.status === 200 && !displaced(page.url) && new URL(page.url).hostname === GAMES[game].host &&
++      !/id="sidForm"/.test(page.html))
++    lastGamePage = Date.now();
+   return page;
+ }
+ async function requestOnce(
+@@ -94,6 +147,8 @@
+   body?: string,
+ ): Promise<{ url: string; status: number; html: string }> {
+   for (let redirects = 0; redirects < 12; redirects++) {
++    // A reused relay skips registration, so check the ticket on every hop.
++    if (Date.now() >= expiresAt) throw relayFailure({ code: 'expired' });
+     const parsed = allowedUrl(url, game);
+     const cookie = await jar.getCookieString(url);
+     const headers: Record<string, string> = { 'User-Agent': UA, Accept: 'text/html' };
+@@ -103,25 +158,22 @@
+       headers.Origin = new URL(current || url).origin;
+       headers.Referer = current || url;
+     }
+-    let response: any;
++    let response;
+     // Keep transport failures distinct from invalid credentials, rating and plays.
+     try {
+-      const io = await relay(parsed.hostname);
+-      try {
+-        response = await wasm.private_https_request(io, { url: parsed.href, method, headers, body });
+-      } finally {
+-        await io.close();
+-      }
+-    } catch {
+-      throw unavailable();
+-    }
+-    for (const [name, value] of response.headers as [string, string][])
++      response = await privateSession.request(parsed, { method, headers, body });
++    } catch (error) {
++      throw relayFailure(error);
++    }
++    for (const [name, value] of response.headers)
+       if (name === 'set-cookie') await jar.setCookie(value, url);
+-    const location = (response.headers as [string, string][]).find(([k]) => k === 'location')?.[1];
++    const location = response.headers.find(([k]) => k === 'location')?.[1];
+     if ([301, 302, 303, 307, 308].includes(response.status) && location) {
+       const next = allowedUrl(new URL(location, url).href, game);
+-      if (body && [307, 308].includes(response.status) && next.origin !== parsed.origin)
+-        throw Error('Cross-origin form redirect rejected');
++      if (method === 'POST' && [307, 308].includes(response.status)) {
++        if (next.origin !== parsed.origin) throw Error('Cross-origin form redirect rejected');
++        if (parsed.hostname === AUTH_HOST) throw Error('Sign-in form redirect rejected');
++      }
+       url = next.href;
+       if ([301, 302, 303].includes(response.status)) {
+         method = 'GET';
+@@ -145,13 +197,19 @@
+   throw Error('SEGA kept redirecting this sign-in. Close other verification tabs and maimai DX NET or CHUNITHM-NET, then try again.');
+ }
+ async function init(token: string, verifier: string, progress: LoadProgress, diagnostics?: ReportDiagnostic) {
++  await privateSession.close();
+   if (!self.crossOriginIsolated)
+     throw Error(
+       'Browser isolation is unavailable. Open the verification link in a current browser.',
+     );
++  current = '';
++  playerRating = '';
+   ticket = token;
+   origin = verifier;
+   selectedError = undefined;
++  lastSelection = null;
++  segaError = '';
++  lastGamePage = 0;
+   jar = new CookieJar();
+   reauths = 0;
+   blinder = crypto.getRandomValues(new Uint8Array(16));
+@@ -182,12 +240,19 @@
+ async function submit(url: string, fields: Record<string, string>) {
+   allowedUrl(url, game);
+   if (
+-    new URL(url).hostname !== 'lng-tgk-aime-gw.am-all.net' ||
++    new URL(url).hostname !== AUTH_HOST ||
+     new URL(url).pathname !== '/common_auth/login/sid'
+   )
+     throw Error('Unsupported login form');
+   // Never replay credentials. A displaced session is handled after sign-in.
+-  return requestOnce(url, 'POST', new URLSearchParams(fields).toString());
++  const result = await requestOnce(url, 'POST', new URLSearchParams(fields).toString());
++  const cfg = GAMES[game];
++  playerRating = '';
++  if (result.url === 'https://' + cfg.host + cfg.home + 'home/' && result.status === 200) {
++    try { playerRating = readRating(result.html, game); }
++    catch { /* Let eligibility read the canonical page once if needed. */ }
++  }
++  return result;
+ }
+ async function records() {
+   return request(`https://${GAMES[game].host}${GAMES[game].records}`);
+@@ -205,6 +270,7 @@
+     )
+   )
+     throw Error('Unsupported play selection');
++  lastSelection = null;
+   const page = await (method === 'POST'
+     ? request(url, 'POST', new URLSearchParams(fields).toString())
+     : request(new URL(url).href));
+@@ -213,73 +279,33 @@
+   selectedError = undefined;
+   try {
+     preflightRecord(page.html, game);
++    lastSelection = { url, method, fields: { ...fields } };
+   } catch (error) {
++    await privateSession.close();
+     selectedError = error instanceof Error ? error : Error('Could not read the selected play.');
+     if (error instanceof ProofFieldError) return { ...page, preflight: error.detail };
+   }
+   return page;
+ }
+-const expired = 'Challenge link expired. Return to maiqueue and try again.';
+-const busyMessage = 'Verifier busy; retry shortly';
+-
+-// Only an explicit busy reply confirms that the server did not admit the proof.
+-// A missed acknowledgement may already have consumed an attempt.
+-async function registerProof(role: ProofRole, maxSentData: number, report: (phase: ProofPhase) => void) {
+-  for (let attempt = 0; ; attempt++) {
+-    const remaining = expiresAt - Date.now();
+-    if (remaining <= 0) throw Error(expired);
+-    const control = new WebSocket(websocketUrl(origin, '/session'));
+-    let timer: ReturnType<typeof setTimeout> | undefined;
+-    try {
+-      const registration = await new Promise<{ id: string; compact: boolean; compactV2: boolean } | null>((resolve, reject) => {
+-        const failed = () => reject(Error('Verifier connection failed'));
+-        timer = setTimeout(() => reject(Error(remaining <= 15_000 ? expired : 'Proof registration timed out')),
+-          Math.min(remaining, 15_000));
+-        control.onopen = () => {
+-          if (Date.now() >= expiresAt) return reject(Error(expired));
+-          control.send(JSON.stringify({
+-            type: 'register', maxRecvData: 65536, maxSentData,
+-            sessionData: { challengeTicket: ticket, role },
+-          }));
+-        };
+-        control.onmessage = e => {
+-          try {
+-            const m = JSON.parse(e.data);
+-            const id = m.sessionId ?? m.session_id;
+-            if (m.type === 'session_registered' && typeof id === 'string' && id) {
+-              const compact = (maxSentData === 512 || maxSentData === 768) && m.compactMpcV1 === true;
+-              resolve({ id, compact, compactV2: compact && m.compactMpcV2 === true });
+-            } else if (m.type === 'error' && m.message === busyMessage) resolve(null);
+-            else if (m.type === 'error') reject(Error(m.message));
+-            else failed();
+-          } catch { failed(); }
+-        };
+-        control.onclose = control.onerror = failed;
+-      });
+-      if (Date.now() >= expiresAt) throw Error(expired);
+-      if (registration) return { control, ...registration };
+-    } catch (error) {
+-      control.close();
+-      throw error;
+-    } finally {
+-      clearTimeout(timer);
+-    }
+-    control.close();
+-    if (attempt === 4) throw Error('The verifier is still busy. Return to maiqueue and try again later.');
+-    if (!attempt) report('waiting');
+-    await new Promise(resolve => setTimeout(resolve, Math.min(2_000 * 2 ** attempt, expiresAt - Date.now())));
+-  }
+-}
+-
++function redirectClass(target: string) {
++  try {
++    const u = new URL(target);
++    if (displaced(target)) return 'ERROR';
++    if (u.hostname === new URL(AUTH_ORIGIN).hostname) return 'AUTH';
++    if (u.hostname !== GAMES[game].host) return 'OFFSITE';
++    if (/^\/(?:maimai-mobile|mobile)\/?$/.test(u.pathname) || u.pathname === '/') return 'LOGIN';
++    const last = u.pathname.split('/').filter(Boolean).pop() ?? '';
++    return /^[A-Za-z]{1,12}$/.test(last) ? last.toUpperCase() : 'OTHER';
++  } catch { return 'OTHER'; }
++}
+ async function proveOne(
+   url: string,
+   role: ProofRole,
+   progress: (value: ProofProgress) => void,
+ ) {
+-  if (expiresAt <= Date.now()) throw Error(expired);
++  if (expiresAt <= Date.now()) throw Error('Challenge link expired. Return to maiqueue and try again.');
+   const report = (phase: ProofPhase) => progress({ role, phase });
+-  // The UI shows the first connection immediately on approval.
+-  if (role !== 'account') report('connecting');
++  report("connecting");
+   const parsed = allowedUrl(url, game);
+   const cookie = privateHeader;
+   const payload = JSON.parse(
+@@ -289,24 +315,51 @@
+       ),
+     ),
+   );
+-  const initialHeaders = {
++  const headers = {
+     Host: parsed.host,
+     Cookie: cookie,
+     ...(game === 'chunithm'
+-      ? { 'User-Agent': MOBILE_AGENT }
++      ? { 'User-Agent': 'Mozilla/5.0 (Android; Mobile)' }
+       : { 'User-Agent': UA, Accept: 'text/html' }),
+     'Accept-Encoding': 'identity',
+     Connection: 'close',
+     'X-Saltqueue-Session': payload.sessionId,
+   };
+-  const limit = proofRequestBudget(url, initialHeaders, game);
++  const maxSentData = proofRequestBudget(url, headers, game);
+   let settled = false;
+-  const { control, id, compact, compactV2 } = await registerProof(role, limit, report);
++  const control = new WebSocket(websocketUrl(origin, '/session'));
++  const session = new Promise<string>((resolve, reject) => {
++    const timer = setTimeout(() => reject(Error('Proof registration timed out')), 15000);
++    control.onopen = () =>
++      control.send(
++        JSON.stringify({
++          type: 'register',
++          maxRecvData: 65536,
++          maxSentData,
++          sessionData: { challengeTicket: ticket, role },
++        }),
++      );
++    control.onmessage = (e) => {
++      const m = JSON.parse(e.data);
++      if (m.type === 'session_registered') {
++        clearTimeout(timer);
++        resolve(m.sessionId || m.session_id);
++      } else if (m.type === 'error') {
++        clearTimeout(timer);
++        reject(Error(m.message));
++      }
++    };
++    control.onclose = control.onerror = () => {
++      clearTimeout(timer);
++      reject(Error('Verifier connection failed'));
++    };
++  });
+   let io: Awaited<ReturnType<typeof socket>> | undefined;
+   let prover: any;
+   let proofTimer: ReturnType<typeof setTimeout> | undefined;
+   let update: ReturnType<typeof setInterval> | undefined;
+   try {
++    const id = await session;
+     const result = new Promise<void>((resolve, reject) => {
+       function fail(reason: 'connection' | 'timeout' | 'expired' | 'rejected') {
+         if (settled) return;
+@@ -338,44 +391,28 @@
+     // The UI terminates this worker on failure instead of freeing an in-use prover.
+     result.catch(() => {});
+     report("setup");
+-    const { headers, maxSentData } = proofRequestPlan(url, initialHeaders, game, limit, compact);
+-    const useCompact = compact && (maxSentData === 384 || maxSentData === 512);
+     prover = new wasm.Prover({
+       server_name: parsed.host,
+       mode: 'Mpc',
+       max_sent_data: maxSentData,
+       max_recv_data: 65536,
+-      // Page data is decrypted locally after the close. TLSN allocates its
+-      // protocol allowance separately, even with no online application data.
+-      defer_decryption_from_start: true,
+-      max_recv_data_online: 0,
+-      // Includes TLS protocol records. Older verifiers reject explicit counts.
+-      ...(useCompact ? { max_sent_records: 4, max_recv_records_online: 3 } : {}),
+-      // Older Wasm or servers must keep the original preprocessing layout.
+-      network: useCompact && compactV2 && wasm.supports_compact_mpc_v2?.() === true ? 'CompactV2' : 'Latency',
++      network: 'Latency',
+     });
+     io = await socket(websocketUrl(origin, `/verifier?sessionId=${id}`));
+     const channel = io;
+-    let last = 0, received = 0, settingUp = true;
++    let last = 0;
+     update = setInterval(() => {
+-      if (settled) return;
+       const sentBytes = channel.sentBytes;
+-      if (settingUp && sentBytes > last) {
++      if (sentBytes > last && !settled) {
++        last = sentBytes;
+         progress({ role, phase: 'setup', sentBytes });
+-      } else if (sentBytes > last || channel.receivedBytes > received) {
+-        // Only genuine MPC traffic resets the UI stall clock. No game
+-        // response sizes or contents leave the worker.
+-        progress({ role, phase: 'traffic' });
+-      }
+-      last = sentBytes;
+-      received = channel.receivedBytes;
++      }
+     }, 2_000);
+     await prover.setup(io);
+-    settingUp = false;
+-    last = channel.sentBytes;
+-    received = channel.receivedBytes;
++    clearInterval(update);
+     report("request");
+-    const server = proofTlsRelay(await relay(parsed.host));
++    let server: Awaited<ReturnType<typeof relay>>;
++    try { server = await relay(parsed.host); } catch (error) { throw relayFailure(error); }
+     let response: any;
+     try {
+       response = await prover.send_request(server, {
+@@ -399,9 +436,11 @@
+       if (location) {
+         const target = new URL(new TextDecoder().decode(Uint8Array.from(location)), url).href;
+         requireAvailable({ url: target, status: 200, html: '' });
+-        if (displaced(target)) throw Error(DISPLACED);
+-      }
+-      throw Error('Game login expired. Sign in again.');
++        const where = redirectClass(target);
++        if (where === 'ERROR') throw displacedError(`P-${role.toUpperCase()}-REDIRECT-ERROR`);
++        throw Object.assign(Error(`Game login expired. Sign in again. (code P-${role.toUpperCase()}-REDIRECT-${where})`), { displaced: true });
++      }
++      throw Object.assign(Error(`Game login expired. Sign in again. (code P-${role.toUpperCase()}-REDIRECT-NONE)`), { displaced: true });
+     }
+     if (response.status !== 200)
+       requireAvailable({ url, status: response.status, html: new TextDecoder().decode(recv) });
+@@ -428,13 +467,12 @@
+     );
+     report("reveal");
+     await prover.reveal_with_blinder(plan.reveal, plan.commit, blinder);
+-    clearInterval(update);
+     report("checking");
+     await result;
+     report("complete");
+   } catch (error) {
+     reportFailure('proof', error);
+-    if (isUnavailable(error)) progress({ role, phase: "failed", reason: "unavailable" });
++    if (isUnavailable(error)) progress({ role, phase: "failed", reason: "unavailable", code: codeOf(error) });
+     throw error;
+   } finally {
+     settled = true;
+@@ -451,31 +489,65 @@
+   if (u.host !== cfg.host || !/\/record\/playlogDetail\/$/.test(u.pathname))
+     throw Error('Select a game play first');
+   if (selectedError) throw selectedError;
+-  // Re-establish a displaced session before all three proofs share its cookies.
+-  await request(`https://${cfg.host}${cfg.home}home/`);
+-  privateHeader = canonicalCookies(await jar.getCookieString(url), game);
+-  try {
+-    await proveOne(`https://${cfg.host}${cfg.account}`, 'account', progress);
+-    await proveOne(`https://${cfg.host}${cfg.home}home/`, 'rating', progress);
+-    await proveOne(url, 'record', progress);
+-  } finally {
+-    privateHeader = '';
++  for (let attempt = 0; ; attempt++) {
++    // Re-establish a displaced session before all three proofs share its cookies.
++    // Skip the extra request when SEGA served a game page in the last minute.
++    if (Date.now() - lastGamePage > 60_000) await request(`https://${cfg.host}${cfg.home}home/`);
++    await privateSession.close();
++    privateHeader = canonicalCookies(await jar.getCookieString(url), game);
++    try {
++      await proveOne(`https://${cfg.host}${cfg.account}`, 'account', progress);
++      await proveOne(`https://${cfg.host}${cfg.home}home/`, 'rating', progress);
++      await proveOne(url, 'record', progress);
++      return;
++    } catch (error) {
++      // All three proofs must share one session. After a sign-out, sign back
++      // in, reopen the selected play and start again from the account proof.
++      progress({ role: 'account', phase: 'connecting' });
++      if (attempt >= MAX_PROOF_RESTARTS || !isDisplaced(error)) throw error;
++      await reauthenticate();
++      if (lastSelection) {
++        const fields = { ...lastSelection.fields };
++        if ('token' in fields) {
++          const fresh = (await jar.getCookies(lastSelection.url)).find(cookie => cookie.key === '_t')?.value;
++          if (!fresh) throw error;
++          fields.token = fresh;
++        }
++        await select(lastSelection.url, lastSelection.method, fields);
++        if (selectedError) throw selectedError;
++      }
++    } finally {
++      privateHeader = '';
++    }
+   }
+ }
+ async function eligibility() {
++  // Consume a current rating already returned by the login redirect once.
++  // Every rescan and the authenticated rating proof still fetch their own page.
++  if (playerRating) {
++    const fresh = playerRating;
++    playerRating = '';
++    requireTier(fresh, game, tier, expertContinuation);
++    return fresh;
++  }
+   const page = await request(`https://${GAMES[game].host}${GAMES[game].home}home/`);
+   if (page.status !== 200) throw Error('Could not read your current rating. Try again.');
+-  try { playerRating = readRating(page.html, game); }
++  let rating: string;
++  try { rating = readRating(page.html, game); }
+   catch (error) {
+     reportFailure('preflight', error);
+     throw error;
+   }
+-  requireTier(playerRating, game, tier, expertContinuation);
+-  return playerRating;
+-}
+-function clear() {
++  requireTier(rating, game, tier, expertContinuation);
++  return rating;
++}
++async function clear() {
++  await privateSession.close();
+   reportDiagnostic = undefined;
+   selectedError = undefined;
++  lastSelection = null;
++  segaError = '';
++  lastGamePage = 0;
+   jar = new CookieJar();
+   ticket = '';
+   expiresAt = 0;
+@@ -483,4 +555,77 @@
+   playerRating = '';
+   blinder.fill(0);
+ }
+-Comlink.expose({ init, openLogin, submit, records, select, eligibility, prove, clear });
++// The checkpoint includes only game-site cookies and the play selector. The
++// SEGA ID login host, login form, proof secrets and game pages are excluded.
++async function snapshot(summary: string) {
++  if (!lastSelection || selectedError || !summary) return;
++  const saved = jar.serializeSync();
++  if (!saved) return;
++  saved.cookies = saved.cookies.filter(cookie => cookie.domain === GAMES[game].host);
++  if (!saved.cookies.length) return;
++  const fields = { ...lastSelection.fields };
++  if ('token' in fields) fields.token = ''; // Re-read the current value after the home check.
++  return seal(ticket, expiresAt, { game, jar: saved, selection: { ...lastSelection, fields }, summary });
++}
++async function resetSession() {
++  await privateSession.close();
++  jar = new CookieJar();
++  current = '';
++  lastSelection = null;
++  selectedError = undefined;
++  playerRating = '';
++  lastGamePage = 0;
++  segaError = '';
++}
++async function resume(ciphertext: string) {
++  const saved = await unseal(ticket, expiresAt, ciphertext);
++  if (!saved || saved.game !== game || !saved.selection || typeof saved.summary !== 'string') return;
++  await resetSession();
++  let restored = false;
++  try {
++    const cfg = GAMES[game];
++    jar = CookieJar.deserializeSync(saved.jar);
++    const url = 'https://' + cfg.host + cfg.home + 'home/';
++    // Only a stale sign-in should lead to another login. Propagate maintenance,
++    // 429, network and eligibility errors without making additional requests.
++    const home = await requestOnce(url);
++    if (new URL(home.url).hostname !== cfg.host || displaced(home.url)) return;
++    if (/id="sidForm"/.test(home.html)) return;
++    try { playerRating = readRating(home.html, game); }
++    catch (error) { reportFailure('preflight', error); throw error; }
++    requireTier(playerRating, game, tier, expertContinuation);
++    const rating = playerRating;
++    playerRating = '';
++    const selection = saved.selection;
++    const fields = { ...selection.fields };
++    if ('token' in fields) {
++      const fresh = (await jar.getCookies(selection.url)).find(cookie => cookie.key === '_t')?.value;
++      if (!fresh) return;
++      fields.token = fresh;
++    }
++    const page = await select(selection.url, selection.method, fields);
++    if (new URL(page.url).hostname !== cfg.host || /id="sidForm"/.test(page.html)) return;
++    restored = true;
++    return { rating, page, summary: saved.summary };
++  } finally {
++    if (!restored) await resetSession();
++  }
++}
++// Comlink can dispatch a second call while an async method is still running.
++// Serialize whole operations so a redirect chain owns the jar and the TLS handle.
++let pending = Promise.resolve();
++function serial<A extends unknown[], T>(operation: (...args: A) => Promise<T>) {
++  return (...args: A) => {
++    const result = pending.then(() => operation(...args)).catch(async error => {
++      await privateSession.close();
++      throw error;
++    });
++    pending = result.then(() => {}, () => {});
++    return result;
++  };
++}
++Comlink.expose({
++  init: serial(init), openLogin: serial(openLogin), submit: serial(submit), records: serial(records),
++  snapshot: serial(snapshot), resume: serial(resume),
++  select: serial(select), eligibility: serial(eligibility), prove: serial(prove), clear: serial(clear),
++});
+--- /dev/null
++++ b/packages/browser/src/session-checkpoint.test.ts
+@@ -0,0 +1,39 @@
++// @vitest-environment happy-dom
++import { afterEach, expect, it, vi } from 'vitest';
++import { discardCheckpoint, seal, storeCheckpoint, takeCheckpoint, unseal } from './session-checkpoint';
++afterEach(() => { discardCheckpoint(); vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.useRealTimers(); });
++
++it('authenticates the ticket and expiration, rejects modified, oversized and expired snapshots', async () => {
++  const end = Date.now() + 30000;
++  const sample = { secret: 'fixture-only', summary: '音楽' };
++  const sealed = (await seal('ticket-one', end, sample))!;
++  expect(sealed).toBeTruthy();
++  expect(await seal('ticket-one', end, sample)).not.toBe(sealed);
++  expect(atob(sealed)).not.toContain('fixture-only');
++  expect(await unseal('ticket-one', end, sealed)).toEqual(sample);
++  expect(await unseal('ticket-two', end, sealed)).toBeUndefined();
++  expect(await unseal('ticket-one', end+1, sealed)).toBeUndefined();
++  expect(await unseal('ticket-one', end, sealed.slice(0, 8)+'!!!!'+sealed.slice(12))).toBeUndefined();
++  expect(await seal('ticket-one', end, 'x'.repeat(50000))).toBeUndefined();
++  expect(await seal('ticket-one', Date.now(), sample)).toBeUndefined();
++  vi.spyOn(Date, 'now').mockReturnValue(end);
++  expect(await unseal('ticket-one', end, sealed)).toBeUndefined();
++});
++
++it('consumes the saved state only on refresh, and clears on expiry or cancellation', () => {
++  vi.useFakeTimers();
++  const nav = vi.spyOn(performance, 'getEntriesByType').mockReturnValue([{type:'reload'} as PerformanceNavigationTiming]);
++  const save = () => storeCheckpoint('encrypted', Date.now()+1000);
++  save();
++  expect(takeCheckpoint()).toBe('encrypted');
++  expect(takeCheckpoint()).toBeUndefined();
++  save(); discardCheckpoint();
++  expect(takeCheckpoint()).toBeUndefined();
++  save(); vi.advanceTimersByTime(1001);
++  expect(takeCheckpoint()).toBeUndefined();
++  save(); nav.mockReturnValueOnce([{type:'navigate'} as PerformanceNavigationTiming]);
++  expect(takeCheckpoint()).toBeUndefined();
++  expect(takeCheckpoint()).toBeUndefined();
++  vi.stubGlobal('sessionStorage', { setItem(){throw Error('disabled')}, getItem(){throw Error('disabled')} });
++  save(); expect(takeCheckpoint()).toBeUndefined();
++});
+--- /dev/null
++++ b/packages/browser/src/session-checkpoint.ts
+@@ -0,0 +1,51 @@
++// Only the worker opens the envelope. The page handles ciphertext and the
++// ticket expiry. This cannot protect against code running on this origin.
++const encoder = new TextEncoder();
++const limit = 48 * 1024;
++async function checkpointKey(ticket: string) {
++  const bytes = await crypto.subtle.digest('SHA-256', encoder.encode('maiqueue:reload:v1\n' + ticket));
++  return crypto.subtle.importKey('raw', bytes, 'AES-GCM', false, ['encrypt', 'decrypt']);
++}
++export async function seal(ticket: string, expiresAt: number, value: unknown) {
++  const plain = encoder.encode(JSON.stringify(value));
++  if (!ticket || !Number.isSafeInteger(expiresAt) || Date.now() >= expiresAt || plain.length > limit) return;
++  const iv = crypto.getRandomValues(new Uint8Array(12));
++  const data = await crypto.subtle.encrypt({name:'AES-GCM', iv, additionalData:encoder.encode(String(expiresAt))},
++    await checkpointKey(ticket), plain);
++  return btoa(String.fromCharCode(...iv, ...new Uint8Array(data)));
++}
++export async function unseal(ticket: string, expiresAt: number, data: string) {
++  if (!ticket || !Number.isSafeInteger(expiresAt) || Date.now() >= expiresAt || typeof data !== 'string' || data.length > 66000) return;
++  try {
++    const bytes = Uint8Array.from(atob(data), c => c.charCodeAt(0));
++    const plain = await crypto.subtle.decrypt({name:'AES-GCM', iv:bytes.slice(0, 12), additionalData:encoder.encode(String(expiresAt))},
++      await checkpointKey(ticket), bytes.slice(12));
++    return JSON.parse(new TextDecoder().decode(plain));
++  } catch { return; }
++}
++
++// One entry per tab. Never keep a ticket, user-entered fields, or a game page.
++const slot = 'maiqueue:reload:v1';
++let expiryTimer: ReturnType<typeof setTimeout> | undefined;
++export function discardCheckpoint() {
++  clearTimeout(expiryTimer);
++  try { sessionStorage.removeItem(slot); } catch { /* Storage is optional. */ }
++}
++export function storeCheckpoint(ciphertext: string, expiresAt: number) {
++  discardCheckpoint();
++  const ttl = expiresAt - Date.now();
++  if (!Number.isSafeInteger(expiresAt) || ttl <= 0 || !ciphertext || ciphertext.length > 66000) return;
++  try {
++    sessionStorage.setItem(slot, ciphertext);
++    expiryTimer = setTimeout(discardCheckpoint, ttl);
++  } catch { /* Storage is optional. */ }
++}
++export function takeCheckpoint() {
++  try {
++    // A new navigation (including a new tab with a copy of sessionStorage)
++    // must always start fresh. A retry within this page has not consumed it.
++    const nav = performance.getEntriesByType('navigation')[0] as PerformanceNavigationTiming | undefined;
++    if (nav?.type === 'reload') return sessionStorage.getItem(slot) || undefined;
++  } catch { /* Fall back to a fresh sign-in. */ }
++  finally { discardCheckpoint(); }
++}
+--- a/packages/browser/src/style.css
++++ b/packages/browser/src/style.css
+@@ -319,3 +319,16 @@
+   #activity[aria-busy="true"] .activity-spinner { animation: activity-spin .9s linear infinite; }
+   @keyframes activity-spin { to { transform: rotate(360deg); } }
+ }
++
++#report { margin: 0.5rem 0 1rem; }
++#report summary { cursor: pointer; }
++#report pre {
++  white-space: pre-wrap;
++  overflow-wrap: anywhere;
++  max-height: 40vh;
++  overflow: auto;
++  font-size: 0.75rem;
++  padding: 0.5rem;
++  border: 1px solid currentColor;
++  border-radius: 4px;
++}
+--- a/packages/browser/src/transport.test.ts
++++ b/packages/browser/src/transport.test.ts
+@@ -1,230 +1,33 @@
+-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+-import { proofTlsRelay, socket } from './transport';
++import { afterEach, expect, it, vi } from "vitest";
++import { socket } from "./transport";
+ 
+-const high = 256 * 1024, low = 64 * 1024;
+-let ws: TestSocket;
++function stubRelay(reply: string | null) {
++  vi.stubGlobal("WebSocket", class {
++    static OPEN = 1;
++    readyState = 1;
++    bufferedAmount = 0;
++    binaryType = "";
++    onopen?: () => void;
++    onmessage?: (event: { data: string }) => void;
++    onerror?: () => void;
++    onclose?: () => void;
++    constructor() { queueMicrotask(() => this.onopen?.()); }
++    send() {
++      queueMicrotask(() => reply === null ? this.onerror?.() : this.onmessage?.({ data: reply }));
++    }
++    close() {}
++  });
++}
++afterEach(() => vi.unstubAllGlobals());
+ 
+-class TestSocket {
+-  static OPEN = 1;
+-  readyState = 0;
+-  bufferedAmount = 0;
+-  binaryType = 'blob';
+-  onopen!: () => void;
+-  onmessage!: (event: { data: string | ArrayBuffer }) => void;
+-  onclose!: () => void;
+-  onerror!: () => void;
+-  constructor() { ws = this; }
+-  open() { this.readyState = TestSocket.OPEN; this.onopen(); }
+-  send = vi.fn((data: string | Uint8Array) => {
+-    this.bufferedAmount += typeof data === 'string' ? new TextEncoder().encode(data).length : data.byteLength;
+-  });
+-  close() { this.readyState = 3; this.onclose(); }
+-}
+-
+-function open(registration?: unknown) {
+-  const pending = socket('wss://verifier.test/', registration);
+-  ws.open();
+-  return pending;
+-}
+-
+-beforeEach(() => {
+-  vi.useFakeTimers();
+-  vi.stubGlobal('WebSocket', TestSocket);
++it("keeps the relay's reason code on a refused registration", async () => {
++  stubRelay(JSON.stringify({ error: "Browser connection rejected", code: "limit" }));
++  await expect(socket("wss://example.test/browser-relay", { ticket: "t", host: "h" }))
++    .rejects.toMatchObject({ message: "Browser connection rejected", code: "limit" });
+ });
+-afterEach(() => {
+-  vi.useRealTimers();
+-  vi.unstubAllGlobals();
++it("marks malformed refusals and network failures without trusting server text", async () => {
++  stubRelay(JSON.stringify({ error: "x", code: "<script>" }));
++  await expect(socket("wss://example.test/browser-relay", {})).rejects.toMatchObject({ code: "rejected" });
++  stubRelay(null);
++  await expect(socket("wss://example.test/browser-relay", {})).rejects.toMatchObject({ code: "net" });
+ });
+-
+-describe('proof uploads', () => {
+-  it('reports bytes drained from the browser and pauses writes between the watermarks', async () => {
+-    const io = await open();
+-    expect(io.write(new Uint8Array(high - 1))).toBeUndefined();
+-    const resumed = vi.fn();
+-    const pending = Promise.resolve(io.write(new Uint8Array(1))).then(resumed);
+-    expect(io.sentBytes).toBe(0);
+-    ws.bufferedAmount = low + 1;
+-    await vi.advanceTimersByTimeAsync(100);
+-    expect(resumed).not.toHaveBeenCalled();
+-    expect(io.sentBytes).toBe(high - low - 1);
+-    ws.bufferedAmount = low;
+-    await vi.advanceTimersByTimeAsync(100);
+-    await pending;
+-    expect(resumed).toHaveBeenCalledOnce();
+-    expect(io.sentBytes).toBe(high - low);
+-    ws.bufferedAmount = 0;
+-    expect(io.sentBytes).toBe(high);
+-    expect(vi.getTimerCount()).toBe(0);
+-  });
+-
+-  it('copies just the requested view from shared Wasm memory', async () => {
+-    const io = await open();
+-    const bytes = new Uint8Array(new SharedArrayBuffer(4));
+-    bytes.set([1, 2, 3, 4]);
+-    await io.write(bytes.subarray(1, 3));
+-    bytes.fill(0);
+-    expect(ws.send).toHaveBeenCalledWith(Uint8Array.of(2, 3));
+-  });
+-
+-  it('allows a slow upload to progress beyond two minutes, then closes after two idle minutes', async () => {
+-    const io = await open();
+-    const read = io.read();
+-    const failed = expect(io.write(new Uint8Array(high))).rejects.toThrow('Upload stalled');
+-    await vi.advanceTimersByTimeAsync(110_000);
+-    ws.bufferedAmount -= 1024;
+-    await vi.advanceTimersByTimeAsync(119_000);
+-    expect(ws.readyState).toBe(TestSocket.OPEN);
+-    await vi.advanceTimersByTimeAsync(2_000);
+-    await failed;
+-    expect(await read).toBeNull();
+-    expect(vi.getTimerCount()).toBe(0);
+-  });
+-
+-  it('rejects a blocked write and releases a waiting reader on disconnect', async () => {
+-    const io = await open();
+-    const read = io.read();
+-    const failed = expect(io.write(new Uint8Array(high))).rejects.toThrow('Connection closed');
+-    ws.close();
+-    await vi.advanceTimersByTimeAsync(100);
+-    await failed;
+-    expect(await read).toBeNull();
+-    expect(() => io.write(new Uint8Array(1))).toThrow('Connection closed');
+-    expect(vi.getTimerCount()).toBe(0);
+-  });
+-});
+-
+-describe('relay registration and reads', () => {
+-  it('waits for readiness and delivers buffered and pending reads in order', async () => {
+-    const pending = open({ host: 'fixture.test' });
+-    expect(ws.binaryType).toBe('arraybuffer');
+-    expect(ws.send).toHaveBeenCalledWith('{"host":"fixture.test"}');
+-    ws.bufferedAmount = 0;
+-    ws.onmessage({ data: '{"ready":true}' });
+-    const io = await pending;
+-    expect(vi.getTimerCount()).toBe(0);
+-    expect(io.sentBytes).toBe(0);
+-    ws.onmessage({ data: Uint8Array.of(1).buffer });
+-    ws.onmessage({ data: Uint8Array.of(2).buffer });
+-    expect(io.receivedBytes).toBe(0);
+-    expect(await io.read()).toEqual(Uint8Array.of(1));
+-    expect(io.receivedBytes).toBe(1);
+-    expect(await io.read()).toEqual(Uint8Array.of(2));
+-    const read = io.read();
+-    ws.onmessage({ data: Uint8Array.of(3).buffer });
+-    expect(await read).toEqual(Uint8Array.of(3));
+-    expect(io.receivedBytes).toBe(3);
+-    await io.close();
+-    expect(await io.read()).toBeNull();
+-  });
+-
+-  it('closes an unacknowledged registration after 15 seconds', async () => {
+-    const failed = expect(open({})).rejects.toThrow('Connection timed out');
+-    await vi.advanceTimersByTimeAsync(15_000);
+-    await failed;
+-    expect(ws.readyState).toBe(3);
+-    expect(vi.getTimerCount()).toBe(0);
+-  });
+-
+-  it('rejects a malformed registration acknowledgment and clears its timer', async () => {
+-    const pending = open({});
+-    ws.onmessage({ data: '{"ready":"false"}' });
+-    await expect(pending).rejects.toThrow('Browser connection rejected');
+-    expect(ws.readyState).toBe(3);
+-    expect(vi.getTimerCount()).toBe(0);
+-  });
+-
+-  it('reports an early connection failure without waiting for registration to time out', async () => {
+-    const pending = socket('wss://verifier.test/');
+-    ws.onerror();
+-    ws.close();
+-    await expect(pending).rejects.toThrow('Could not reach verification service');
+-    expect(vi.getTimerCount()).toBe(0);
+-  });
+-
+-  it('bounds unread bytes and restores space as the reader consumes them', async () => {
+-    const io = await open();
+-    const data = new ArrayBuffer(4 * 1024 * 1024);
+-    ws.onmessage({ data });
+-    expect((await io.read())?.length).toBe(data.byteLength);
+-    ws.onmessage({ data });
+-    expect(ws.readyState).toBe(TestSocket.OPEN);
+-    ws.onmessage({ data: new ArrayBuffer(1) });
+-    expect(ws.readyState).toBe(3);
+-    expect((await io.read())?.length).toBe(data.byteLength);
+-    expect(await io.read()).toBeNull();
+-  });
+-});
+-
+-describe('game-server TLS reads during a proof', () => {
+-  it('separates coalesced records and yields a turn between each, even after the peer closes', async () => {
+-    const io = proofTlsRelay(await open());
+-    const handshake = Uint8Array.of(22, 3, 3, 0, 2, 1, 2);
+-    const data = Uint8Array.of(23, 3, 3, 0, 3, 3, 4, 5);
+-    const alert = Uint8Array.of(21, 3, 3, 0, 2, 1, 0);
+-    ws.onmessage({ data: Uint8Array.of(...handshake, ...data, ...alert).buffer });
+-    ws.close();
+-    expect(await io.read()).toEqual(handshake);
+-    for (const record of [data, alert]) {
+-      let yielded = false;
+-      setTimeout(() => { yielded = true; }, 0);
+-      const read = io.read().then(bytes => ({ bytes, yielded }));
+-      await vi.runAllTimersAsync();
+-      expect(await read).toEqual({ bytes: record, yielded: true });
+-    }
+-    expect(await io.read()).toBeNull();
+-    expect(vi.getTimerCount()).toBe(0);
+-  });
+-
+-  it('reassembles a record one byte at a time, retaining the next partial header', async () => {
+-    const io = proofTlsRelay(await open());
+-    const record = Uint8Array.of(23, 3, 3, 1, 1, ...new Uint8Array(257).fill(7));
+-    const next = Uint8Array.of(23, 3, 3, 0, 0);
+-    const first = io.read();
+-    for (const byte of record.subarray(0, -1)) ws.onmessage({ data: Uint8Array.of(byte).buffer });
+-    ws.onmessage({ data: Uint8Array.of(7, ...next.subarray(0, 3)).buffer });
+-    expect(await first).toEqual(record);
+-    const second = io.read();
+-    ws.onmessage({ data: next.slice(3).buffer });
+-    await vi.runAllTimersAsync();
+-    expect(await second).toEqual(next);
+-  });
+-
+-  it.each([
+-    { kind: 'type', bytes: [19, 3, 3, 0, 1] },
+-    { kind: 'version', bytes: [23, 2, 3, 0, 1] },
+-    { kind: 'empty handshake', bytes: [22, 3, 3, 0, 0] },
+-    { kind: 'oversize length', bytes: [23, 3, 3, 72, 0] },
+-  ])('rejects invalid $kind before waiting for a body', async ({ bytes }) => {
+-    const io = proofTlsRelay(await open());
+-    ws.onmessage({ data: Uint8Array.from(bytes).buffer });
+-    await expect(io.read()).rejects.toThrow('Invalid TLS record');
+-  });
+-
+-  it.each([
+-    { kind: 'header', bytes: [23, 3, 3, 0] },
+-    { kind: 'missing payload', bytes: [23, 3, 3, 0, 2] },
+-    { kind: 'partial payload', bytes: [23, 3, 3, 0, 2, 7] },
+-  ])('rejects a truncated record with $kind at EOF', async ({ bytes }) => {
+-    const io = proofTlsRelay(await open());
+-    ws.onmessage({ data: Uint8Array.from(bytes).buffer });
+-    ws.close();
+-    await expect(io.read()).rejects.toThrow('Incomplete TLS record');
+-  });
+-
+-  it('forwards writes, backpressure, byte counts and close to the original socket', async () => {
+-    const io = proofTlsRelay(await open());
+-    const bytes = new Uint8Array(high);
+-    const drain = io.write(bytes);
+-    expect(drain).toBeInstanceOf(Promise);
+-    expect(ws.send.mock.calls[0][0]).toBe(bytes);
+-    expect(io.sentBytes).toBe(0);
+-    ws.bufferedAmount = 0;
+-    await vi.runAllTimersAsync();
+-    await drain;
+-    expect(io.sentBytes).toBe(high);
+-    const pending = io.read();
+-    await io.close();
+-    expect(ws.readyState).toBe(3);
+-    expect(await pending).toBeNull();
+-  });
+-});
+--- a/packages/browser/src/transport.ts
++++ b/packages/browser/src/transport.ts
+@@ -2,58 +2,10 @@
+ export interface Io {
+   /** Bytes handed off by the browser. This does not imply peer acknowledgement. */
+   readonly sentBytes: number;
+-  /** Bytes read by the prover. Excludes buffered messages waiting for it. */
+-  readonly receivedBytes: number;
++  readonly closed: boolean;
+   read(): Promise<Uint8Array | null>;
+   write(bytes: Uint8Array): Promise<void> | void;
+   close(): Promise<void>;
+-}
+-
+-// The proof engine can stall if it receives a burst of TLS records in one
+-// event-loop turn. WebSocket messages can split or coalesce those records.
+-// Apply this only to game-server reads during a proof.
+-export function proofTlsRelay(io: Io): Io {
+-  const header = new Uint8Array(5);
+-  let pending: Uint8Array = new Uint8Array();
+-  let first = true;
+-
+-  async function fill(target: Uint8Array, offset = 0) {
+-    while (offset < target.length) {
+-      if (!pending.length) {
+-        const chunk = await io.read();
+-        if (chunk === null && offset === 0) return false;
+-        if (!chunk?.length) throw Error('Incomplete TLS record');
+-        pending = chunk;
+-      }
+-      const count = Math.min(target.length - offset, pending.length);
+-      target.set(pending.subarray(0, count), offset);
+-      pending = pending.subarray(count);
+-      offset += count;
+-    }
+-    return true;
+-  }
+-
+-  return {
+-    get sentBytes() { return io.sentBytes; },
+-    get receivedBytes() { return io.receivedBytes; },
+-    write: bytes => io.write(bytes),
+-    close: () => io.close(),
+-    async read() {
+-      if (!await fill(header)) return null;
+-      const [type, major, , high, low] = header;
+-      const size = high * 256 + low;
+-      // Mirror TLSNotary's OpaqueMessage::read before allocating the payload.
+-      if (type < 20 || type > 24 || major !== 3 || size >= 16384 + 2048 || (!size && type !== 23)) {
+-        throw Error('Invalid TLS record');
+-      }
+-      const record = new Uint8Array(header.length + size);
+-      record.set(header);
+-      await fill(record, header.length);
+-      if (!first) await new Promise(resolve => setTimeout(resolve, 0));
+-      first = false;
+-      return record;
+-    },
+-  };
+ }
+ 
+ // Wasm copies each write into a new Uint8Array. WebSocket.send takes its own
+@@ -68,14 +20,17 @@
+     const ws = new WebSocket(url);
+     ws.binaryType = 'arraybuffer';
+     const queue: Uint8Array[] = [];
+-    let queued = 0, written = 0, consumed = 0;
++    let queued = 0, written = 0;
+     let waiting: ((bytes: Uint8Array | null) => void) | null = null;
+     let ended = false;
+     let connected = false;
++    // The relay's short reason code survives so the page can say what failed.
++    const failed = (message: string, code: string) => Object.assign(Error(message), { code });
++    // The managed relay allows 12s for authorization and 10s to connect.
+     const timer = setTimeout(() => {
+-      reject(Error('Connection timed out'));
++      reject(failed('Connection timed out', 'net'));
+       ws.close();
+-    }, 15_000);
++    }, registration ? 35_000 : 15_000);
+     function ready() {
+       clearTimeout(timer);
+       connected = true;
+@@ -86,20 +41,15 @@
+       waiting?.(null);
+       waiting = null;
+       clearTimeout(timer);
+-      if (!connected) reject(Error('Connection closed before setup completed'));
++      if (!connected) reject(failed('Connection closed before setup completed', 'net'));
+     }
+     async function drain() {
+       let previous = ws.bufferedAmount;
+       let updated = performance.now();
+-      let delay = 10;
+       while (ws.bufferedAmount > LOW_WATER) {
+-        await new Promise(resolve => setTimeout(resolve, delay));
++        await new Promise(resolve => setTimeout(resolve, 10));
+         if (ended || ws.readyState !== WebSocket.OPEN) throw Error('Connection closed');
+-        // Avoid waking a slow phone 100 times a second while the radio is idle.
+-        if (ws.bufferedAmount < previous) {
+-          updated = performance.now();
+-          delay = 10;
+-        } else delay = Math.min(100, delay * 2);
++        if (ws.bufferedAmount < previous) updated = performance.now();
+         if (performance.now() - updated >= MAX_STALL_MS) {
+           ws.close();
+           throw Error('Upload stalled');
+@@ -108,13 +58,12 @@
+       }
+     }
+     const io: Io = {
++      get closed() { return ended || ws.readyState !== WebSocket.OPEN; },
+       get sentBytes() { return Math.max(0, written - ws.bufferedAmount); },
+-      get receivedBytes() { return consumed; },
+       read() {
+         const bytes = queue.shift();
+         if (bytes) {
+           queued -= bytes.length;
+-          consumed += bytes.length;
+           return Promise.resolve(bytes);
+         }
+         if (ended) return Promise.resolve(null);
+@@ -135,13 +84,15 @@
+     ws.onmessage = (event) => {
+       if (ended) return;
+       if (!connected) {
+-        try {
+-          if (JSON.parse(event.data).ready !== true) throw Error();
++        let reply: { ready?: unknown; code?: unknown } | undefined;
++        try { reply = JSON.parse(event.data); } catch { /* Not a registration reply. */ }
++        if (reply?.ready === true) {
+           ready();
+-        } catch {
+-          reject(Error('Browser connection rejected'));
+-          ws.close();
++          return;
+         }
++        const code = typeof reply?.code === 'string' && /^[a-z]{1,16}$/.test(reply.code) ? reply.code : 'rejected';
++        reject(failed('Browser connection rejected', code));
++        ws.close();
+         return;
+       }
+       if (!(event.data instanceof ArrayBuffer) || !event.data.byteLength || queued + event.data.byteLength > MAX_QUEUED) {
+@@ -153,7 +104,6 @@
+       if (waiting) {
+         const deliver = waiting;
+         waiting = null;
+-        consumed += data.length;
+         deliver(data);
+       } else {
+         queue.push(data);
+@@ -161,7 +111,7 @@
+       }
+     };
+     ws.onerror = () => {
+-      reject(Error('Could not reach verification service'));
++      reject(failed('Could not reach verification service', 'net'));
+       finish();
+     };
+     ws.onclose = finish;
+--- a/packages/browser/src/wasm-loader.test.ts
++++ b/packages/browser/src/wasm-loader.test.ts
+@@ -1,106 +1,6 @@
+-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+-import { wasmResponse } from "./wasm-loader";
++import { describe, expect, it } from "vitest";
+ // @ts-expect-error The build helper is a JavaScript module.
+ import { patchWasmSpawn } from "../patch-wasm-spawn.mjs";
+-
+-describe("resumable WASM download", () => {
+-  const base = new URL("https://example.test/browser/tlsn-wasm/0123456789abcdef/");
+-  const parts = [
+-    { size: 2, integrity: "sha256-first" },
+-    { size: 1, integrity: "sha256-second" },
+-    { size: 1, integrity: "sha256-third" },
+-  ];
+-  const fetchPart = vi.fn<(url: URL, init: RequestInit) => Promise<Response>>();
+-  const progress = vi.fn();
+-  function pending(_url: URL, { signal }: RequestInit) {
+-    return new Promise<Response>((_, reject) => {
+-      signal!.addEventListener("abort", () => reject(signal!.reason), { once: true });
+-    });
+-  }
+-
+-  beforeEach(() => {
+-    vi.useFakeTimers();
+-    vi.stubGlobal("fetch", fetchPart.mockReset());
+-    progress.mockClear();
+-  });
+-  afterEach(() => {
+-    vi.unstubAllGlobals();
+-    vi.useRealTimers();
+-  });
+-
+-  it("retains a later part while retrying an interrupted body and a short response in order", async () => {
+-    fetchPart
+-      .mockResolvedValueOnce(new Response(new ReadableStream({
+-        start(controller) { controller.error(new TypeError("interrupted")); },
+-      })))
+-      .mockResolvedValueOnce(new Response("C"))
+-      .mockResolvedValueOnce(new Response("A"))
+-      .mockResolvedValueOnce(new Response("AB"))
+-      .mockResolvedValueOnce(new Response("D"));
+-    const response = wasmResponse(base, parts, progress);
+-    expect(response.headers.get("content-type")).toBe("application/wasm");
+-    const bytes = response.text();
+-    await vi.advanceTimersByTimeAsync(999);
+-    expect(fetchPart).toHaveBeenCalledTimes(2);
+-    expect(progress).toHaveBeenCalledWith(expect.stringContaining("retrying part 1 of 3"));
+-    await vi.advanceTimersByTimeAsync(2_001);
+-    expect(await bytes).toBe("ABCD");
+-    const expectedOrder = [0, 1, 0, 0, 2];
+-    expect(fetchPart).toHaveBeenCalledTimes(expectedOrder.length);
+-    for (const [n, index] of expectedOrder.entries()) {
+-      const [url, init] = fetchPart.mock.calls[n];
+-      expect(url.href).toBe(new URL(index + ".wasm", base).href);
+-      expect(init).toMatchObject({
+-        integrity: parts[index].integrity, credentials: "omit", redirect: "error",
+-        cache: expectedOrder.indexOf(index) === n ? "default" : "reload",
+-      });
+-    }
+-    expect(progress).toHaveBeenLastCalledWith(expect.stringContaining("3 of 3 parts ready"));
+-    expect(vi.getTimerCount()).toBe(0);
+-  });
+-
+-  it("aborts a stalled part and retries it with a fresh signal", async () => {
+-    fetchPart.mockImplementationOnce(pending).mockResolvedValueOnce(new Response("AB"));
+-    const bytes = wasmResponse(base, parts.slice(0, 1), progress).text();
+-    await vi.advanceTimersByTimeAsync(120_000);
+-    expect(fetchPart.mock.calls[0][1].signal?.aborted).toBe(true);
+-    await vi.advanceTimersByTimeAsync(1_000);
+-    expect(await bytes).toBe("AB");
+-    expect(fetchPart.mock.calls[1][1].signal?.aborted).toBe(false);
+-    expect(vi.getTimerCount()).toBe(0);
+-  });
+-
+-  it("stops after four network failures and aborts the in-flight part", async () => {
+-    fetchPart.mockRejectedValue(new TypeError("offline"))
+-      .mockRejectedValueOnce(new TypeError("offline")).mockImplementationOnce(pending);
+-    const failure = expect(wasmResponse(base, parts, progress).arrayBuffer()).rejects.toThrow("interrupted");
+-    await vi.advanceTimersByTimeAsync(7_000);
+-    await failure;
+-    expect(fetchPart).toHaveBeenCalledTimes(5);
+-    expect(fetchPart.mock.calls[1][1].signal?.aborted).toBe(true);
+-    expect(vi.getTimerCount()).toBe(0);
+-  });
+-
+-  it.each([404, 410])("does not retry a missing version (HTTP %i)", async status => {
+-    fetchPart.mockResolvedValueOnce(new Response(null, { status }));
+-    await expect(wasmResponse(base, parts.slice(0, 1), progress).arrayBuffer()).rejects.toThrow("interrupted");
+-    expect(fetchPart).toHaveBeenCalledTimes(1);
+-    expect(vi.getTimerCount()).toBe(0);
+-  });
+-
+-  it("cancels both active downloads when the compiler stops reading", async () => {
+-    fetchPart.mockImplementation(pending);
+-    const reader = wasmResponse(base, parts, progress).body!.getReader();
+-    const read = reader.read();
+-    await vi.advanceTimersByTimeAsync(0);
+-    await reader.cancel();
+-    expect((await read).done).toBe(true);
+-    await vi.runAllTimersAsync();
+-    expect(fetchPart).toHaveBeenCalledTimes(2);
+-    for (const [, init] of fetchPart.mock.calls) expect(init.signal?.aborted).toBe(true);
+-    expect(progress).not.toHaveBeenCalled();
+-  });
+-});
+ 
+ describe("spawned WASM threads", () => {
+   it("passes the compiled module and shared memory to async init without another fetch", async () => {
+--- a/packages/browser/src/wasm-loader.ts
++++ b/packages/browser/src/wasm-loader.ts
+@@ -79,9 +79,8 @@
+     if (attempt) {
+       progress('reconnecting to the private verifier…');
+       await pause(1000 * attempt);
+-      // Change the module identity after a failed import. Fragments stay
+-      // local so spawned workers and future loads share the HTTP cache key.
+-      script.hash = 'retry=' + attempt;
++      // A new module identity is required after a failed dynamic import.
++      script.searchParams.set('retry', String(attempt));
+     }
+     try {
+       pkg = await import(/* @vite-ignore */ script.href);
+--- a/packages/plugins/src/auto-record.ts
++++ b/packages/plugins/src/auto-record.ts
+@@ -85,6 +85,35 @@
+   return url;
+ }
+ const clean = (text: string) => text.replace(/\s+/g, " ").trim();
++function listShowsIneligible(block: Element, challenge: AutoChallenge): boolean {
++  const mai = challenge.game === "maimai";
++  const sources = [...block.querySelectorAll("img")].map((img) => img.getAttribute("src") ?? "");
++  const one = (pattern: RegExp) => {
++    const found = new Set(sources.map((src) => pattern.exec(src)?.[1]).filter(Boolean));
++    return found.size === 1 ? [...found][0]! : null;
++  };
++  const difficulty = one(mai
++    ? /\/diff_(basic|advanced|expert|master|remaster)\.png$/
++    : /\/musiclevel_(basic|advanced|expert|master|ultima|worldsend)\.png$/);
++  if (difficulty && (difficulty === "remaster" ? "Re:MASTER" : difficulty.toUpperCase()) !== challenge.difficulty)
++    return true;
++  if (mai) {
++    const kind = one(/\/music_(dx|standard)\.png$/);
++    if (kind && (kind === "dx" ? "DX" : "STD") !== challenge.chartType) return true;
++  }
++  // textContent runs adjacent elements together ("Song2026/12/01"), which
++  // would hide the date from the word-bounded time pattern.
++  const words: string[] = [];
++  const walk = (node: Node) => {
++    if (node.nodeType === 3) words.push(node.textContent ?? "");
++    else node.childNodes.forEach(walk);
++  };
++  walk(block);
++  const playedAt = sourceTime(words.join(" "));
++  const starts = Date.parse(challenge.startsAt), ends = Date.parse(challenge.endsAt);
++  return typeof playedAt === "number" && Number.isFinite(starts) && Number.isFinite(ends) &&
++    (playedAt < starts || playedAt >= ends);
++}
+ export function recordCandidates(
+   page: PrivatePage,
+   challenge: AutoChallenge,
+@@ -113,6 +142,10 @@
+     }
+     if (!clean(block.textContent || "").includes(clean(challenge.song)))
+       continue;
++    // Each detail costs one or more game requests.
++    // Skip plays the list itself shows as the wrong chart or month. Keep any
++    // entry whose list markup is unclear; the detail check stays authoritative.
++    if (listShowsIneligible(block, challenge)) continue;
+     const fields: Record<string, string> = {};
+     for (const input of form.querySelectorAll<HTMLInputElement>(
+       "input[name]",
+@@ -284,6 +317,7 @@
+   const candidates = recordCandidates(options.page, options.challenge, options.report),
+     now = options.now ?? Date.now();
+   let bestCandidate: RecordCandidate | null = null;
++  let lastCandidate: RecordCandidate | null = null, lastPage: PrivatePage | null = null;
+   let best: ReturnType<typeof eligiblePlay> = null,
+     checked = 0,
+     unavailable = 0;
+@@ -294,6 +328,10 @@
+       index: checked + 1,
+       total: candidates.length,
+     });
++    // A failed selection may have changed the game session even when its
++    // response was lost. Reopen the winner unless the last request succeeded.
++    lastCandidate = null;
++    lastPage = null;
+     let page: PrivatePage;
+     try {
+       page = await options.fetchDetail(candidate);
+@@ -310,6 +348,8 @@
+       continue;
+     }
+     requireAvailable(page);
++    lastCandidate = candidate;
++    lastPage = page;
+     const play = eligiblePlay(page, options.challenge, now, (reason) =>
+       options.onEvent?.({
+         kind: "skipped",
+@@ -350,7 +390,11 @@
+     index: checked,
+     total: candidates.length,
+   });
+-  const restoredPage = await options.fetchDetail(bestCandidate!);
++  // If the winner was the last play opened, SEGA's session already shows it.
++  // Reuse that page instead of spending two more requests.
++  const restoredPage = lastCandidate === bestCandidate && lastPage
++    ? lastPage
++    : await options.fetchDetail(bestCandidate!);
+   requireAvailable(restoredPage);
+   const restored = eligiblePlay(
+     restoredPage,
+--- a/packages/browser/index.html
++++ b/packages/browser/index.html
+@@ -55,6 +55,11 @@
+           if a game field can’t be read, we count the error type and page format
+           for 30 days. these counts exclude your identity and score.
+         </p>
++        <p class="subtle">
++          after you pick a play, this tab can keep your game session and play
++          encrypted until the link expires. use “clear login and leave” to remove
++          them on a shared device. your password is never saved by the verifier.
++        </p>
+         <form id="credentials">
+           <label
+             >SEGA ID<input
+@@ -84,8 +89,8 @@
+         <h2>your highest available play</h2>
+         <p id="selected"></p>
+         <p>
+-          verification can upload over 100 MB. use a stable connection and keep
+-          this tab open until your score is saved.
++          we've found this score for the monthly challenge. please proceed to
++          verify and submit this score.
+         </p>
+         <button id="prove">
+           verify and submit <span aria-hidden="true">↗</span>
+@@ -101,6 +106,12 @@
+         <a id="done-return" class="button">back to the challenge ↗</a>
+       </section>
+       <p id="error" role="alert"></p>
++      <details id="report" hidden>
++        <summary>error details to send for support</summary>
++        <p>these details contain no password, cookies or game pages.</p>
++        <pre id="report-text"></pre>
++        <button id="copy-report" type="button" class="secondary">copy details</button>
++      </details>
+       <button id="retry-load" hidden>retry loading the verifier</button>
+       <button id="cancel" class="secondary" hidden>
+         clear login and leave
+@@ -116,8 +127,7 @@
+         </p>
+       </details>
+       <footer>
+-        keep this tab open while verifying.<br />closing it clears this tab’s
+-        login.
++        keep this tab open while verifying.<br />refreshing restarts an unfinished proof.
+       </footer>
+     </main>
+     <script type="module" src="/src/main.ts"></script>

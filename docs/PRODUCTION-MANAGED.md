@@ -11,9 +11,9 @@ As of December 13, 2026, the production entry point is `allnet-verify.saltcute.m
 | Render `maiqueue-mpc` | Verifies MPC-TLS proofs against the authentic game sites. Runs a single proof at a time on the free Singapore service. |
 | Supabase Postgres | Holds temporary verification state and delivery leases in `maiqueue_private`. The durable Saltqueue journal and account links have their own lifecycle. |
 
-The hosted Edge proof trials ran out of CPU during setup. A valid ticket triggers a background warm-up of the native service. The browser can sign in and select a play during wake-up. After approval, it waits for readiness before consuming a proof attempt. A cold service can take longer to start than the observed 10 seconds. A busy verifier can require a retry. Active native proofs get up to ten minutes, bounded by ticket expiry. Two minutes without proof traffic ends the attempt.
+The hosted Edge proof trials ran out of CPU during setup. A valid ticket triggers a background warm-up of the native service. The browser waits for compute before opening the first private connection. After approval, it waits for readiness before consuming a proof attempt. A cold service can take longer to start than the observed 10 seconds. A busy verifier can require a retry. The ticket expiry bounds the verification window.
 
-The request budget registered by the browser is an upper bound for each proof. The verifier rejects a proof that exceeds it. A verified account, rating and record must share one blinded session binding. A fresh account proof admitted after partial progress may replace stale parts. Earlier admissions still count toward the five attempts per role. Retired IDs cannot replace a new attempt. Queued and completed results cannot restart. Saltqueue rechecks account ownership, eligibility, the challenge month and score improvement before accepting the callback.
+The request budget registered by the browser is an upper bound for each proof. The verifier rejects a proof that exceeds it. A verified account, rating and record must share one blinded session binding. A fresh account proof admitted after partial progress may replace stale parts. Earlier admissions still count toward the ten attempts per role. Retired IDs cannot replace a new attempt. Queued and completed results cannot restart. Saltqueue rechecks account ownership, eligibility, the challenge month and score improvement before accepting the callback.
 
 ## Deployment settings
 
@@ -23,6 +23,37 @@ The request budget registered by the browser is an upper bound for each proof. T
 - **Cloudflare** uses `gateway/wrangler.jsonc`. Run the Worker first on all assets. HTML must retain `no-store, no-transform` and the strict script policy. This prevents beacon injection without changing analytics for the rest of the zone. The workers.dev hostname shares the production Worker and upstreams. A deploy there can change production too.
 
 ## Release and verification
+
+### Managed browser build
+
+The December 15 release uses a pinned [browser patch](live-hotfix/managed-browser.patch)
+and [Wasm source and hashes](live-hotfix/wasm-keepalive/README.md). The build
+script applies the patch in a disposable directory under the PR worktree. Keep
+the development browser and its tests intact. Start from a full clone with
+Node dependencies installed. Keep the prior verified gateway distribution in
+place so the builder preserves older immutable files for open tabs.
+
+    mkdir -p artifacts
+    bash docs/live-hotfix/wasm-keepalive/reproduce.sh artifacts/wasm-release
+    bash scripts/build-managed-browser.sh artifacts/wasm-release/packages/browser
+    node scripts/test-keepalive.mjs
+    node --test gateway/worker.test.mjs
+    python3 gateway/check_release.py https://allnet-verify.saltcute.moe gateway/dist --offline --require-cfasync
+
+The comparison fixture uses the retained previous browser worker. Use the
+reviewed gateway source from the pushed commit with its matching assets. Keep
+this release separate from experimental proof changes. Mark the Wasm
+transport for independent review.
+
+The gateway forwards the browser relay to managed compute. Edge authorizes each
+connection for the signed ticket and host. Private requests to the same host can
+share one TLS connection for up to 20 idle seconds. Each proof opens a separate
+connection. A server refusal stops the request. The browser does not switch
+routes on a rate limit. Keep the managed Worker route in place during rollback.
+Restore the previous gateway before reverting compute to a version without the
+managed relay. See [same-tab recovery](PRIVACY.md#same-tab-recovery).
+
+### Other browser builds
 
 For a new build, follow the repository build instructions first. For a saved release, use its frozen `packages/browser/dist` and launcher inputs. The following commands run from the release root with Node, Miniflare, Wrangler 4, Deno, Python 3.10+ and Python Brotli 1.2+ available. The staging script replaces only the generated `gateway/dist` directory. Use a disposable copy of the archive for this check.
 
