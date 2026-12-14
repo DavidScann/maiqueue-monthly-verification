@@ -15,10 +15,10 @@ use std::sync::{Arc, LazyLock};
 
 pub(super) type Schedule = Array<U8, 256>;
 
-pub(super) fn outer(
+pub(super) fn outer<const N: usize>(
     vm: &mut dyn Vm<Binary>,
     outer_partial: &Sha256,
-    schedule: Schedule,
+    schedule: Array<U8, N>,
     circuit: Arc<Circuit>,
 ) -> Result<Array<U8, 32>, PrfError> {
     let (state, blocks) = outer_partial

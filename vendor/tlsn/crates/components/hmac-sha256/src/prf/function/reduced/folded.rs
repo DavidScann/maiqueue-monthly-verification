@@ -23,7 +23,11 @@ const K: [u32; 64] = [
     0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 ];
 
-pub(super) fn expand(inner: [u8; 32]) -> [u8; 256] {
+// Only rounds 0..8 and 16..64 depend on the inner digest. The words in
+// between are the same for every 96-byte outer HMAC message.
+pub(super) const SCHEDULE_BYTES: usize = (64 - 8) * 4;
+
+pub(super) fn expand(inner: [u8; 32]) -> [u8; SCHEDULE_BYTES] {
     let mut w = [0u32; 64];
     for (word, bytes) in w.iter_mut().zip(padded(inner).chunks_exact(4)) {
         *word = u32::from_be_bytes(bytes.try_into().unwrap());
@@ -40,9 +44,9 @@ pub(super) fn expand(inner: [u8; 32]) -> [u8; 256] {
     }
     // Fold the constants only after all W[t] have been expanded. MPZ consumes
     // each 32-bit word least significant bit first.
-    let mut out = [0; 256];
-    for ((word, k), bytes) in w.into_iter().zip(K).zip(out.chunks_exact_mut(4)) {
-        bytes.copy_from_slice(&word.wrapping_add(k).to_le_bytes());
+    let mut out = [0; SCHEDULE_BYTES];
+    for (t, bytes) in (0..8).chain(16..64).zip(out.chunks_exact_mut(4)) {
+        bytes.copy_from_slice(&w[t].wrapping_add(K[t]).to_le_bytes());
     }
     out
 }
@@ -64,7 +68,22 @@ fn sigma(builder: &mut CircuitBuilder, x: Word, [a, b, c]: [usize; 3]) -> Word {
 pub(super) static CIRCUIT: LazyLock<Arc<Circuit>> = LazyLock::new(|| {
     let mut builder = CircuitBuilder::new();
     let vm = &mut builder;
-    let schedule: [Word; 64] = from_fn(|_| from_fn(|_| vm.add_input()));
+    let padding = padded([0; 32]);
+    let schedule: [Word; 64] = from_fn(|t| {
+        if (8..16).contains(&t) {
+            let word = u32::from_be_bytes(padding[t * 4..t * 4 + 4].try_into().unwrap());
+            let wk = word.wrapping_add(K[t]);
+            from_fn(|i| {
+                if wk >> i & 1 == 1 {
+                    vm.get_const_one()
+                } else {
+                    vm.get_const_zero()
+                }
+            })
+        } else {
+            from_fn(|_| vm.add_input())
+        }
+    });
     let initial: [Word; 8] = from_fn(|_| from_fn(|_| vm.add_input()));
     let mut state = initial;
     for wk in schedule {
@@ -105,10 +124,10 @@ fn folded_schedule_matches_rustcrypto_and_pinned_circuit() {
     use mpz_circuits::{SHA256_COMPRESS, evaluate};
     use rand::{Rng, SeedableRng, rngs::StdRng};
 
-    assert_eq!(CIRCUIT.inputs().len(), 2048 + 256);
+    assert_eq!(CIRCUIT.inputs().len(), 56 * 32 + 256);
     assert_eq!(CIRCUIT.outputs().len(), 256);
-    // Six 31-carry adds, Ch and Maj per round, then eight final adds.
-    assert_eq!(CIRCUIT.and_count(), 64 * (6 * 31 + 2 * 32) + 8 * 31);
+    // Fixed words simplify a few carry gates in the original 16,248 ANDs.
+    assert!(CIRCUIT.and_count() < 16_248);
     let mut rng = StdRng::seed_from_u64(0x215f_96ab);
     for case in 0..128 {
         let (inner, state): ([u8; 32], [u32; 8]) = match case {

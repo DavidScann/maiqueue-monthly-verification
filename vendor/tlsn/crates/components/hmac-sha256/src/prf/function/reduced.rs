@@ -277,7 +277,7 @@ enum InnerInput {
     Digest(Array<U8, 32>),
     Expanded(schedule::Schedule),
     #[cfg(feature = "experimental-mpc-v3")]
-    Folded(schedule::Schedule),
+    Folded(Array<U8, { folded::SCHEDULE_BYTES }>),
 }
 
 impl InnerInput {

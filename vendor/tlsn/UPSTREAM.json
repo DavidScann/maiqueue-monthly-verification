@@ -81,17 +81,17 @@
     {
       "path": "crates/components/hmac-sha256/src/prf/function/reduced.rs",
       "upstreamSha256": "24e6c6eff0d509f57c5d44c37d29026c3cc78dbd6d19d18d71d2e463a940cedc",
-      "sha256": "43164963f5247cd7f0fc80fbda0fd1dabf2deb631be2b731311b66e978a73c8b"
+      "sha256": "40e6706ad56d5fc96c36efe854050673f63b9c97906ecfcb6872e838dcaf1d67"
     },
     {
       "path": "crates/components/hmac-sha256/src/prf/function/reduced/folded.rs",
       "upstreamSha256": null,
-      "sha256": "170491f65c3bcc2b1596c76be91c5f3723acf0d9aba6fe256f76e669a3943025"
+      "sha256": "a63c3f641d2772d3e5d84f6bd8e9e226d6bb02d12a02560a1a7d02f2de38c6b0"
     },
     {
       "path": "crates/components/hmac-sha256/src/prf/function/reduced/schedule.rs",
       "upstreamSha256": null,
-      "sha256": "57822e0eacf15dc994c27692483412b639c49ae122327eed15833eff1e29d6c2"
+      "sha256": "492665c79d7b5b688d92fcfa12fad50f6c8648f5a3571fe7dd4abae4c86557f3"
     },
     {
       "path": "crates/components/hmac-sha256/src/prf/key_pad.rs",
