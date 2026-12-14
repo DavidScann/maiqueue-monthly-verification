@@ -16,7 +16,7 @@ async function run() {
   await initialize({ level: 'Off' }, 2);
   if (!supports_compact_mpc_v2()) throw Error('Rebuild the browser prover');
   const ca = [...new Uint8Array(await get('/ca.der'))];
-  const roles = ['account', 'rating', 'record'];
+  const roles = COMBINED_FIXTURE ? ['account', 'record'] : ['account', 'rating', 'record'];
   const game = self.name;
   if (!['maimai', 'chunithm'].includes(game)) throw Error('Unknown game');
   const sessions = [];
@@ -71,7 +71,7 @@ async function run() {
     const { sent, recv } = prover.transcript();
     const page = proofResponse(Uint8Array.from(recv));
     const { reveal, commit } = bindingPlan(Uint8Array.from(sent), page);
-    reveal.recv.push(...proofFields(page, game, role));
+    reveal.recv.push(...proofFields(page, game, role, COMBINED_FIXTURE));
     const proof = await prover.reveal_with_blinder(reveal, commit, blinder);
     if (proof.sent.length !== 1) throw Error('missing binding');
     // Wait for the independent native verifier before starting another proof.

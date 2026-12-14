@@ -8,6 +8,8 @@ export type Ticket = {
   expiresAt: number;
   callbackUrl: string;
   expertContinuation?: boolean;
+  // Only the issuer can opt into a callback with two genuine proof IDs.
+  recordRatingV1?: boolean;
   challenge: {
     id: string;
     game: "maimai" | "chunithm";
@@ -130,6 +132,8 @@ export async function ticket(
       (t.expertContinuation === undefined ||
         typeof t.expertContinuation === "boolean") &&
       c && ["maimai", "chunithm"].includes(c.game) &&
+      (t.recordRatingV1 === undefined || t.recordRatingV1 === false ||
+        (t.recordRatingV1 === true && c.game === "maimai")) &&
       // A tier is a constant bracket, not a chart difficulty: the EXPERT
       // bracket can draw a MASTER chart. Records must match `difficulty`.
       ["EXPERT", "MASTER"].includes(c.tier) &&
@@ -189,9 +193,12 @@ function verifiedPart(t: Ticket, part: Part, now: number): Part {
         (mai ? /^\d{8,20}$/ : /^\d{13}$/).test(accountId),
     );
   }
-  if (role === "rating") {
+  const combined = t.recordRatingV1 === true;
+  check(!combined || (mai && role !== "rating"));
+  if (role === "rating" || (role === "record" && combined)) {
     check(
-      play === null && accountId === null && typeof rating === "string" &&
+      (role === "record" || play === null) && accountId === null &&
+        typeof rating === "string" &&
         (mai ? /^\d{1,5}$/ : /^\d{1,2}\.\d{2}$/).test(rating),
     );
     check(
@@ -201,7 +208,8 @@ function verifiedPart(t: Ticket, part: Part, now: number): Part {
   }
   if (role === "record") {
     check(
-      accountId === null && rating === null && play && play.accountId === "" &&
+      accountId === null && (combined || rating === null) && play &&
+        play.accountId === "" &&
         play.game === c.game && play.song === c.song &&
         play.chartType === c.chartType && play.difficulty === c.difficulty,
     );
@@ -280,11 +288,13 @@ export async function record(
   }
   entry.parts[role] = part;
   const { account, rating, record } = entry.parts;
-  if (!account || !rating || !record) return;
+  if (!account || !record || (!t.recordRatingV1 && !rating)) return;
+  const source = t.recordRatingV1 ? record : rating;
+  check(source?.rating && (!t.recordRatingV1 || !rating));
   const play = {
     ...record.play,
     accountId: account.accountId,
-    rating: rating.rating,
+    rating: source.rating,
   };
   const payload = JSON.stringify({
     version: t.version,
@@ -294,7 +304,10 @@ export async function record(
     // The issuer may be up to 60 seconds ahead. Saltqueue rejects earlier times.
     verifiedAt: Math.max(t.issuedAt, now),
     binding,
-    proofIds: [account.proofId, rating.proofId, record.proofId],
+    proofIds: t.recordRatingV1
+      ? [account.proofId, record.proofId]
+      : [account.proofId, source.proofId, record.proofId],
+    ...(t.recordRatingV1 ? { recordRatingV1: true } : {}),
     play,
   });
   check(payload.length <= 16384);
@@ -321,17 +334,18 @@ export function status(entry: Entry | undefined, returnUrl: string) {
 
 // An untrusted resume hint can only suppress work on the client. The signed
 // compute parts and their actual commitments remain authoritative in record().
-export function progress(entry?: Entry, binding?: string) {
+export function progress(entry?: Entry, binding?: string, combined = false) {
+  const required = roles.filter((role) => !combined || role !== "rating");
   const done = entry?.state === "queued";
   const matches = entry?.parts.account && binding && hex64.test(binding) &&
     entry.parts.account.binding === binding;
   const completed = done
-    ? roles
+    ? required
     : matches
-    ? roles.filter((role) => entry.parts[role]?.binding === binding)
+    ? required.filter((role) => entry.parts[role]?.binding === binding)
     : [];
   const admissions = Object.values(entry?.admissions ?? {});
-  const exhausted = roles.filter((role) =>
+  const exhausted = required.filter((role) =>
     !completed.includes(role) &&
     admissions.filter((a) => admittedRole(a) === role).length >= 5
   );

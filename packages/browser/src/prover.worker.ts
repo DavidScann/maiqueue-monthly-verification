@@ -1,5 +1,5 @@
 import { acceptedParts, commitment, confirmPart, restore, seal, selectionUrl } from './resume';
-import { proofRoles } from './proof-progress';
+import { requiredRoles } from './proof-progress';
 import { requireSimd } from './device';
 import { ProofFieldError, type ReportDiagnostic } from '../../plugins/src/diagnostics';
 import { proofResponse } from '../../plugins/src/proof-response';
@@ -25,6 +25,7 @@ declare const __TLSN_WASM__: WasmAssets;
 // credentials, form fields, ticket, transcript or raw HTML in a checkpoint.
 let resumeEnabled = false;
 let useProxy = false;
+let combined = false;
 let save: ((sealed: string, end: number) => Promise<boolean>) | undefined;
 let recovery: string | undefined;
 let wasm: any;
@@ -194,6 +195,7 @@ async function init(token: string, verifier: string, progress: LoadProgress, dia
   expertContinuation = data.expertContinuation === true;
   if (!GAMES[game]) throw Error('Unsupported game');
   resumeEnabled = data.managedCompute === true && data.resumeV1 === true;
+  combined = data.managedCompute === true && game === 'maimai' && data.recordRatingV1 === true;
   if (resumeEnabled) {
     const saved = await restore(ticket, expiresAt, game, sealed);
     if (saved) {
@@ -259,6 +261,7 @@ async function select(url: string, method: string, fields: Record<string, string
   selectedError = undefined;
   try {
     preflightRecord(page.html, game);
+    if (combined) requireTier(readRating(page.html, game), game, tier, expertContinuation);
   } catch (error) {
     selectedError = error instanceof Error ? error : Error('Could not read the selected play.');
     if (error instanceof ProofFieldError) return { ...page, preflight: error.detail };
@@ -475,7 +478,7 @@ async function proveOne(
     const page = proofResponse(recv);
     requireAvailable({ url, status: response.status, html: page.html });
     const plan = bindingPlan(sent, page);
-    plan.reveal.recv.push(...proofFields(page, game, role));
+    plan.reveal.recv.push(...proofFields(page, game, role, combined));
     const descriptor = (start: number, end: number, type: string, action: unknown) => ({
       start,
       end,
@@ -544,7 +547,7 @@ async function prove(url: string, progress: (value: ProofProgress) => void) {
     }
     const base = 'https://' + cfg.host;
     const urls = { account: base + cfg.account, rating: base + cfg.home + 'home/', record: url };
-    for (const role of proofRoles) {
+    for (const role of requiredRoles(combined)) {
       if (completed.includes(role)) progress({role, phase: 'complete'});
       else await proveOne(urls[role], role, progress);
     }

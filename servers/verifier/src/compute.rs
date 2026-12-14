@@ -155,6 +155,7 @@ impl Compute {
 pub fn check_ticket(ticket: &Ticket) -> Result<()> {
     let now = challenge::now_ms();
     if ticket.version != challenge::VERSION
+        || (ticket.record_rating_v1 && ticket.challenge.game != "maimai")
         || ticket.expires_at <= now
         || ticket.issued_at > now + 60_000
         || !matches!(

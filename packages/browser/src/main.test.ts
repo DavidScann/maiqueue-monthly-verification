@@ -6,6 +6,7 @@ const { api, terminate } = vi.hoisted(() => ({
   api: {
     init: vi.fn(),
     openLogin: vi.fn(),
+reopen: vi.fn(),
     submit: vi.fn(),
     records: vi.fn(),
     eligibility: vi.fn(),
@@ -449,4 +450,34 @@ describe("managed verifier startup", () => {
     await vi.waitFor(() => expect($("error").textContent).toContain("expired"));
     expect(api.prove).not.toHaveBeenCalled();
   });
+});
+
+it('reopens the approved play after interruption and rechecks delivery without reproving', async () => {
+  await signIn();
+  api.prove.mockRejectedValueOnce(Error('Connection closed'));
+  $("prove").click();
+  await vi.waitFor(() => expect($("resume").hidden).toBe(false));
+  api.init.mockResolvedValueOnce({challenge, managedCompute: true, resumeV1: true, restored: true,
+    recordRatingV1: true, proxyTlsV1: true, completed: ['account']});
+  api.reopen.mockResolvedValueOnce(record);
+  $("resume").click();
+  await vi.waitFor(() => expect($("approval").hidden).toBe(false));
+  expect($("resume-note").textContent).toContain('1 of 2 proofs saved');
+  expect($("resume-note").textContent).toContain('rating and score');
+  expect(api.submit).toHaveBeenCalledOnce();
+  expect(api.openLogin).toHaveBeenCalledOnce();
+  const fetcher = vi.fn().mockResolvedValueOnce(Response.json({ready:true}))
+    .mockImplementation(() => Promise.resolve(Response.json({state:'pending'})));
+  vi.stubGlobal('fetch', fetcher);
+  vi.useFakeTimers();
+  $("prove").click();
+  await vi.advanceTimersByTimeAsync(61000);
+  expect($("resume").textContent).toContain('check delivery again');
+  expect($("activity-status").textContent).toContain('stopped');
+  fetcher.mockResolvedValueOnce(Response.json({state:'submitted',play:{achievement:'99.7376'}, returnUrl:'https://queue.test/'}));
+  $("resume").click();
+  await vi.advanceTimersByTimeAsync(0);
+  expect($("done").hidden).toBe(false);
+  expect(api.prove).toHaveBeenCalledTimes(2);
+  expect(api.init).toHaveBeenCalledTimes(2);
 });

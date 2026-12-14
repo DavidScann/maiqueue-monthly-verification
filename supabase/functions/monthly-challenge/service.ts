@@ -279,6 +279,7 @@ export function handler(
           expiresAt: t.expiresAt,
           expertContinuation: t.expertContinuation === true,
           resumeV1: true,
+          ...(t.recordRatingV1 ? { recordRatingV1: true } : {}),
           proxyTlsV1: proxyEnabled,
           browserAvailable: true,
           managedCompute: true,
@@ -307,7 +308,10 @@ export function handler(
                 /^[0-9a-f]{64}$/.test(data.binding)),
             400,
           );
-          return reply({ ...result, ...progress(row, data.binding) });
+          return reply({
+            ...result,
+            ...progress(row, data.binding, t.recordRatingV1),
+          });
         }
         return reply(result);
       }
@@ -329,6 +333,7 @@ export function handler(
             data.protocol === undefined ||
               (proxyEnabled && data.protocol === "proxy-tls-v1"),
           );
+          check(!t.recordRatingV1 || data.role !== "rating");
           admit(row, data.role, data.proofId);
           await tx`update maiqueue_private.verifications set admissions=${
             tx.json(row.admissions)

@@ -1461,7 +1461,8 @@ async fn run_verifier_task(
                     } else if role == "rating" {
                         (None, Some(challenge::player_rating(&transcript, &ticket)?), None)
                     } else {
-                        (None, None, Some(challenge::parse_play(&transcript, &ticket)?))
+                        let (rating, play) = challenge::record_fields(&transcript, &ticket)?;
+                        (None, rating, Some(play))
                     };
                     let part = challenge::VerifiedPart {
                         ticket: token.clone(),

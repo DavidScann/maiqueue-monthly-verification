@@ -35,7 +35,10 @@ async function connection() {
 function sign(key: string, data: string) {
   return createHmac("sha256", key).update(data).digest("hex");
 }
-function fixture(game: Ticket["challenge"]["game"] = "maimai") {
+function fixture(
+  game: Ticket["challenge"]["game"] = "maimai",
+  combined = false,
+) {
   const now = Date.now();
   const sessionId = crypto.randomUUID();
   const mai = game === "maimai";
@@ -52,6 +55,7 @@ function fixture(game: Ticket["challenge"]["game"] = "maimai") {
   const t: Ticket = {
     sessionId,
     context: "synthetic",
+    ...(combined ? { recordRatingV1: true } : {}),
     version: "1.1.0",
     issuedAt: now - 1000,
     expiresAt: now + 1799000,
@@ -204,6 +208,48 @@ Deno.test({
         );
         await post(enabled, "/status", { ...resume, binding: "invalid" }, 400);
         deepStrictEqual(await stored(sql, f.sessionId), before);
+      });
+      await test.step("combined maimai survives restart and sends two actual proof IDs exactly once", async () => {
+        const f = fixture("maimai", true);
+        const calls: Request[] = [];
+        const send: typeof fetch = (url, init) => {
+          calls.push(new Request(url, init));
+          return Promise.resolve(new Response());
+        };
+        const first = handler(sql, origin, undefined, send);
+        const base = { ticket: f.ticket };
+        equal((await post(first, "/ticket", base)).recordRatingV1, true);
+        await post(first, "/admit", f.admissions.rating, 403);
+        await post(first, "/admit", f.admissions.account);
+        await post(first, "/part", f.parts.account);
+        const next = handler(sql, origin, undefined, send);
+        deepStrictEqual(
+          (await post(next, "/status", {
+            ...base,
+            resumeV1: true,
+            binding: f.parts.account.binding,
+          })).completed,
+          ["account"],
+        );
+        await post(next, "/admit", f.admissions.record);
+        await post(next, "/part", f.parts.record, 403);
+        equal(calls.length, 0);
+        const record = { ...f.parts.record, rating: f.rating };
+        await post(next, "/part", record);
+        await post(next, "/part", record);
+        equal(calls.length, 1);
+        const { payload, signature } = await calls[0].json();
+        equal(signature, sign(appKey, "saltqueue:tlsn:result:v1\n" + payload));
+        const result = JSON.parse(payload);
+        deepStrictEqual(result.proofIds, [
+          f.parts.account.proofId,
+          record.proofId,
+        ]);
+        equal(result.play.rating, f.rating);
+        equal(result.recordRatingV1, true);
+        const row = await stored(sql, f.sessionId);
+        equal(row.state, "submitted");
+        ok(!JSON.stringify(row).includes(f.ticket));
       });
       await test.step("browser diagnostic counts distinct candidates, deduplicates retries and keeps verification unchanged", async () => {
         const peer = await connection();

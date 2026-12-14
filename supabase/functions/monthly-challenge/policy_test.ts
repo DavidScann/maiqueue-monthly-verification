@@ -596,3 +596,52 @@ Deno.test("resume reveals only accepted roles for the matching commitment and en
     delivering: true,
   });
 });
+
+Deno.test("only issuer-authorized maimai can use one authenticated rating and record proof", async () => {
+  const { t, entry, parts } = fixture("maimai", "EXPERT");
+  const combined = { ...t, recordRatingV1: true };
+  const detail = { ...parts.record, rating: parts.rating.rating };
+  await ticket(signed(combined), signingKey, origin, now);
+  for (
+    const bad of [{ ...fixture("chunithm").t, recordRatingV1: true }, {
+      ...t,
+      recordRatingV1: "true",
+    }]
+  ) {
+    await rejects(ticket(signed(bad), signingKey, origin, now), denied());
+  }
+  await rejects(record(t, entry, detail, signingKey, now), denied());
+  await record(combined, entry, parts.account, signingKey, now);
+  for (
+    const invalid of [parts.record, parts.rating, {
+      ...detail,
+      rating: "15200",
+    }, { ...detail, rating: "NaN" }]
+  ) {
+    await rejects(record(combined, entry, invalid, signingKey, now), denied());
+  }
+  await rejects(
+    record(
+      combined,
+      entry,
+      { ...detail, binding: "f".repeat(64) },
+      signingKey,
+      now,
+    ),
+    denied(409),
+  );
+  equal(entry.state, "pending");
+  await record(combined, entry, detail, signingKey, now);
+  equal(entry.state, "queued");
+  const result = JSON.parse(entry.delivery!.payload);
+  deepStrictEqual(result.proofIds, [
+    parts.account.proofId,
+    parts.record.proofId,
+  ]);
+  equal(result.play.rating, detail.rating);
+  equal(result.recordRatingV1, true);
+  deepStrictEqual(progress(entry, undefined, true).completed, [
+    "account",
+    "record",
+  ]);
+});

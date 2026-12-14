@@ -74,12 +74,27 @@ async fn browser_peer() {
     };
     let i: usize = index.parse().unwrap();
     let game = std::env::var("TLSN_FIXTURE_GAME").unwrap_or_else(|_| "maimai".to_owned());
+    let combined = std::env::var_os("TLSN_FIXTURE_COMBINED").is_some();
+    let detail = format!("{}{}", FIELDS[1], FIELDS[2]);
+    let mut fields = FIELDS;
+    if combined {
+        assert_eq!(game, "maimai");
+        assert_ne!(i, 1);
+        fields[2] = &detail;
+    }
     let (path, cookie, budget, f) = match game.as_str() {
         "maimai" => (
             PATHS[i],
             COOKIE.to_owned(),
             384,
-            Fixture::new(i..i + 1, RequestShape::Mobile),
+            Fixture::for_game(
+                i..i + 1,
+                RequestShape::Mobile,
+                &PATHS,
+                &fields,
+                COOKIE,
+                "9876",
+            ),
         ),
         "chunithm" => {
             // Keep the full synthetic friend list. The longest GET on this
@@ -194,6 +209,9 @@ async fn browser_peer() {
             .all(|g| r.end <= g.start || r.start >= g.end));
     }
     check_fields(&f, &tx, i..i + 1, &game);
+    if combined && i == 2 {
+        check_fields(&f, &tx, 1..2, &game);
+    }
     println!(
         "\n{}",
         json!({"verified":true,"session":session,"binding":hex::encode(h.hash.value.as_bytes())})

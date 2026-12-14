@@ -4,7 +4,7 @@ import { reporter } from "./diagnostics";
 import { requireAvailable } from '../../plugins/src/game-availability';
 import * as Comlink from "comlink";
 import "./style.css";
-import { proofRoles, proofLabels, proofMessages, type ProofProgress } from "./proof-progress";
+import { requiredRoles, proofLabels, proofMessages, type ProofProgress, type ProofRole } from "./proof-progress";
 import { allowedUrl, type Game } from "./policy";
 import {
   eligiblePlay,
@@ -24,6 +24,9 @@ let managedCompute = false;
 let retryable = false;
 let resumable = false;
 let deliveryOnly = false;
+let roles = requiredRoles(false);
+const label = (role: ProofRole) => roles.length === 2 && role === 'record' ? 'rating and score' : proofLabels[role];
+const stepNumber = (index = roles.length) => (index + 1) + '/' + (roles.length + 1);
 let pendingRequest: AbortController | undefined;
 function leave() {
   stopped = true;
@@ -118,19 +121,19 @@ function proofProgress(event: ProofProgress) {
         : "The verifier could not confirm this proof. Return to maiqueue and try again.");
     return;
   }
-  const index = proofRoles.indexOf(event.role);
+  const index = roles.indexOf(event.role);
   if (event.phase === 'setup' && event.sentBytes !== undefined) {
     const amount = event.sentBytes < 1000000
       ? Math.floor(event.sentBytes / 1000) + ' KB' : (event.sentBytes / 1000000).toFixed(1) + ' MB';
-    status((index + 1) + '/4 · ' + proofLabels[event.role] + ' · setting up secure verification · ' + amount + ' sent');
+    status(stepNumber(index) + ' · ' + label(event.role) + ' · setting up secure verification · ' + amount + ' sent');
     return;
   }
-  for (const [i, step] of [...$("proof-steps").children].entries()) {
+  for (const [i, step] of [...$("proof-steps").querySelectorAll('li:not([hidden])')].entries()) {
     step.setAttribute("data-state", i < index || (i === index && event.phase === "complete") ? "complete" : "pending");
     if (i === index && event.phase !== "complete") step.setAttribute("aria-current", "step");
     else step.removeAttribute("aria-current");
   }
-  status(`${index + 1}/4 · ${proofLabels[event.role]}: ${proofMessages[event.phase]}`);
+  status(stepNumber(index) + ' · ' + label(event.role) + ' · ' + proofMessages[event.phase]);
   notice($("activity-status").textContent!);
 }
 function show(panel: "login" | "activity" | "approval" | "done") {
@@ -206,7 +209,7 @@ function fail(error: unknown) {
       const completed = document.querySelectorAll('#proof-steps [data-state="complete"]').length;
       $("error").textContent = ($("error").textContent || '').replace(/ Return to maiqueue and try again.*$/, '') +
         (resumable && readCheckpoint()
-          ? ' ' + completed + ' of 3 proofs confirmed here. Retry checks saved progress and restarts only unfinished proofs if your SEGA session is unchanged.'
+          ? ' ' + completed + ' of ' + roles.length + ' proofs confirmed here. Retry checks saved progress and restarts only unfinished proofs if your SEGA session is unchanged.'
           : ' You can retry in this tab. You may need to sign in again.');
     }
   }
@@ -377,7 +380,7 @@ async function checkDelivery() {
     if (stopped) return;
     if (response && [400, 401, 403, 410].includes(response.status))
       throw Error("Challenge link expired. Check your result in maiqueue.");
-    if (!response?.ok) status("4/4 · reconnecting to check your score…");
+    if (!response?.ok) status(stepNumber() + " · reconnecting to check your score…");
     if (n < 19 && Date.now() + 1_500 < deadline) await new Promise(resolve => setTimeout(resolve, 1_500));
     else break;
   }
@@ -423,7 +426,7 @@ async function finishDelivery(known?: { state: string; play?: any; returnUrl?: s
       if (step.getAttribute("data-step") === "save") step.setAttribute("aria-current", "step");
       else step.removeAttribute("aria-current");
     }
-    status("4/4 · saving your verified score…");
+    status(stepNumber() + " · saving your verified score…");
     notice("checking maiqueue acceptance…");
     const data = known && known.state !== 'pending' ? known : await checkDelivery();
     if (stopped) return;
@@ -508,6 +511,9 @@ async function prepare() {
   $("title").textContent = data.challenge.song;
   $("cancel").hidden = false;
   resumable = data.resumeV1 === true && managedCompute;
+  roles = requiredRoles(managedCompute && game === 'maimai' && data.recordRatingV1 === true);
+  document.querySelector<HTMLElement>('[data-step="rating"]')!.hidden = roles.length === 2;
+  document.querySelector<HTMLElement>('[data-step="record"]')!.textContent = label('record');
   if (data.delivery) return finishDelivery(data.delivery);
   retryable = true;
   $("network-note").textContent = data.proxyTlsV1 === true
@@ -523,9 +529,9 @@ async function prepare() {
       claimSession();
       selected = play.url;
       $("selected").textContent = play.summary;
-      const next = proofRoles.find(role => !data.completed?.includes(role));
+      const next = roles.find(role => !data.completed?.includes(role));
       $("resume-note").textContent = next && data.completed?.length
-        ? data.completed.length + " of 3 proofs saved. continue with the " + proofLabels[next] + " proof."
+        ? data.completed.length + " of " + roles.length + " proofs saved. continue with the " + label(next) + " proof."
         : "your play is ready. we’ll check your session before continuing.";
       $("resume-note").hidden = false;
       show("approval");

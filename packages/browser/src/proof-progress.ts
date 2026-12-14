@@ -5,6 +5,8 @@ export type ProofProgress = { role: ProofRole; phase: ProofPhase; sentBytes?: nu
   | { role: ProofRole; phase: 'traffic' | 'memoryOnly' }
   | { role: ProofRole; phase: "failed"; reason: "timeout" | "connection" | "rejected" | "unavailable" | "expired" };
 export const proofRoles: readonly ProofRole[] = ["account", "rating", "record"];
+export const requiredRoles = (combined: boolean) =>
+  proofRoles.filter(role => !combined || role !== 'rating');
 export const proofLabels: Record<ProofRole, string> = {
   account: "account", rating: "rating", record: "score",
 };
