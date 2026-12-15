@@ -67,6 +67,8 @@ test('the legacy timer can expire before the ticket even on an unthrottled conne
   budget.begin('account');
   await send(20_000_000);
   assert.deepEqual(delivered, [20_000_000]);
+  assert.equal(budget.ticketUpload, 20_000_000);
+  assert.equal(budget.ticketDownload, 0);
   tick(600_000);
   assert.equal(errors[0].reason, 'deadline');
   assert.equal(errors[0].proofLimit, 600_000);
@@ -143,6 +145,7 @@ test('shared 50 kbps queues are independent per direction and stop during an out
   assert.deepEqual(delivered, [6250]);
   tick(1);
   await down;
+  assert.equal(budget.ticketDownload, 3125);
   assert.deepEqual(delivered, [6250, 3125]);
   tick(1499);
   await setImmediate();

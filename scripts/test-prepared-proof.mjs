@@ -27,6 +27,8 @@ const singleCore = process.argv.includes('--single-core');
 const original = process.argv.includes('--original');
 const v3 = process.argv.includes('--v3');
 const tight = process.argv.includes('--tight');
+const omitAgent = process.argv.includes('--no-user-agent');
+if (omitAgent && !tight) throw Error('--no-user-agent requires --tight');
 if (tight && !v3) throw Error('--tight requires --v3');
 if (original && v3) throw Error('--original and --v3 are mutually exclusive');
 const profile = original ? 'Latency' : v3 ? 'CompactV3' : 'CompactV2';
@@ -43,6 +45,7 @@ const worker = await build({
     __FIXTURE_PROFILE__: JSON.stringify(profile),
     __FIXTURE_DISCONNECT__: JSON.stringify(disconnect),
     __FIXTURE_TIGHT__: JSON.stringify(tight),
+    __FIXTURE_OMIT_AGENT__: JSON.stringify(omitAgent),
     __FIXTURE_SERIAL__: JSON.stringify(serial),
     __FIXTURE_SINGLE_CORE__: JSON.stringify(singleCore),
   },
@@ -105,7 +108,9 @@ const children = [],
   results = {},
   routes = new Map();
 const report = (data) =>
-  console.log(JSON.stringify({ ...data, profile, serial, singleCore, tight, disconnect }));
+  console.log(
+    JSON.stringify({ ...data, profile, serial, singleCore, tight, omitAgent, disconnect }),
+  );
 
 const streams = new Map();
 // Compare compression on already verified synthetic payloads. The one-shot
@@ -147,6 +152,7 @@ async function startPeer(role, i) {
         TLSN_FIXTURE_GAME: game,
         TLSN_FIXTURE_PROFILE: profile,
         TLSN_FIXTURE_TIGHT: tight ? '1' : '0',
+        TLSN_FIXTURE_OMIT_AGENT: omitAgent ? '1' : '0',
       },
       stdio: ['ignore', 'pipe', 'inherit'],
     },
@@ -349,7 +355,9 @@ try {
       event: 'transport',
       extra,
       timedUpload: budget.ticketUpload,
+      timedDownload: budget.ticketDownload,
       attemptedUpload: bytes.setup.up + bytes.online.up + extra.up,
+      attemptedDownload: bytes.setup.down + bytes.online.down + extra.down,
     });
   }
   if (sizes) {

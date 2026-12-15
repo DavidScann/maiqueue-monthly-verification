@@ -20,6 +20,7 @@ export function fixtureBudget({ slow, legacyDeadline, onExceeded }) {
   let timedUpload = 0,
     ticketUpload = 0,
     forwardedUpload = 0;
+  let ticketDownload = 0;
   let exceeded = false;
 
   function fail(reason) {
@@ -74,7 +75,7 @@ export function fixtureBudget({ slow, legacyDeadline, onExceeded }) {
   // Their logical proof totals are counted separately after reassembly.
   function transmit(direction, data, before, deliver) {
     if (exceeded) return before;
-    if (started === undefined || !slow) {
+    if (started === undefined) {
       deliver();
       return Promise.resolve();
     }
@@ -83,10 +84,20 @@ export function fixtureBudget({ slow, legacyDeadline, onExceeded }) {
     if (direction === 'up') {
       timedUpload += data.length;
       ticketUpload += data.length;
-      if (ticketUpload > ticketBytes || timedUpload > proofBytes) {
+      if (slow && (ticketUpload > ticketBytes || timedUpload > proofBytes)) {
         fail(ticketUpload > ticketBytes ? 'ticketBytes' : 'proofBytes');
         return before;
       }
+    } else {
+      ticketDownload += data.length;
+    }
+    function forwardPacket() {
+      if (exceeded || deliver() === false) return;
+      if (direction === 'up') forwardedUpload += data.length;
+    }
+    if (!slow) {
+      forwardPacket();
+      return Promise.resolve();
     }
     // Both directions share the same outages, each with its own FIFO and rate.
     const at = Math.max(performance.now(), available[direction]);
@@ -100,11 +111,7 @@ export function fixtureBudget({ slow, legacyDeadline, onExceeded }) {
     const wait = timers.setTimeout(Math.ceil(end + 400 - performance.now()), undefined, {
       ref: false,
     });
-    return Promise.all([before, wait]).then(() => {
-      if (exceeded) return;
-      if (deliver() === false) return;
-      if (direction === 'up') forwardedUpload += data.length;
-    });
+    return Promise.all([before, wait]).then(forwardPacket);
   }
   return {
     proofLimit,
@@ -116,6 +123,9 @@ export function fixtureBudget({ slow, legacyDeadline, onExceeded }) {
     transmit,
     get ticketUpload() {
       return ticketUpload;
+    },
+    get ticketDownload() {
+      return ticketDownload;
     },
     get elapsedMs() {
       return Math.round(performance.now() - started);

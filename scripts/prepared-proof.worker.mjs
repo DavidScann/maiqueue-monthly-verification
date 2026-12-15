@@ -41,7 +41,9 @@ async function run() {
         };
   // The native fixture recomputes these budgets from its independent HTTP
   // images. One GET, 32 bytes of headroom, rounded up to a 16-byte AES block.
-  const budgets = game === 'chunithm' ? [512, 496, 512] : [320, 304, 336];
+  const lengths = game === 'chunithm' ? [480, 461, 477] : [287, 270, 300];
+  const omitted = __FIXTURE_OMIT_AGENT__ ? ('\r\nUser-Agent: ' + MOBILE_AGENT).length : 0;
+  const budgets = lengths.map((size) => Math.ceil((size - omitted + 32) / 16) * 16);
   const transport = {};
   async function prepare(role) {
     const prover = new Prover({
@@ -87,7 +89,7 @@ async function run() {
     const headers = {
       Host: 'test-server.io',
       Cookie: cookie,
-      'User-Agent': MOBILE_AGENT,
+      ...(!__FIXTURE_OMIT_AGENT__ && { 'User-Agent': MOBILE_AGENT }),
       'X-Saltqueue-Session': session,
       'Accept-Encoding': 'identity',
       Connection: 'close',

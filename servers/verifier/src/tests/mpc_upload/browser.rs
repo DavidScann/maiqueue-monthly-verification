@@ -8,6 +8,7 @@ fn check_request(
     path: &str,
     expected_cookie: &str,
     redacted: bool,
+    omit_agent: bool,
 ) -> (Range<usize>, String) {
     let original = std::str::from_utf8(bytes).unwrap();
     let mut lines = original.strip_suffix("\r\n\r\n").unwrap().split("\r\n");
@@ -19,26 +20,30 @@ fn check_request(
             format!("{}: {value}", name.to_ascii_lowercase())
         })
         .collect();
-    assert_eq!(headers.len(), 6);
+    assert_eq!(headers.len(), if omit_agent { 5 } else { 6 });
     headers.sort_unstable();
-    let session = headers[5].strip_prefix("x-saltqueue-session: ").unwrap();
+    let session = headers
+        .last()
+        .unwrap()
+        .strip_prefix("x-saltqueue-session: ")
+        .unwrap();
     assert_eq!(uuid::Uuid::parse_str(session).unwrap().to_string(), session);
     let cookie = if redacted {
         "\0".repeat(expected_cookie.len())
     } else {
         expected_cookie.to_string()
     };
-    assert_eq!(
-        headers,
-        [
-            "accept-encoding: identity",
-            "connection: close",
-            &format!("cookie: {cookie}"),
-            &format!("host: {DOMAIN}"),
-            "user-agent: Mozilla/5.0 (Android; Mobile)",
-            &format!("x-saltqueue-session: {session}")
-        ]
-    );
+    let mut expected = vec![
+        "accept-encoding: identity".to_owned(),
+        "connection: close".to_owned(),
+        format!("cookie: {cookie}"),
+        format!("host: {DOMAIN}"),
+    ];
+    if !omit_agent {
+        expected.push("user-agent: Mozilla/5.0 (Android; Mobile)".to_owned());
+    }
+    expected.push(format!("x-saltqueue-session: {session}"));
+    assert_eq!(headers, expected);
     let at = original.to_ascii_lowercase().find("\r\ncookie: ").unwrap() + 10;
     (at..at + expected_cookie.len(), session.to_owned())
 }
@@ -70,6 +75,18 @@ async fn browser_peer() {
             (CHUNI_PATHS[i], cookie, 512, f)
         }
         _ => panic!("unknown fixture game"),
+    };
+    let omit_agent = std::env::var("TLSN_FIXTURE_OMIT_AGENT").as_deref() == Ok("1");
+    let request_len = if omit_agent {
+        assert!(tight);
+        let (head, end) = f
+            .sent
+            .split_once("\r\nUser-Agent: Mozilla/5.0 (Android; Mobile)")
+            .unwrap();
+        assert_eq!(end, "\r\n\r\n");
+        head.len() + end.len()
+    } else {
+        f.sent.len()
     };
     let peer = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -108,7 +125,7 @@ async fn browser_peer() {
             assert!(matches!(config.network(), NetworkSetting::CompactV3));
             assert!(!supported_managed_mpc(config));
             if tight {
-                let budget = (f.sent.len() + 32).next_multiple_of(16);
+                let budget = (request_len + 32).next_multiple_of(16);
                 (budget, Some(3), Some(1), 0)
             } else {
                 (compact_budget, Some(4), Some(3), 0)
@@ -134,9 +151,9 @@ async fn browser_peer() {
         let (socket, _) = origin.accept().await.unwrap();
         socket.set_nodelay(true).unwrap();
         let mut stream = acceptor().accept(socket).await.unwrap();
-        let mut request = vec![0; f.sent.len()];
+        let mut request = vec![0; request_len];
         stream.read_exact(&mut request).await.unwrap();
-        let (gap, id) = check_request(&request, path, &cookie, false);
+        let (gap, id) = check_request(&request, path, &cookie, false, omit_agent);
         assert_eq!(&request[gap], cookie.as_bytes());
         for part in f.received.as_bytes().chunks(1000) {
             stream.write_all(part).await.unwrap();
@@ -148,7 +165,7 @@ async fn browser_peer() {
     let ServerName::Dns(name) = out.server_name.unwrap();
     assert_eq!(name.as_str(), DOMAIN);
     let tx = out.transcript.unwrap();
-    let (gap, session) = check_request(tx.sent_unsafe(), path, &cookie, true);
+    let (gap, session) = check_request(tx.sent_unsafe(), path, &cookie, true, omit_agent);
     assert_eq!(session, id);
     assert!(tx.sent_unauthed().iter().eq(std::iter::once(gap.clone())));
     let [TranscriptCommitment::Hash(h)] = out.transcript_commitments.as_slice() else {

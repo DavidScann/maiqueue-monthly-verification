@@ -791,12 +791,14 @@ async fn compare_profiles(game: &str, profiles: &[Profile]) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "compares preprocessing without application traffic"]
 async fn setup_only() {
-    let before = measure_setup(NetworkSetting::CompactV2).await;
-    let after = measure_setup(NetworkSetting::CompactV3).await;
+    let before = measure_setup(NetworkSetting::CompactV2, 2).await;
+    let after = measure_setup(NetworkSetting::CompactV3, 2).await;
+    let tight = measure_setup(NetworkSetting::CompactV3, 1).await;
+    assert!(tight < after);
     assert!(after < before);
 }
 
-async fn measure_setup(network: NetworkSetting) -> usize {
+async fn measure_setup(network: NetworkSetting, online_records: usize) -> usize {
     let (client, server) = tokio::io::duplex(2 << 23);
     let count = Arc::new(AtomicUsize::new(0));
     let bytes = count.clone();
@@ -824,7 +826,7 @@ async fn measure_setup(network: NetworkSetting) -> usize {
         .max_recv_data(LIMIT)
         .max_recv_data_online(0)
         .max_sent_records(3)
-        .max_recv_records_online(2)
+        .max_recv_records_online(online_records)
         .build()
         .unwrap();
     assert!(!supported_managed_mpc(&cfg));
@@ -841,7 +843,9 @@ async fn measure_setup(network: NetworkSetting) -> usize {
     .expect("setup probe stalled");
     let _p = p.unwrap();
     let setup = count.load(Ordering::Relaxed);
-    println!("SetupOnly network={network:?} allowance=1 setup={setup}");
+    println!(
+        "SetupOnly network={network:?} allowance=1 setup={setup} online_records={online_records}"
+    );
     ph.close();
     vh.close();
     pd.abort();
