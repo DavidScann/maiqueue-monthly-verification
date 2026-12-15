@@ -55,6 +55,29 @@ const FIELDS: [&str; 3] = [
     ),
 ];
 
+const CHUNI_PATHS: [&str; 3] = [
+    "/mobile/index.php/friend/search/",
+    "/mobile/home/",
+    "/mobile/record/playlogDetail/",
+];
+const CHUNI_FIELDS: [&str; 3] = [
+    "Your Friend Code： 1234567890123",
+    concat!(
+        r#"<div class="player_rating_num_block">"#,
+        r#"<img src="https://chunithm-net-eng.com/mobile/images/rating/rating_silver_01.png">"#,
+        r#"<img src="https://chunithm-net-eng.com/mobile/images/rating/rating_silver_05.png">"#,
+        r#"<div class="player_rating_comma"><img src="https://chunithm-net-eng.com/mobile/images/rating/rating_silver_comma.png"></div>"#,
+        r#"<img src="https://chunithm-net-eng.com/mobile/images/rating/rating_silver_09.png">"#,
+        r#"<img src="https://chunithm-net-eng.com/mobile/images/rating/rating_silver_08.png"></div>"#
+    ),
+    concat!(
+        r#"<div class="play_musicdata_title">Synthetic song</div>"#,
+        r#"<img src="https://chunithm-net-eng.com/mobile/images/musiclevel_master.png">"#,
+        r#"<div class="play_musicdata_score_text">1,007,235</div>"#,
+        r#"<div class="box01 w420"><div class="box_inner01">2022/01/21 23:09</div></div>"#
+    ),
+];
+
 #[derive(Clone, Copy, PartialEq)]
 enum RequestShape {
     Padded,
@@ -75,6 +98,12 @@ struct Fixture {
 impl Fixture {
     fn new(roles: Range<usize>, shape: RequestShape) -> Self {
         Self::for_game(roles, shape, &PATHS, &FIELDS, COOKIE, "9876")
+    }
+    fn chunithm(roles: Range<usize>, shape: RequestShape) -> (Self, String) {
+        // Keep the full synthetic friend list in every request, as in the browser.
+        let cookie = format!("friendCodeList={}; {COOKIE}", "x".repeat(181));
+        let fixture = Self::for_game(roles, shape, &CHUNI_PATHS, &CHUNI_FIELDS, &cookie, "235");
+        (fixture, cookie)
     }
     fn for_game(
         roles: Range<usize>,
@@ -165,7 +194,7 @@ fn public_ranges(len: usize, hidden: &[Range<usize>]) -> Vec<Range<usize>> {
 
 // The fixture is a byte-exact oracle, never a parser of arbitrary HTTP traffic.
 // Verify every visible byte and the precise gaps before using known boundaries.
-fn check_pages(f: &Fixture, tx: &PartialTranscript, roles: Range<usize>) {
+fn check_pages(f: &Fixture, tx: &PartialTranscript, roles: Range<usize>, game: &str) {
     assert_eq!(tx.len_sent(), f.sent.len());
     assert_eq!(tx.len_received(), f.received.len());
     assert_eq!(tx.sent_unauthed().iter().collect::<Vec<_>>(), f.cookies);
@@ -179,7 +208,7 @@ fn check_pages(f: &Fixture, tx: &PartialTranscript, roles: Range<usize>) {
             &f.received.as_bytes()[range]
         )
     }
-    check_fields(f, tx, roles, "maimai");
+    check_fields(f, tx, roles, game);
 }
 
 fn check_fields(f: &Fixture, tx: &PartialTranscript, roles: Range<usize>, game: &str) {
@@ -329,12 +358,27 @@ enum Profile {
     SharedExact,
     OriginBudget,
     OriginExact,
+    OriginTight,
+    OriginTightExact,
 }
 
 async fn measure(roles: Range<usize>, profile: Profile, blinder: [u8; 16]) -> Transfer {
+    measure_version(roles, profile, blinder, false, "maimai").await
+}
+
+async fn measure_version(
+    roles: Range<usize>,
+    profile: Profile,
+    blinder: [u8; 16],
+    v3: bool,
+    game: &str,
+) -> Transfer {
     use std::future::IntoFuture;
     let shape = match profile {
-        Profile::OriginBudget | Profile::OriginExact => {
+        Profile::OriginBudget
+        | Profile::OriginExact
+        | Profile::OriginTight
+        | Profile::OriginTightExact => {
             assert_eq!(roles, 0..3);
             RequestShape::OriginForm
         }
@@ -345,10 +389,24 @@ async fn measure(roles: Range<usize>, profile: Profile, blinder: [u8; 16]) -> Tr
         | Profile::SharedExact => RequestShape::Mobile,
         _ => RequestShape::Padded,
     };
-    let f = Fixture::new(roles.clone(), shape);
+    let (f, cookie) = match game {
+        "maimai" => (Fixture::new(roles.clone(), shape), COOKIE.to_owned()),
+        "chunithm" => {
+            assert!(shape == RequestShape::OriginForm);
+            let (f, cookie) = Fixture::chunithm(roles.clone(), shape);
+            assert_eq!(f.sent.len(), 1185);
+            (f, cookie)
+        }
+        _ => panic!("unknown fixture game"),
+    };
     // Exact discloses request length and leaves zero slack. Test only.
     let allowance = match profile {
-        Profile::Exact | Profile::SharedExact | Profile::OriginExact => f.sent.len(),
+        Profile::Exact
+        | Profile::SharedExact
+        | Profile::OriginExact
+        | Profile::OriginTightExact => f.sent.len(),
+        // Reserve two extra AES blocks once for the single combined write.
+        Profile::OriginTight => (f.sent.len() + 32).next_multiple_of(16),
         // The three pipelined GETs use one write. Apply the same 64-byte
         // margin once, then round the combined length to a 64-byte bucket.
         Profile::SharedBudget | Profile::OriginBudget => (f.sent.len() + 64).next_multiple_of(64),
@@ -359,7 +417,12 @@ async fn measure(roles: Range<usize>, profile: Profile, blinder: [u8; 16]) -> Tr
     let cfg = MpcTlsConfig::builder()
         .max_sent_data(allowance)
         .max_recv_data(LIMIT);
-    let cfg = if matches!(profile, Profile::Bounded | Profile::BoundedShort) {
+    let cfg = if v3 {
+        assert!(
+            matches!(profile, Profile::V2 | Profile::V2Short) || shape == RequestShape::OriginForm
+        );
+        cfg.network(NetworkSetting::CompactV3)
+    } else if matches!(profile, Profile::Bounded | Profile::BoundedShort) {
         cfg.network(NetworkSetting::BoundedGhash)
     } else if matches!(
         profile,
@@ -391,6 +454,14 @@ async fn measure(roles: Range<usize>, profile: Profile, blinder: [u8; 16]) -> Tr
             .max_recv_data_online(0)
             .max_sent_records(3)
             .max_recv_records_online(2),
+        // Finished, one application write and close_notify. Only the server's
+        // Finished needs an online tag before the deferred application data.
+        Profile::OriginTight | Profile::OriginTightExact => {
+            assert!(v3);
+            cfg.max_recv_data_online(0)
+                .max_sent_records(3)
+                .max_recv_records_online(1)
+        }
     }
     .build()
     .unwrap();
@@ -482,11 +553,28 @@ async fn measure(roles: Range<usize>, profile: Profile, blinder: [u8; 16]) -> Tr
         };
         assert_eq!(v.config().max_sent_data(), allowance);
         assert_eq!(v.config().max_recv_data(), LIMIT);
+        if shape == RequestShape::OriginForm {
+            let config = v.config();
+            assert!(matches!(
+                (v3, config.network()),
+                (false, NetworkSetting::CompactV2) | (true, NetworkSetting::CompactV3)
+            ));
+            let (sent, received) = match profile {
+                Profile::OriginBudget => (4, 3),
+                Profile::OriginExact => (3, 2),
+                Profile::OriginTight | Profile::OriginTightExact => (3, 1),
+                _ => unreachable!(),
+            };
+            assert_eq!(config.max_sent_records(), Some(sent));
+            assert_eq!(config.max_recv_records_online(), Some(received));
+            assert_eq!(config.max_recv_data_online(), 0);
+            assert!(config.defer_decryption_from_start());
+        }
         // The experimental three-GET profile must stay out of managed admission.
         // The GHASH-only comparator is a laboratory control.
         assert_eq!(
             supported_managed_mpc(v.config()),
-            single && !matches!(profile, Profile::Bounded | Profile::BoundedShort)
+            single && !v3 && !matches!(profile, Profile::Bounded | Profile::BoundedShort)
         );
         let v = v.accept().await.unwrap().run().await.unwrap();
         let (out, v) = v.verify().await.unwrap().accept().await.unwrap();
@@ -507,13 +595,13 @@ async fn measure(roles: Range<usize>, profile: Profile, blinder: [u8; 16]) -> Tr
     let ServerName::Dns(name) = out.server_name.unwrap();
     assert_eq!(name.as_str(), DOMAIN);
     let digest = Sha256::new()
-        .chain_update(COOKIE)
+        .chain_update(cookie.as_bytes())
         .chain_update(blinder)
         .finalize();
     let tx = out.transcript.unwrap();
     let mut commitments = out.transcript_commitments;
     assert!(matches_bindings(&f.cookies, &commitments, &digest));
-    check_pages(&f, &tx, roles.clone());
+    check_pages(&f, &tx, roles.clone(), game);
     if roles.len() > 1 {
         // Model one cookie from a different account without sending it.
         let TranscriptCommitment::Hash(h) = &mut commitments[1] else {
@@ -523,15 +611,15 @@ async fn measure(roles: Range<usize>, profile: Profile, blinder: [u8; 16]) -> Tr
             tlsn::hash::HashProvider::default()
                 .get(&HashAlgId::SHA256)
                 .unwrap(),
-            b"userId=synthetic-fixture-000002",
+            cookie.replace("000001", "000002").as_bytes(),
             &Blinder::from_bytes(blinder),
         );
         assert!(!matches_bindings(&f.cookies, &commitments, &digest));
         assert!(!matches_bindings(&f.cookies, &commitments[..2], &digest));
     }
     println!(
-        "{profile:?} roles={roles:?} request={} allowance={allowance} response={} setup={setup} total={total} download={download}",
-        f.sent.len(), f.received.len()
+        "{}{profile:?} v3={v3} roles={roles:?} request={} allowance={allowance} response={} setup={setup} total={total} download={download}",
+        game_prefix(game), f.sent.len(), f.received.len()
     );
     Transfer {
         setup,
@@ -618,11 +706,99 @@ async fn compare_setup_and_full_upload() {
     .unwrap();
 }
 
+// Preserve the existing maimai log format for benchmark consumers.
+fn game_prefix(game: &str) -> &'static str {
+    match game {
+        "maimai" => "",
+        "chunithm" => "chunithm ",
+        _ => panic!("unknown fixture game"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "runs paired local MPC proofs for the experimental setup profile"]
+async fn compare_compact_v3() {
+    use Profile::*;
+    compare_profiles("maimai", &[V2Short, V2, OriginBudget, OriginExact]).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "runs paired combined CHUNITHM proofs against a local TLS fixture"]
+async fn compare_combined_chunithm() {
+    compare_profiles("chunithm", &[Profile::OriginBudget, Profile::OriginExact]).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "compares combined CompactV3 record and request limits on both local fixtures"]
+async fn compare_combined_tight() {
+    use Profile::*;
+    tokio::time::timeout(Duration::from_secs(240), async {
+        for game in ["maimai", "chunithm"] {
+            for (baseline, tight) in [(OriginBudget, OriginTight), (OriginExact, OriginTightExact)]
+            {
+                let run = |profile| {
+                    measure_version(0..3, profile, *uuid::Uuid::new_v4().as_bytes(), true, game)
+                };
+                let before = run(baseline).await;
+                let after = run(tight).await;
+                assert!(after.setup < before.setup && after.total < before.total);
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
+
+// Compare identical HTTP and disclosure plans with fresh, independent sessions.
+async fn compare_profiles(game: &str, profiles: &[Profile]) {
+    use Profile::*;
+    tokio::time::timeout(Duration::from_secs(240), async {
+        for &profile in profiles {
+            let mut totals = [Transfer::default(), Transfer::default()];
+            for (index, sum) in totals.iter_mut().enumerate() {
+                let blinder = *uuid::Uuid::new_v4().as_bytes();
+                let requests = if matches!(profile, V2Short | V2) {
+                    vec![0..1, 1..2, 2..3]
+                } else {
+                    vec![0..3]
+                };
+                for roles in requests {
+                    let t = measure_version(roles, profile, blinder, index == 1, game).await;
+                    sum.setup += t.setup;
+                    sum.total += t.total;
+                    sum.download += t.download;
+                }
+                println!(
+                    "{}paired {profile:?} v3={} setup={} total={} download={}",
+                    game_prefix(game),
+                    index == 1,
+                    sum.setup,
+                    sum.total,
+                    sum.download
+                );
+            }
+            let [before, after] = totals;
+            assert!(after.setup < before.setup && after.total < before.total);
+            assert!(after.total + after.download < before.total + before.download);
+        }
+    })
+    .await
+    .unwrap();
+}
+
 // Probe just the fixed preprocessing cost. Neither party contacts a TLS
 // server or generates a proof. These settings cannot encode a game request.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "measures CompactV2 preprocessing without application traffic"]
+#[ignore = "compares preprocessing without application traffic"]
 async fn setup_only() {
+    let before = measure_setup(NetworkSetting::CompactV2, 2).await;
+    let after = measure_setup(NetworkSetting::CompactV3, 2).await;
+    let tight = measure_setup(NetworkSetting::CompactV3, 1).await;
+    assert!(tight < after);
+    assert!(after < before);
+}
+
+async fn measure_setup(network: NetworkSetting, online_records: usize) -> usize {
     let (client, server) = tokio::io::duplex(2 << 23);
     let count = Arc::new(AtomicUsize::new(0));
     let bytes = count.clone();
@@ -645,12 +821,12 @@ async fn setup_only() {
     let pd = tokio::spawn(tokio::task::unconstrained(pd));
     let vd = tokio::spawn(tokio::task::unconstrained(vd));
     let cfg = MpcTlsConfig::builder()
-        .network(NetworkSetting::CompactV2)
+        .network(network)
         .max_sent_data(1)
         .max_recv_data(LIMIT)
         .max_recv_data_online(0)
         .max_sent_records(3)
-        .max_recv_records_online(2)
+        .max_recv_records_online(online_records)
         .build()
         .unwrap();
     assert!(!supported_managed_mpc(&cfg));
@@ -666,12 +842,13 @@ async fn setup_only() {
     .await
     .expect("setup probe stalled");
     let _p = p.unwrap();
+    let setup = count.load(Ordering::Relaxed);
     println!(
-        "SetupOnly allowance=1 setup={}",
-        count.load(Ordering::Relaxed)
+        "SetupOnly network={network:?} allowance=1 setup={setup} online_records={online_records}"
     );
     ph.close();
     vh.close();
     pd.abort();
     vd.abort();
+    setup
 }

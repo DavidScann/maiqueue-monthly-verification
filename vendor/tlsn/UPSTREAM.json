@@ -21,7 +21,7 @@
     {
       "path": "crates/compact-circuits/build.rs",
       "upstreamSha256": null,
-      "sha256": "3135867b09b4f679b451677701ee9a7104781ed5467819ea3bba4f22ad6be144"
+      "sha256": "00ac0232a3fe9d03f223d0cf94cb86d87651a4cb791f9b88bd814b8df91b52a7"
     },
     {
       "path": "crates/compact-circuits/src/circuits.rs",
@@ -36,37 +36,72 @@
     {
       "path": "crates/compact-circuits/src/unpack.rs",
       "upstreamSha256": null,
-      "sha256": "b1869eb8260b5115745e0fe3eede783d3b2a6e90d27e30572448bca55c22f77e"
+      "sha256": "adc1915bda948c6dca347c3f82a3a353b482f920df09fa5408e1ae0aba6bdbe8"
+    },
+    {
+      "path": "crates/components/cipher/Cargo.toml",
+      "upstreamSha256": "ae0219ce2a1b9bead0edcc272ed73d44192184f5879ada5c7187f4ef82d1fcce",
+      "sha256": "0ae5c810f9a76449f5dbeec54a4826efef4a585c49583410656a724672c6554c"
+    },
+    {
+      "path": "crates/components/cipher/src/aes/mod.rs",
+      "upstreamSha256": "2d10997e6516c8d3a4ba25ed1b98f8d03ae5d51584e450b847f88a1bb0e0704a",
+      "sha256": "3ee69ffbb79df49b68be9227d439d53d12d9dbc56ba811ef238bfc94987c7f6e"
+    },
+    {
+      "path": "crates/components/cipher/src/aes/shared.rs",
+      "upstreamSha256": null,
+      "sha256": "39772a1616272bc4eabefc570fdad8879ccc95660e6031549d2dfaf68e283710"
     },
     {
       "path": "crates/components/hmac-sha256/Cargo.toml",
       "upstreamSha256": "5d00a0c1118c54f696d9cf7167fcac7fabe9ec05347743a06c76fd8bf1830380",
-      "sha256": "e9ff0f4ed742b777dd81deb0589e898ae8384a4a3df3e8ac32d6738d7d23187f"
+      "sha256": "834864832e3f1a529f803771ffcd0561255088a777ba0d127e0f5ecb9bcfd9ee"
     },
     {
       "path": "crates/components/hmac-sha256/src/config.rs",
       "upstreamSha256": "7084e208b95ad9b7a81e69d6e7035de4cc3e1867d26c3b236c3d32e37a2cd35a",
-      "sha256": "b882471b1541f1f02ef57aab59d1fe023bdd998e9cf5e1c1eaa972a95e6af84d"
+      "sha256": "cf6b07c876a68a7d3ceae644779c4d5a6ad7871c28de76b917b01ca4f863f7a0"
     },
     {
       "path": "crates/components/hmac-sha256/src/lib.rs",
       "upstreamSha256": "9045b225fd5ca69c6c8ae9830301c40e8ee9c7826d85687228c88bf611faa776",
-      "sha256": "2334f567293d6eb2ff640296353c725b3485e8a6f4badd6d04ce50fde9aee87f"
+      "sha256": "90acb7f62ffccc2aa11ae95cce99b126854feb017aa66021dde20e265d182d6c"
+    },
+    {
+      "path": "crates/components/hmac-sha256/src/prf.rs",
+      "upstreamSha256": "ff2a35293bc9efb10a20a1e88281c224fc6f9e5db56ab8e0fc97de23784cba09",
+      "sha256": "7bdc3ff67c816836d7421cbd9f569122c19fad0d83cf54b6a98b895d7d1ec274"
     },
     {
       "path": "crates/components/hmac-sha256/src/prf/function.rs",
       "upstreamSha256": "bf2d8f7f00b4788cf7672a905bb78b2a4238d12f26087742c40b525ecec982aa",
-      "sha256": "5232fe34820d838d6c3493e180b77bd796e4c391fe2a79ab212c7f76603a236b"
+      "sha256": "662574a78a65d6b1b86dc7c55cf441e6d24c2f11ee1626230dbae1e23f6f69c4"
     },
     {
       "path": "crates/components/hmac-sha256/src/prf/function/reduced.rs",
       "upstreamSha256": "24e6c6eff0d509f57c5d44c37d29026c3cc78dbd6d19d18d71d2e463a940cedc",
-      "sha256": "a062ce1a3b6beeff75f15e4277639e8c14cd48e095e9b3159021e9d514e4a0c3"
+      "sha256": "40e6706ad56d5fc96c36efe854050673f63b9c97906ecfcb6872e838dcaf1d67"
+    },
+    {
+      "path": "crates/components/hmac-sha256/src/prf/function/reduced/folded.rs",
+      "upstreamSha256": null,
+      "sha256": "a63c3f641d2772d3e5d84f6bd8e9e226d6bb02d12a02560a1a7d02f2de38c6b0"
     },
     {
       "path": "crates/components/hmac-sha256/src/prf/function/reduced/schedule.rs",
       "upstreamSha256": null,
-      "sha256": "6d47fac750930812c346ac38463fce92a5c63d1ca9f371f75373b3bb19d26755"
+      "sha256": "492665c79d7b5b688d92fcfa12fad50f6c8648f5a3571fe7dd4abae4c86557f3"
+    },
+    {
+      "path": "crates/components/hmac-sha256/src/prf/key_pad.rs",
+      "upstreamSha256": null,
+      "sha256": "d75e36f56371eeb89db4825df4bbbf1f8a5a01ead36ac7c4720b2a82bb9529c3"
+    },
+    {
+      "path": "crates/core/Cargo.toml",
+      "upstreamSha256": "b8530af8ccfd949215ebbbafd8dab5e2e5eb4fb9b5caa0832e788c46e0f135f9",
+      "sha256": "65fd554b3d06fbc8b6aea56f73ff0841a9a07e23c0969a866a10cb5d8ea8f31f"
     },
     {
       "path": "crates/core/src/config/prove.rs",
@@ -76,7 +111,7 @@
     {
       "path": "crates/core/src/config/tls_commit/mpc.rs",
       "upstreamSha256": "686fc89f324725ad32f0cc895d1004645fc60d618940ba3463b0b633c9b67a6a",
-      "sha256": "a07da5ba3d1c3b8f830f3be05bfdf2a3cd4337485748ebf0a666ad7ca5edf5e5"
+      "sha256": "6b429b6e8b35db21b8204df3aa20eed83ff9c3063ffae46a50b8d8f6cc1f71c8"
     },
     {
       "path": "crates/core/src/hash.rs",
@@ -84,9 +119,14 @@
       "sha256": "bda83c2b8c74ada6fb7021c2f2930feb8550ea421b3ec9d2a26876e27ab477d1"
     },
     {
+      "path": "crates/mpc-tls/Cargo.toml",
+      "upstreamSha256": "90e9b964a3762f8440ea435cd83e241e8c1b177693819528ed556e38ce069b4d",
+      "sha256": "7cd87af779fbc2fb006220f9280614bda47e4adbc1efa48f31ae65ebb29efa57"
+    },
+    {
       "path": "crates/mpc-tls/src/config.rs",
       "upstreamSha256": "554254b460dd780a9901b45d531d3d59deeb3009bbe2c2a747795396aad24eb4",
-      "sha256": "5463335ae247de62e06c9bd567b1dd701cfe0813f5ff733fd4b76228e716ba03"
+      "sha256": "ba780c361050d83230f684215b5596fccd2d8ec0adec3371614437cb47380b7c"
     },
     {
       "path": "crates/mpc-tls/src/error.rs",
@@ -96,7 +136,7 @@
     {
       "path": "crates/mpc-tls/src/follower.rs",
       "upstreamSha256": "c5dca9e85668fcf7e42ec1467fc335b56c4cbc021eec1d9959f18efc03b31411",
-      "sha256": "73a966353f6f87f36974dadfbb6999257578bcc7851b9e0d3c796784d7537953"
+      "sha256": "12897d4a5dbdfea81da9fe2096a4303aa435285a8103b99495c8c02cedacdcaa"
     },
     {
       "path": "crates/mpc-tls/src/leader.rs",
@@ -106,12 +146,12 @@
     {
       "path": "crates/mpc-tls/src/record_layer.rs",
       "upstreamSha256": "6a0a339e83f5dd84021980d5720fa1f4c61df1bd0e43f475393ba528a556aa2c",
-      "sha256": "34a695d323b42d33f8f51f8049bf31295646910dae7cce4d78d7efb1bf3d0ba3"
+      "sha256": "ee0709701304061f6a28d3e610e3e94c1a1319dabbd13d9af0ed5602b0346487"
     },
     {
       "path": "crates/mpc-tls/src/record_layer/aead/aes_gcm.rs",
       "upstreamSha256": "e399b4028af6c12f4b5fd2432d4a085c72c1fa03fd2d2efa12adb806e2c61084",
-      "sha256": "f5162aa52e165c77690a80f12a21cb572aa9457573c12831bf16c97d29de0fce"
+      "sha256": "9a2dec9cac2af4d670ef458c4634c9b54628d3cb5636714f95d2524e93ae2a46"
     },
     {
       "path": "crates/mpc-tls/src/record_layer/aead/ghash.rs",
@@ -121,12 +161,12 @@
     {
       "path": "crates/sdk-core/Cargo.toml",
       "upstreamSha256": "bb32c40391c74a52497f911ef46d9bc8e7abe4383684a0964ba4916db055fe7a",
-      "sha256": "0c4d97a9e12e7a3f1bc9513b4a53d5cd6bb2a5808bc802d8712ffc181c2b1ddf"
+      "sha256": "30d259955a5c99460beadadb089b1dfc0e22d90f7b8bccd7c5a149fd014c7539"
     },
     {
       "path": "crates/sdk-core/src/config.rs",
       "upstreamSha256": "1da8530feac7ed3e1701f265db212f51141586d768ee0bb2206b9d24d0ab830f",
-      "sha256": "dc345cc8a2634604e0c2683451ad1182e79aed127f535da2b3d7a488ff171f43"
+      "sha256": "00e0a57e28d60b4d90a1bf07f1de2e615aba48ad5a7e3569bdb94f872595a431"
     },
     {
       "path": "crates/sdk-core/src/prover.rs",
@@ -134,9 +174,24 @@
       "sha256": "2e7e8e9c820c56b33df2bcdfc6388b301df3b99af56b521c2db5950a2c946c78"
     },
     {
+      "path": "crates/tlsn/Cargo.toml",
+      "upstreamSha256": "779e48ca72a9cad11222bb8b4f723bda720739873ec14c26d6dd49e98e0fdaa3",
+      "sha256": "8f4b05b92329998e25207a4c381eb67ce877f88386d35f775d500fdbbe60ab09"
+    },
+    {
       "path": "crates/tlsn/src/deps.rs",
       "upstreamSha256": "2f26c23acb4439e5e3c0b3c66122e790aac5fc544d34b880f710a98c52723ab3",
-      "sha256": "2c726e1434da497b766ce5e40362597c40fe1a1d7121ee9fbcbf9811e01ca06a"
+      "sha256": "c1409d36a1fd342d582a9a38a2430896c414f805bdfc89c67317c0d7fe1b4b53"
+    },
+    {
+      "path": "crates/tlsn/src/deps/prover.rs",
+      "upstreamSha256": "4b783ccab276641eb9f8b20a9658e680f0cb4bc8ccd68a1da2c95092a71171ea",
+      "sha256": "7fa9224e6c87c507119b9f5eb93006b9a420d0a4e0c030e1eb02ad9889c452fe"
+    },
+    {
+      "path": "crates/tlsn/src/deps/verifier.rs",
+      "upstreamSha256": "b535ab21ba253ef7b117c0a06a1956f579cdd72163e0695102ac22aaf0d99574",
+      "sha256": "295271b0449c26b67144bb3d81647d6b8531a7b85697aa29da674283c5ca1e12"
     },
     {
       "path": "crates/tlsn/src/prover/prove.rs",
@@ -156,7 +211,7 @@
     {
       "path": "crates/wasm/Cargo.toml",
       "upstreamSha256": "86c4f69614c0dd0d1242d2584a54ebb6a193f5a9e5bc63def8a4988588df85db",
-      "sha256": "683e2087fda08b1fe7b9da9dbeee06172cbced09885bdab5fae8055131df00dd"
+      "sha256": "54d4af3127067669a650f44915f6ddd7f76586e2091ff13d44b05749ab6456ea"
     },
     {
       "path": "crates/wasm/src/io.rs",
@@ -176,12 +231,12 @@
     {
       "path": "crates/wasm/src/prover/mod.rs",
       "upstreamSha256": "50b11cbb08d1ef1bf7c94ffcb74796fd57d6ec9a9160064719fee485cdfd7826",
-      "sha256": "bde29205b5a2cb7372250cd774405d43efdd261df0700802d8b199212e0ef991"
+      "sha256": "8cfa9e9991cebdb2b0225e3b2316471cb3be4843e54d35e9f5ac7e0c4380ebbb"
     },
     {
       "path": "crates/wasm/src/types.rs",
       "upstreamSha256": "cc365743d69551aec4bb5870d84da9a914ef5e37057a7d3cf02370b588076335",
-      "sha256": "b5adcf2be3f915abde9d453c0e905612c2c3bd077766c12a9ba8af854867dd40"
+      "sha256": "a69e057ae68fc70e9f2ff4d533279893c013172cdf4c784a5307d90a8a343321"
     }
   ]
 }

@@ -60,8 +60,9 @@ try {
   const prover = new pkg.Prover(config);
   prover.free();
   assert.equal(pkg.supports_compact_mpc_v2(), true);
-  new pkg.Prover({ ...config, max_sent_data: 384, network: 'CompactV2', max_recv_data_online: 0,
-    max_sent_records: 4, max_recv_records_online: 3, defer_decryption_from_start: true }).free();
+  const compact = network => new pkg.Prover({ ...config, max_sent_data: 384, network, max_recv_data_online: 0,
+    max_sent_records: 4, max_recv_records_online: 3, defer_decryption_from_start: true });
+  compact('CompactV2').free();
   assert.throws(() => new pkg.Prover({ ...config, mode: 'Proxy' }), /require MPC/);
   // Exercise the built URI parser without connecting to any external hosts.
   const empty = { read: async () => null, write() {}, close: async () => {} };
@@ -71,6 +72,9 @@ try {
   for (const url of ['http://maimaidx-eng.com/', 'https://maimaidx-eng.com:444/',
     'https://user@maimaidx-eng.com/', 'https://maimaidx-eng.com.example.org/', '//maimaidx-eng.com/'])
     await assert.rejects(request(url), /not permitted|private origin/);
+  // Verify the actual optimized binary, including when reusing wasm-pack output.
+  if (process.env.EXPERIMENTAL_MPC_V3 === '1') compact('CompactV3').free();
+  else assert.throws(() => compact('CompactV3'), /unknown variant.*CompactV3/);
   delete globalThis.self;
 
   // Cache complete HTTP responses so a retry never needs an uncompressed Range

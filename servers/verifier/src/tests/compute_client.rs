@@ -120,6 +120,7 @@ fn managed_mpc_allows_defaults_and_only_the_supported_record_pair() {
         assert!(supported_managed_mpc(&allowed.build().unwrap()));
     }
     for invalid in [
+        compact().network(NetworkSetting::CompactV3),
         compact().network(NetworkSetting::BoundedGhash),
         base().network(NetworkSetting::CompactV2),
         compact()
@@ -178,7 +179,16 @@ async fn managed_verifier_refuses_proxy_and_oversized_commitments_before_setup()
             .max_recv_records_online(3)
             .max_recv_data_online(0)
     };
-    let attempts: [(TlsCommitConfig, usize, &str); 8] = [
+    let attempts: [(TlsCommitConfig, usize, &str); 9] = [
+        (
+            compact()
+                .network(tlsn::config::tls_commit::mpc::NetworkSetting::CompactV3)
+                .build()
+                .unwrap()
+                .into(),
+            512,
+            "Unsupported challenge MPC parameters",
+        ),
         (
             ProxyTlsConfig::builder()
                 .server_name("localhost".try_into().unwrap())

@@ -12,6 +12,7 @@ workspace = true
 
 [features]
 default = ["rayon", "hash-blake3"]
+experimental-mpc-v3 = ["tlsn-core/experimental-mpc-v3", "tlsn-mpc-tls/experimental-mpc-v3"]
 mozilla-certs = ["tlsn-core/mozilla-certs"]
 rayon = ["mpz-zk/rayon", "mpz-garble/rayon"]
 web = ["dep:web-spawn"]

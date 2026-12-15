@@ -156,6 +156,8 @@ impl RecordLayer {
                 config.max_sent_records,
                 config.max_sent,
                 config.bounded_ghash,
+                #[cfg(feature = "experimental-mpc-v3")]
+                config.short_writes,
             )
             .map_err(MpcTlsError::record_layer)?;
 
@@ -165,6 +167,8 @@ impl RecordLayer {
                 config.max_recv_records_online,
                 config.max_recv_online,
                 config.bounded_ghash,
+                #[cfg(feature = "experimental-mpc-v3")]
+                false,
             )
             .map_err(MpcTlsError::record_layer)?;
 

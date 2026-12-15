@@ -25,23 +25,83 @@ use crate::{
 
 const START_CTR: u32 = 2;
 
-#[allow(clippy::type_complexity)]
+// Only client writes use record numbers as nonces. The remote endpoint can
+// send arbitrary explicit nonces, so reads always use the full AES circuit.
+enum Stream {
+    Full(Keystream<Nonce, Ctr, Block>),
+    #[cfg(feature = "experimental-mpc-v3")]
+    Short(Keystream<U8, U8, Block>),
+}
+
+enum J0 {
+    Full(CtrBlock<Nonce, Ctr, Block>),
+    #[cfg(feature = "experimental-mpc-v3")]
+    Short(CtrBlock<U8, U8, Block>),
+}
+
+type TagPad = (J0, OneTimePadShared<[u8; 16]>);
+
+#[cfg(feature = "experimental-mpc-v3")]
+fn short_record(nonce: [u8; 8], len: usize) -> Result<u8, AeadError> {
+    if len.div_ceil(16) > 256 - START_CTR as usize {
+        return Err(AeadError::cipher("counter exceeds short AES profile"));
+    }
+    u8::try_from(u64::from_be_bytes(nonce))
+        .map_err(|_| AeadError::cipher("record number exceeds short AES profile"))
+}
+
+impl Stream {
+    fn consume(
+        &mut self,
+        vm: &mut dyn Vm<Binary>,
+        nonce: [u8; 8],
+        len: usize,
+        input: Option<Vector<U8>>,
+    ) -> Result<Vector<U8>, AeadError> {
+        match self {
+            Self::Full(stream) => {
+                let blocks = stream.consume(len)?;
+                let mut ctr = START_CTR..;
+                if let Some(input) = input {
+                    let output = blocks.apply(vm, input)?;
+                    blocks.assign(vm, nonce, move || ctr.next().unwrap().to_be_bytes())?;
+                    Ok(output)
+                } else {
+                    blocks.assign(vm, nonce, move || ctr.next().unwrap().to_be_bytes())?;
+                    Ok(blocks.to_vector(vm, len)?)
+                }
+            }
+            #[cfg(feature = "experimental-mpc-v3")]
+            Self::Short(stream) => {
+                let record = short_record(nonce, len)?;
+                let blocks = stream.consume(len)?;
+                let mut ctr = START_CTR as u8..=u8::MAX;
+                blocks.assign(vm, record, move || ctr.next().expect("checked block count"))?;
+                Ok(match input {
+                    Some(input) => blocks.apply(vm, input)?,
+                    None => blocks.to_vector(vm, len)?,
+                })
+            }
+        }
+    }
+}
+
 enum State {
     Init {
         ghash: Box<dyn Ghash + Send + Sync>,
     },
     Setup {
         input: Vector<U8>,
-        keystream: Keystream<Nonce, Ctr, Block>,
-        j0s: Vec<(CtrBlock<Nonce, Ctr, Block>, OneTimePadShared<[u8; 16]>)>,
+        keystream: Stream,
+        j0s: Vec<TagPad>,
         ghash_key_share: OneTimePadShared<[u8; 16]>,
         ghash: Box<dyn Ghash + Send + Sync>,
         ghash_key: Array<U8, 16>,
     },
     Ready {
         input: Vector<U8>,
-        keystream: Keystream<Nonce, Ctr, Block>,
-        j0s: Vec<(CtrBlock<Nonce, Ctr, Block>, OneTimePadShared<[u8; 16]>)>,
+        keystream: Stream,
+        j0s: Vec<TagPad>,
         ghash: Arc<dyn Ghash + Send + Sync>,
         ghash_key: Array<U8, 16>,
     },
@@ -83,12 +143,14 @@ impl MpcAesGcm {
     /// * `records` - Number of records to allocate.
     /// * `len` - Length of the input text in bytes.
     /// * bounded_ghash - Restrict preprocessing to the negotiated online limit.
+    /// * short_writes - Use the small record-number circuit for client writes.
     pub(crate) fn alloc(
         &mut self,
         vm: &mut dyn Vm<Binary>,
         records: usize,
         len: usize,
         bounded_ghash: bool,
+        #[cfg(feature = "experimental-mpc-v3")] short_writes: bool,
     ) -> Result<(), AeadError> {
         let State::Init { mut ghash } = self.state.take() else {
             return Err(AeadError::state("must be in init state to allocate"));
@@ -103,13 +165,27 @@ impl MpcAesGcm {
         let ghash_key = self.aes.alloc_block(vm, zero_block)?;
         let ghash_key_share = OneTimePadShared::<[u8; 16]>::new(self.role, ghash_key, vm)?;
 
-        // Allocate J0 secret sharing for GHASH.
+        // Short writes share one key/IV prefix. Reserve a separate AES suffix
+        // and a fresh secret share for every tag, disjoint from the payload.
+        #[cfg(feature = "experimental-mpc-v3")]
+        let mut short_blocks = if short_writes {
+            self.aes
+                .alloc_short_ctr_blocks(vm, len.div_ceil(16) + records)?
+        } else {
+            Vec::new()
+        };
         let mut j0s = Vec::with_capacity(records);
         for _ in 0..records {
+            #[cfg(feature = "experimental-mpc-v3")]
+            if short_writes {
+                let j0 = short_blocks.pop().expect("one block reserved per record");
+                let share = OneTimePadShared::new(self.role, j0.output, vm)?;
+                j0s.push((J0::Short(j0), share));
+                continue;
+            }
             let j0 = self.aes.alloc_ctr_block(vm)?;
-            let j0_shared = OneTimePadShared::<[u8; 16]>::new(self.role, j0.output, vm)?;
-
-            j0s.push((j0, j0_shared));
+            let share = OneTimePadShared::new(self.role, j0.output, vm)?;
+            j0s.push((J0::Full(j0), share));
         }
 
         // Allocate encryption/decryption.
@@ -127,7 +203,15 @@ impl MpcAesGcm {
             }
         }
 
-        let keystream = self.aes.alloc_keystream(vm, len)?;
+        #[cfg(feature = "experimental-mpc-v3")]
+        let keystream = if short_writes {
+            Stream::Short(Keystream::new(&short_blocks))
+        } else {
+            Stream::Full(self.aes.alloc_keystream(vm, len)?)
+        };
+
+        #[cfg(not(feature = "experimental-mpc-v3"))]
+        let keystream = Stream::Full(self.aes.alloc_keystream(vm, len)?);
 
         self.state = State::Setup {
             input,
@@ -233,14 +317,7 @@ impl MpcAesGcm {
         }
 
         let mut input = input.split_off(input.len() - padded_len);
-        let keystream = keystream.consume(padded_len)?;
-        let mut output = keystream.apply(vm, input)?;
-
-        // Assign counter block inputs.
-        let mut ctr = START_CTR..;
-        keystream.assign(vm, explicit_nonce, move || {
-            ctr.next().expect("range is unbounded").to_be_bytes()
-        })?;
+        let mut output = keystream.consume(vm, explicit_nonce, padded_len, Some(input))?;
 
         // Assign zeroes to the padding.
         if padding_len > 0 {
@@ -297,15 +374,7 @@ impl MpcAesGcm {
             )));
         }
 
-        let keystream = keystream.consume(len)?;
-
-        // Assign counter block inputs.
-        let mut ctr = START_CTR..;
-        keystream.assign(vm, explicit_nonce, move || {
-            ctr.next().expect("range is unbounded").to_be_bytes()
-        })?;
-
-        Ok(keystream.to_vector(vm, len)?)
+        keystream.consume(vm, explicit_nonce, len, None)
     }
 
     /// Returns the VM reference to the GHASH key.
@@ -436,15 +505,22 @@ impl MpcAesGcm {
     }
 }
 
-fn assign_j0(
-    vm: &mut dyn Vm<Binary>,
-    j0: CtrBlock<Nonce, Ctr, Block>,
-    explicit_nonce: [u8; 8],
-) -> Result<(), AeadError> {
-    vm.assign(j0.explicit_nonce, explicit_nonce)?;
-    vm.commit(j0.explicit_nonce)?;
-    vm.assign(j0.counter, 1u32.to_be_bytes())?;
-    vm.commit(j0.counter)?;
+fn assign_j0(vm: &mut dyn Vm<Binary>, j0: J0, explicit_nonce: [u8; 8]) -> Result<(), AeadError> {
+    match j0 {
+        J0::Full(block) => {
+            vm.assign(block.explicit_nonce, explicit_nonce)?;
+            vm.commit(block.explicit_nonce)?;
+            vm.assign(block.counter, 1u32.to_be_bytes())?;
+            vm.commit(block.counter)?;
+        }
+        #[cfg(feature = "experimental-mpc-v3")]
+        J0::Short(block) => {
+            vm.assign(block.explicit_nonce, short_record(explicit_nonce, 0)?)?;
+            vm.commit(block.explicit_nonce)?;
+            vm.assign(block.counter, 1u8)?;
+            vm.commit(block.counter)?;
+        }
+    }
 
     Ok(())
 }
@@ -456,13 +532,39 @@ mod tests {
         Aes128Gcm,
         aead::{AeadInPlace, NewAead},
     };
-    use mpz_common::context::test_st_context;
+    use mpz_common::{Task, context::test_st_context};
     use mpz_core::Block;
     use mpz_ideal_vm::IdealVm;
     use mpz_memory_core::binary::U8;
     use mpz_share_conversion::ideal::ideal_share_convert;
     use rand::{SeedableRng, rngs::StdRng};
     use rstest::*;
+    use tls_core::{
+        cipher::make_tls12_aad,
+        msgs::enums::{ContentType, ProtocolVersion},
+    };
+
+    #[cfg(feature = "experimental-mpc-v3")]
+    #[test]
+    fn short_record_checks_both_limits_before_assignment() {
+        assert_eq!(short_record(255u64.to_be_bytes(), 254 * 16).unwrap(), 255);
+        assert!(short_record(256u64.to_be_bytes(), 1).is_err());
+        assert!(short_record(u64::MAX.to_be_bytes(), 1).is_err());
+        assert!(short_record([0; 8], 254 * 16 + 1).is_err());
+        assert!(short_record([0; 8], usize::MAX).is_err());
+    }
+
+    #[cfg(feature = "experimental-mpc-v3")]
+    #[test]
+    fn short_j0_rejects_overflow_before_committing_inputs() {
+        let ((mut vm, vars), _) = create_vm([42; 16], [7; 4]);
+        let mut aes = Aes128::default();
+        aes.set_key(vars.key);
+        aes.set_iv(vars.iv);
+        let block = aes.alloc_short_ctr_blocks(&mut vm, 1).unwrap()[0];
+        assert!(assign_j0(&mut vm, J0::Short(block), 256u64.to_be_bytes()).is_err());
+        assign_j0(&mut vm, J0::Short(block), 255u64.to_be_bytes()).unwrap();
+    }
 
     static SHORT_MSG: &[u8] = b"hello world";
     static LONG_MSG: &[u8] = b"this message exceeds one block in length";
@@ -480,23 +582,54 @@ mod tests {
     #[case::long_multiple(LONG_MSG, 3)]
     #[tokio::test]
     async fn test_aes_gcm_encrypt(#[case] msg: &[u8], #[case] count: usize) {
+        check_encrypt(msg, count, false).await;
+        #[cfg(feature = "experimental-mpc-v3")]
+        check_encrypt(msg, count, true).await;
+    }
+
+    async fn check_encrypt(msg: &[u8], count: usize, short: bool) {
         let (mut ctx_0, mut ctx_1) = test_st_context(8);
 
         let key = [42u8; 16];
-        let iv = [0u8; 4];
+        let iv = [1, 2, 3, 4];
 
         let ((mut vm_0, vars_0), (mut vm_1, vars_1)) = create_vm(key, iv);
         let (mut leader, mut follower) = create_pair(vars_0, vars_1);
 
-        leader.alloc(&mut vm_0, count, 256, true).unwrap();
-        follower.alloc(&mut vm_1, count, 256, true).unwrap();
+        leader
+            .alloc(
+                &mut vm_0,
+                count,
+                256,
+                true,
+                #[cfg(feature = "experimental-mpc-v3")]
+                short,
+            )
+            .unwrap();
+        follower
+            .alloc(
+                &mut vm_1,
+                count,
+                256,
+                true,
+                #[cfg(feature = "experimental-mpc-v3")]
+                short,
+            )
+            .unwrap();
 
         run_vms(&mut vm_0, &mut ctx_0, &mut vm_1, &mut ctx_1).await;
 
         tokio::try_join!(leader.setup(&mut ctx_0), follower.setup(&mut ctx_1)).unwrap();
 
+        // Exercise the largest permitted nonce on the last of several records.
+        let max_nonce = if short { 255 } else { u64::MAX };
         for i in 0u64..count as u64 {
-            let explicit_nonce = i.to_be_bytes().to_vec();
+            let seq = if i > 0 && i + 1 == count as u64 {
+                max_nonce
+            } else {
+                i
+            };
+            let explicit_nonce = seq.to_be_bytes().to_vec();
             let (msg_0, ct_0) = leader
                 .apply_keystream(&mut vm_0, explicit_nonce.clone(), msg.len())
                 .unwrap();
@@ -517,9 +650,33 @@ mod tests {
             let ct_0 = ct_0.await.unwrap();
             let ct_1 = ct_1.await.unwrap();
 
-            let (expected, _) = expected(&key, &iv, &explicit_nonce, msg, &[]);
-            assert_eq!(ct_0, expected);
-            assert_eq!(ct_1, expected);
+            let aad = make_tls12_aad(
+                seq,
+                ContentType::ApplicationData,
+                ProtocolVersion::TLSv1_2,
+                msg.len(),
+            );
+            let (expected_ct, expected_tag) = expected(&key, &iv, &explicit_nonce, msg, &aad);
+            assert_eq!(ct_0, expected_ct);
+            assert_eq!(ct_1, expected_ct);
+
+            let data = || {
+                vec![TagData {
+                    explicit_nonce: explicit_nonce.clone(),
+                    aad: aad.to_vec(),
+                }]
+            };
+            let tags_0 = leader
+                .compute_tags(&mut vm_0, vec![std::future::ready(Ok(ct_0))], data())
+                .unwrap();
+            let tags_1 = follower
+                .compute_tags(&mut vm_1, vec![std::future::ready(Ok(ct_1))], data())
+                .unwrap();
+            run_vms(&mut vm_0, &mut ctx_0, &mut vm_1, &mut ctx_1).await;
+            let (tags, follower_tags) =
+                tokio::try_join!(tags_0.run(&mut ctx_0), tags_1.run(&mut ctx_1)).unwrap();
+            assert_eq!(tags.unwrap(), vec![expected_tag]);
+            assert!(follower_tags.is_none());
         }
     }
 
@@ -538,8 +695,26 @@ mod tests {
         let ((mut vm_0, vars_0), (mut vm_1, vars_1)) = create_vm(key, iv);
         let (mut leader, mut follower) = create_pair(vars_0, vars_1);
 
-        leader.alloc(&mut vm_0, count, 256, true).unwrap();
-        follower.alloc(&mut vm_1, count, 256, true).unwrap();
+        leader
+            .alloc(
+                &mut vm_0,
+                count,
+                256,
+                true,
+                #[cfg(feature = "experimental-mpc-v3")]
+                false,
+            )
+            .unwrap();
+        follower
+            .alloc(
+                &mut vm_1,
+                count,
+                256,
+                true,
+                #[cfg(feature = "experimental-mpc-v3")]
+                false,
+            )
+            .unwrap();
 
         run_vms(&mut vm_0, &mut ctx_0, &mut vm_1, &mut ctx_1).await;
 

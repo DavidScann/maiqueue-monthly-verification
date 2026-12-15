@@ -212,4 +212,7 @@ pub enum NetworkSetting {
     BoundedGhash,
     /// Bounded GHASH plus public SHA-256 message expansion in the reduced PRF.
     CompactV2,
+    /// Experimental folded SHA-256 schedule and shared outbound AES gates.
+    #[cfg(feature = "experimental-mpc-v3")]
+    CompactV3,
 }

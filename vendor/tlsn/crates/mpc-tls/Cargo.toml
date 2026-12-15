@@ -16,6 +16,7 @@ name = "mpc_tls"
 
 [features]
 default = []
+experimental-mpc-v3 = ["tlsn-hmac-sha256/experimental-mpc-v3", "tlsn-cipher/experimental-mpc-v3"]
 
 [dependencies]
 tlsn-cipher = { workspace = true }

@@ -65,6 +65,9 @@ pub struct Config {
     pub(crate) prf: NetworkMode,
     /// Only precompute powers needed for the negotiated online limits.
     pub(crate) bounded_ghash: bool,
+    #[cfg(feature = "experimental-mpc-v3")]
+    /// Share the invariant portion of outbound AES counter blocks.
+    pub(crate) short_writes: bool,
 }
 
 impl Config {
@@ -84,6 +87,13 @@ impl ConfigBuilder {
     /// Expand only the public inputs of reduced-mode HMAC locally.
     pub fn public_schedule(&mut self) -> &mut Self {
         self.prf = Some(NetworkMode::PublicSchedule);
+        self
+    }
+
+    #[cfg(feature = "experimental-mpc-v3")]
+    /// Fold the public SHA-256 round constants into the reduced-mode schedule.
+    pub fn folded_schedule(&mut self) -> &mut Self {
+        self.prf = Some(NetworkMode::FoldedSchedule);
         self
     }
 
@@ -121,6 +131,11 @@ impl ConfigBuilder {
 
         Ok(Config {
             bounded_ghash: self.bounded_ghash.unwrap_or(false),
+            // A counter starts at two. Larger profiles retain full inputs.
+            #[cfg(feature = "experimental-mpc-v3")]
+            short_writes: self.short_writes.unwrap_or(false)
+                && max_sent_records <= 256
+                && max_sent <= 254 * 16,
             defer_decryption,
             max_sent_records,
             max_sent,
@@ -139,5 +154,27 @@ mod tests {
     #[test]
     fn test_default_record_count() {
         assert_eq!(default_record_count(1 << 15), 15);
+    }
+
+    #[cfg(feature = "experimental-mpc-v3")]
+    #[test]
+    fn short_writes_reserve_protocol_bytes_and_fall_back_at_either_limit() {
+        let short = |enabled, data, records| {
+            Config::builder()
+                .max_sent(data)
+                .max_sent_records(records)
+                .max_recv(65536)
+                .max_recv_online(0)
+                .short_writes(enabled)
+                .build()
+                .unwrap()
+                .short_writes
+        };
+        // Counters 2..=255, record numbers 0..=255, plus TLS overhead.
+        let max_data = 254 * 16 - PROTOCOL_DATA_SENT;
+        assert!(short(true, max_data, 256));
+        assert!(!short(true, max_data + 1, 256));
+        assert!(!short(true, max_data, 257));
+        assert!(!short(false, 384, 4));
     }
 }

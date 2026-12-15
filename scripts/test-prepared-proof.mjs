@@ -8,15 +8,30 @@ import { createServer } from 'node:http';
 import { connect } from 'node:net';
 import { resolve } from 'node:path';
 import { createInterface } from 'node:readline';
-import { setTimeout as delay } from 'node:timers/promises';
 import { constants, createZstdCompress, zstdCompressSync, zstdDecompressSync } from 'node:zlib';
 import { build } from 'esbuild';
 import { chromium } from 'playwright';
 import { WebSocketServer } from 'ws';
+import { fixtureBridge } from './fixture-bridge.mjs';
+import { fixtureBudget } from './fixture-budget.mjs';
+import { setupStreamSizes } from './setup-stream-sizes.mjs';
 
 const slow = process.argv.includes('--slow');
+const legacyDeadline = process.argv.includes('--ten-minute');
+const disconnect = process.argv.includes('--disconnect');
+const serial = process.argv.includes('--serial');
+if (disconnect && slow && serial) throw Error('Slow disconnect trials require advance preparation');
 const sizes = process.argv.includes('--sizes');
 const zstd = process.argv.includes('--zstd');
+const singleCore = process.argv.includes('--single-core');
+const original = process.argv.includes('--original');
+const v3 = process.argv.includes('--v3');
+const tight = process.argv.includes('--tight');
+const omitAgent = process.argv.includes('--no-user-agent');
+if (omitAgent && !tight) throw Error('--no-user-agent requires --tight');
+if (tight && !v3) throw Error('--tight requires --v3');
+if (original && v3) throw Error('--original and --v3 are mutually exclusive');
+const profile = original ? 'Latency' : v3 ? 'CompactV3' : 'CompactV2';
 const game = process.argv.includes('--chunithm') ? 'chunithm' : 'maimai';
 const roles = ['account', 'rating', 'record'];
 const root = resolve(import.meta.dirname, '..');
@@ -26,6 +41,14 @@ const wasm = 'packages/browser/public/tlsn-wasm/' + version + '/';
 const worker = await build({
   entryPoints: [resolve(import.meta.dirname, 'prepared-proof.worker.mjs')],
   bundle: true,
+  define: {
+    __FIXTURE_PROFILE__: JSON.stringify(profile),
+    __FIXTURE_DISCONNECT__: JSON.stringify(disconnect),
+    __FIXTURE_TIGHT__: JSON.stringify(tight),
+    __FIXTURE_OMIT_AGENT__: JSON.stringify(omitAgent),
+    __FIXTURE_SERIAL__: JSON.stringify(serial),
+    __FIXTURE_SINGLE_CORE__: JSON.stringify(singleCore),
+  },
   external: ['/tlsn_wasm.js'],
   format: 'esm',
   write: false,
@@ -84,53 +107,11 @@ const children = [],
   peers = {},
   results = {},
   routes = new Map();
-const report = (data) => console.log(JSON.stringify(data));
+const report = (data) =>
+  console.log(
+    JSON.stringify({ ...data, profile, serial, singleCore, tight, omitAgent, disconnect }),
+  );
 
-// Synthetic loopback peer only. Count bytes by mux stream across arbitrary
-// WebSocket boundaries. Keep only the 14-byte frame header and byte counts.
-function setupStreamSizes() {
-  const header = Buffer.alloc(14);
-  const counts = new Map();
-  let offset = 0,
-    remaining = 0,
-    stream,
-    framing = 0;
-  return {
-    add(data) {
-      let pos = 0;
-      while (pos < data.length) {
-        if (remaining) {
-          const length = Math.min(remaining, data.length - pos);
-          counts.set(stream, (counts.get(stream) || 0) + length);
-          remaining -= length;
-          pos += length;
-          continue;
-        }
-        const length = Math.min(header.length - offset, data.length - pos);
-        data.copy(header, offset, pos, pos + length);
-        offset += length;
-        pos += length;
-        framing += length;
-        if (offset < header.length) continue;
-        offset = 0;
-        assert.ok(header[0] <= 3, 'unexpected mux frame');
-        if (header[0] === 0) {
-          remaining = header.readUInt32BE(2);
-          stream = header.readBigUInt64BE(6);
-        }
-      }
-    },
-    summary() {
-      const histogram = {};
-      let total = framing;
-      for (const length of counts.values()) {
-        histogram[length] = (histogram[length] || 0) + 1;
-        total += length;
-      }
-      return { histogram, framing, total, partial: Boolean(remaining || offset) };
-    },
-  };
-}
 const streams = new Map();
 // Compare compression on already verified synthetic payloads. The one-shot
 // size is optimistic because a real TLS exchange requires multiple turns.
@@ -152,7 +133,12 @@ async function compressionStats(parts) {
   await finished;
   const compressed = Buffer.concat(chunks);
   assert.ok(zstdDecompressSync(compressed).equals(source));
-  return { raw: source.length, writes: parts.length, whole: whole.length, flushed: compressed.length };
+  return {
+    raw: source.length,
+    writes: parts.length,
+    whole: whole.length,
+    flushed: compressed.length,
+  };
 }
 async function startPeer(role, i) {
   const child = spawn(
@@ -160,7 +146,14 @@ async function startPeer(role, i) {
     ['tests::mpc_upload::browser::browser_peer', '--ignored', '--exact', '--nocapture'],
     {
       cwd: root,
-      env: { ...process.env, TLSN_FIXTURE_ROLE: String(i), TLSN_FIXTURE_GAME: game },
+      env: {
+        ...process.env,
+        TLSN_FIXTURE_ROLE: String(i),
+        TLSN_FIXTURE_GAME: game,
+        TLSN_FIXTURE_PROFILE: profile,
+        TLSN_FIXTURE_TIGHT: tight ? '1' : '0',
+        TLSN_FIXTURE_OMIT_AGENT: omitAgent ? '1' : '0',
+      },
       stdio: ['ignore', 'pipe', 'inherit'],
     },
   );
@@ -184,38 +177,23 @@ async function startPeer(role, i) {
   for (const side of ['peer', 'origin']) routes.set('/' + side + '/' + role, peers[role][side]);
 }
 
-// A shared rate per direction plus propagation latency. Gaps block both
-// directions, including queued traffic. This models stalls on an open socket.
-const available = { up: 0, down: 0 };
-const bytes = { setup: { up: 0, down: 0 }, online: { up: 0, down: 0 } };
-let started,
-  session,
-  previous,
+let session,
   binding,
   checked = 0;
-const gaps = [
-  [45, 53],
-  [150, 162],
-  [265, 275],
-];
-function forward(direction, data, before, deliver) {
-  const active = started !== undefined;
-  bytes[active ? 'online' : 'setup'][direction] += data.length;
-  if (!active || !slow) {
-    deliver();
-    return Promise.resolve();
-  }
-  let at = Math.max(performance.now(), available[direction]);
-  let end = at + (8000 * data.length) / 50000;
-  for (const [a, b] of gaps) {
-    const left = started + a * 1000,
-      right = started + b * 1000;
-    if (end > left && at < right) end += right - Math.max(left, at);
-  }
-  available[direction] = end;
-  // Preserve FIFO order even if adjacent timers expire on the same tick.
-  return Promise.all([before, delay(Math.ceil(end + 400 - performance.now()))]).then(deliver);
-}
+const deadline = Promise.withResolvers();
+const budget = fixtureBudget({
+  slow,
+  legacyDeadline,
+  onExceeded(event) {
+    report(event);
+    const message =
+      event.reason === 'deadline'
+        ? 'Fixture proof deadline exceeded'
+        : 'Queued upload exceeds the 50 kbps budget';
+    deadline.reject(Error(message));
+  },
+});
+const { proofLimit, ticketLimit, bytes, forward } = budget;
 const http = createServer(async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   if (req.headers.host !== '127.0.0.1:' + http.address().port) {
@@ -225,17 +203,8 @@ const http = createServer(async (req, res) => {
   if (req.method === 'POST' && req.headers.origin === origin) {
     if (!session && req.url === '/begin') {
       session = randomUUID();
-      started = previous = performance.now();
-      if (sizes) {
-        let total = 0;
-        for (const [role, counter] of streams) {
-          const stats = counter.summary();
-          report({ event: 'setupStreams', role, ...stats });
-          total += stats.total;
-        }
-        assert.equal(total, bytes.setup.up);
-      }
-      report({ event: 'begin', game, slow, version, setup: bytes.setup });
+      budget.begin(roles[checked]);
+      report({ event: 'begin', game, slow, version, proofLimit, ticketLimit, setup: bytes.setup });
       res.end(
         JSON.stringify({
           session,
@@ -260,21 +229,13 @@ const http = createServer(async (req, res) => {
         return;
       }
       binding = expected;
-      const now = performance.now();
-      const proofMs = Math.round(now - previous);
-      report({
-        event: 'accepted',
-        role,
-        proofMs,
-        elapsedMs: Math.round(now - started),
-        online: bytes.online,
-      });
-      previous = now;
-      checked++;
-      if (proofMs > 600000 || now - started > 1800000) {
+      const timing = budget.accept(roles[checked + 1]);
+      if (!timing) {
         res.writeHead(408).end();
         return;
       }
+      report({ event: 'accepted', role, ...timing, online: bytes.online });
+      checked++;
       res.writeHead(204).end();
       return;
     }
@@ -292,27 +253,56 @@ const http = createServer(async (req, res) => {
   res.end(asset[1]);
 });
 const sockets = new WebSocketServer({ server: http, perMessageDeflate: false });
+const online = new Set();
+const bridges = new Map();
 let origin, browser;
 sockets.on('connection', (ws, req) => {
+  if (req.headers.origin === origin && bridges.has(req.url)) return bridges.get(req.url).attach(ws);
   const port = routes.get(req.url);
   if (!port || req.headers.origin !== origin || (req.url.startsWith('/origin/') && !session))
     return ws.close();
   routes.delete(req.url);
-  const counter = sizes && req.url.startsWith('/peer/') && setupStreamSizes();
-  const sample = zstd && req.url.startsWith('/peer/') && [];
-  if (sample) samples.set(req.url.slice('/peer/'.length), sample);
-  if (counter) streams.set(req.url.slice('/peer/'.length), counter);
+  const [, side, role] = req.url.split('/');
+  if (serial) {
+    assert.ok(session);
+    assert.equal(role, roles[checked]);
+  }
+  if (side === 'origin') online.add(role);
+  // For advance preparation keep the historical /begin cutoff. In serial
+  // mode each origin opens immediately after the corresponding setup.
+  const inSetup = () => (serial ? !online.has(role) : !session);
+  const counter = side === 'peer' && setupStreamSizes();
+  const sample = zstd && side === 'peer' && [];
+  if (sample) samples.set(role, sample);
+  if (counter) streams.set(role, counter);
   const tcp = connect(port, '127.0.0.1');
   tcp.setNoDelay(true);
   let upload = Promise.resolve(),
     download = Promise.resolve();
-  ws.on('message', (data) => {
-    if (counter && !session) counter.add(data);
+  const deliver = (data) => {
+    const setupBytes = counter ? counter.add(data, inSetup()) : 0;
     if (sample) sample.push(data);
-    upload = forward('up', data, upload, () => tcp.write(data));
-  });
+    if (disconnect && side === 'peer') {
+      bytes.setup.up += setupBytes;
+      bytes.online.up += data.length - setupBytes;
+      tcp.write(data);
+    } else {
+      upload = forward(setupBytes, 'up', data, upload, () => {
+        tcp.write(data);
+      });
+    }
+  };
+  if (disconnect && side === 'peer') {
+    const bridge = fixtureBridge(tcp, deliver, inSetup, deadline.reject, budget, slow);
+    tcp.on('data', (data) => {
+      bytes[inSetup() ? 'setup' : 'online'].down += data.length;
+    });
+    bridges.set(req.url, bridge);
+    return bridge.attach(ws);
+  }
+  ws.on('message', deliver);
   tcp.on('data', (data) => {
-    download = forward('down', data, download, () => ws.send(data));
+    download = forward(inSetup() ? data.length : 0, 'down', data, download, () => ws.send(data));
   });
   tcp.on('error', () => ws.close());
   ws.on('error', () => tcp.destroy());
@@ -333,25 +323,54 @@ try {
   const page = await browser.newPage();
   page.on('console', (m) => console.log(m.text()));
   await page.goto(origin + '/');
-  await page.evaluate(
+  const run = page.evaluate(
     (game) =>
       new Promise((resolve, reject) => {
         const worker = new Worker('/worker.js', { type: 'module', name: game });
         const timeout = setTimeout(() => reject(Error('Fixture stalled')), 2400000);
         worker.onerror = (e) => reject(Error(e.message));
         worker.onmessage = ({ data }) => {
-          console.log(JSON.stringify(data));
+          const { transport, ...details } = data;
+          console.log(JSON.stringify(details));
           if (data.event === 'done') {
             clearTimeout(timeout);
-            resolve();
+            resolve(transport);
           }
           if (data.event === 'error') reject(Error(data.message));
         };
       }),
     game,
   );
+  const transport = await Promise.race([run, deadline.promise]);
   assert.equal(checked, 3);
-  const elapsedMs = Math.round(performance.now() - started);
+  const { elapsedMs } = budget;
+  if (disconnect) {
+    const extra = { up: 0, down: 0 };
+    for (const role of roles) {
+      const result = bridges.get('/peer/' + role).check(transport[role]);
+      report({ event: 'reconnected', role, ...result });
+      for (const side of ['up', 'down']) extra[side] += result[side].control + result[side].resent;
+    }
+    report({
+      event: 'transport',
+      extra,
+      timedUpload: budget.ticketUpload,
+      timedDownload: budget.ticketDownload,
+      attemptedUpload: bytes.setup.up + bytes.online.up + extra.up,
+      attemptedDownload: bytes.setup.down + bytes.online.down + extra.down,
+    });
+  }
+  if (sizes) {
+    assert.equal(streams.size, roles.length);
+    let total = 0;
+    for (const [role, counter] of streams) {
+      const stats = counter.summary();
+      assert.equal(stats.partial, false, 'incomplete setup frame for ' + role);
+      report({ event: 'setupStreams', role, ...stats });
+      total += stats.total;
+    }
+    assert.equal(total, bytes.setup.up);
+  }
   if (zstd) {
     assert.equal(samples.size, roles.length);
     for (const [role, parts] of samples) {
@@ -368,6 +387,8 @@ try {
     elapsedMs,
   });
 } finally {
+  budget.close();
+  for (const bridge of bridges.values()) bridge.close();
   for (const child of children) child.kill();
   await browser?.close();
   for (const ws of sockets.clients) ws.terminate();

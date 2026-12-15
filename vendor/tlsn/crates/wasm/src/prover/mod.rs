@@ -191,6 +191,8 @@ fn convert_prover_config(config: ProverConfig) -> Result<CoreProverConfig> {
             NetworkSetting::Latency => CoreNetworkSetting::Latency,
             NetworkSetting::BoundedGhash => CoreNetworkSetting::BoundedGhash,
             NetworkSetting::CompactV2 => CoreNetworkSetting::CompactV2,
+            #[cfg(feature = "experimental-mpc-v3")]
+            NetworkSetting::CompactV3 => CoreNetworkSetting::CompactV3,
         });
 
     builder = builder.mode(match config.mode {

@@ -3,34 +3,12 @@ use super::*;
 use serde_json::json;
 use tokio::net::TcpListener;
 
-const CHUNI_PATHS: [&str; 3] = [
-    "/mobile/index.php/friend/search/",
-    "/mobile/home/",
-    "/mobile/record/playlogDetail/",
-];
-const CHUNI_FIELDS: [&str; 3] = [
-    "Your Friend Code： 1234567890123",
-    concat!(
-        r#"<div class="player_rating_num_block">"#,
-        r#"<img src="https://chunithm-net-eng.com/mobile/images/rating/rating_silver_01.png">"#,
-        r#"<img src="https://chunithm-net-eng.com/mobile/images/rating/rating_silver_05.png">"#,
-        r#"<div class="player_rating_comma"><img src="https://chunithm-net-eng.com/mobile/images/rating/rating_silver_comma.png"></div>"#,
-        r#"<img src="https://chunithm-net-eng.com/mobile/images/rating/rating_silver_09.png">"#,
-        r#"<img src="https://chunithm-net-eng.com/mobile/images/rating/rating_silver_08.png"></div>"#
-    ),
-    concat!(
-        r#"<div class="play_musicdata_title">Synthetic song</div>"#,
-        r#"<img src="https://chunithm-net-eng.com/mobile/images/musiclevel_master.png">"#,
-        r#"<div class="play_musicdata_score_text">1,007,235</div>"#,
-        r#"<div class="box01 w420"><div class="box_inner01">2022/01/21 23:09</div></div>"#
-    ),
-];
-
 fn check_request(
     bytes: &[u8],
     path: &str,
     expected_cookie: &str,
     redacted: bool,
+    omit_agent: bool,
 ) -> (Range<usize>, String) {
     let original = std::str::from_utf8(bytes).unwrap();
     let mut lines = original.strip_suffix("\r\n\r\n").unwrap().split("\r\n");
@@ -42,26 +20,30 @@ fn check_request(
             format!("{}: {value}", name.to_ascii_lowercase())
         })
         .collect();
-    assert_eq!(headers.len(), 6);
+    assert_eq!(headers.len(), if omit_agent { 5 } else { 6 });
     headers.sort_unstable();
-    let session = headers[5].strip_prefix("x-saltqueue-session: ").unwrap();
+    let session = headers
+        .last()
+        .unwrap()
+        .strip_prefix("x-saltqueue-session: ")
+        .unwrap();
     assert_eq!(uuid::Uuid::parse_str(session).unwrap().to_string(), session);
     let cookie = if redacted {
         "\0".repeat(expected_cookie.len())
     } else {
         expected_cookie.to_string()
     };
-    assert_eq!(
-        headers,
-        [
-            "accept-encoding: identity",
-            "connection: close",
-            &format!("cookie: {cookie}"),
-            &format!("host: {DOMAIN}"),
-            "user-agent: Mozilla/5.0 (Android; Mobile)",
-            &format!("x-saltqueue-session: {session}")
-        ]
-    );
+    let mut expected = vec![
+        "accept-encoding: identity".to_owned(),
+        "connection: close".to_owned(),
+        format!("cookie: {cookie}"),
+        format!("host: {DOMAIN}"),
+    ];
+    if !omit_agent {
+        expected.push("user-agent: Mozilla/5.0 (Android; Mobile)".to_owned());
+    }
+    expected.push(format!("x-saltqueue-session: {session}"));
+    assert_eq!(headers, expected);
     let at = original.to_ascii_lowercase().find("\r\ncookie: ").unwrap() + 10;
     (at..at + expected_cookie.len(), session.to_owned())
 }
@@ -74,7 +56,12 @@ async fn browser_peer() {
     };
     let i: usize = index.parse().unwrap();
     let game = std::env::var("TLSN_FIXTURE_GAME").unwrap_or_else(|_| "maimai".to_owned());
-    let (path, cookie, budget, f) = match game.as_str() {
+    let profile = std::env::var("TLSN_FIXTURE_PROFILE").unwrap_or_else(|_| "CompactV2".to_owned());
+    let tight = std::env::var("TLSN_FIXTURE_TIGHT").as_deref() == Ok("1");
+    if tight {
+        assert_eq!(profile, "CompactV3", "tight limits require CompactV3");
+    }
+    let (path, cookie, compact_budget, f) = match game.as_str() {
         "maimai" => (
             PATHS[i],
             COOKIE.to_owned(),
@@ -82,21 +69,24 @@ async fn browser_peer() {
             Fixture::new(i..i + 1, RequestShape::Mobile),
         ),
         "chunithm" => {
-            // Keep the full synthetic friend list. The longest GET on this
-            // fixture host leaves exactly 32 bytes of headroom.
-            let cookie = format!("friendCodeList={}; {COOKIE}", "x".repeat(181));
-            let f = Fixture::for_game(
-                i..i + 1,
-                RequestShape::Mobile,
-                &CHUNI_PATHS,
-                &CHUNI_FIELDS,
-                &cookie,
-                "235",
-            );
+            let (f, cookie) = Fixture::chunithm(i..i + 1, RequestShape::Mobile);
+            // The longest GET on this fixture host leaves 32 bytes of headroom.
             assert_eq!(f.sent.len(), [480, 461, 477][i]);
             (CHUNI_PATHS[i], cookie, 512, f)
         }
         _ => panic!("unknown fixture game"),
+    };
+    let omit_agent = std::env::var("TLSN_FIXTURE_OMIT_AGENT").as_deref() == Ok("1");
+    let request_len = if omit_agent {
+        assert!(tight);
+        let (head, end) = f
+            .sent
+            .split_once("\r\nUser-Agent: Mozilla/5.0 (Android; Mobile)")
+            .unwrap();
+        assert_eq!(end, "\r\n\r\n");
+        head.len() + end.len()
+    } else {
+        f.sent.len()
     };
     let peer = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -119,10 +109,36 @@ async fn browser_peer() {
     let VerifierCommitStart::Mpc(v) = verifier.commit().await.unwrap() else {
         panic!("MPC required")
     };
-    assert!(supported_managed_mpc(v.config()));
-    assert_eq!(v.config().max_sent_data(), budget);
-    assert_eq!(v.config().max_recv_data(), LIMIT);
-    assert!(matches!(v.config().network(), NetworkSetting::CompactV2));
+    let config = v.config();
+    let (budget, sent_records, recv_records, online) = match profile.as_str() {
+        "Latency" => {
+            assert!(matches!(config.network(), NetworkSetting::Latency));
+            assert!(supported_managed_mpc(config));
+            (512, None, None, 32)
+        }
+        "CompactV2" => {
+            assert!(matches!(config.network(), NetworkSetting::CompactV2));
+            assert!(supported_managed_mpc(config));
+            (compact_budget, Some(4), Some(3), 0)
+        }
+        "CompactV3" => {
+            assert!(matches!(config.network(), NetworkSetting::CompactV3));
+            assert!(!supported_managed_mpc(config));
+            if tight {
+                let budget = (request_len + 32).next_multiple_of(16);
+                (budget, Some(3), Some(1), 0)
+            } else {
+                (compact_budget, Some(4), Some(3), 0)
+            }
+        }
+        _ => panic!("unknown fixture profile"),
+    };
+    assert_eq!(config.max_sent_data(), budget);
+    assert_eq!(config.max_recv_data(), LIMIT);
+    assert_eq!(config.max_sent_records(), sent_records);
+    assert_eq!(config.max_recv_records_online(), recv_records);
+    assert_eq!(config.max_recv_data_online(), online);
+    assert!(config.defer_decryption_from_start());
     let verify = async {
         let v = v.accept().await.unwrap().run().await.unwrap();
         let (out, v) = v.verify().await.unwrap().accept().await.unwrap();
@@ -135,9 +151,9 @@ async fn browser_peer() {
         let (socket, _) = origin.accept().await.unwrap();
         socket.set_nodelay(true).unwrap();
         let mut stream = acceptor().accept(socket).await.unwrap();
-        let mut request = vec![0; f.sent.len()];
+        let mut request = vec![0; request_len];
         stream.read_exact(&mut request).await.unwrap();
-        let (gap, id) = check_request(&request, path, &cookie, false);
+        let (gap, id) = check_request(&request, path, &cookie, false, omit_agent);
         assert_eq!(&request[gap], cookie.as_bytes());
         for part in f.received.as_bytes().chunks(1000) {
             stream.write_all(part).await.unwrap();
@@ -149,7 +165,7 @@ async fn browser_peer() {
     let ServerName::Dns(name) = out.server_name.unwrap();
     assert_eq!(name.as_str(), DOMAIN);
     let tx = out.transcript.unwrap();
-    let (gap, session) = check_request(tx.sent_unsafe(), path, &cookie, true);
+    let (gap, session) = check_request(tx.sent_unsafe(), path, &cookie, true, omit_agent);
     assert_eq!(session, id);
     assert!(tx.sent_unauthed().iter().eq(std::iter::once(gap.clone())));
     let [TranscriptCommitment::Hash(h)] = out.transcript_commitments.as_slice() else {

@@ -15,6 +15,8 @@ use std::{fmt::Debug, sync::Arc};
 use tracing::instrument;
 
 mod function;
+#[cfg(feature = "experimental-mpc-v3")]
+mod key_pad;
 use function::InnerPrf;
 
 /// PRF for computing TLS 1.2 HMAC-SHA256 PRF.
@@ -60,6 +62,19 @@ impl Prf {
         }
     }
 
+    fn key_pad(
+        &self,
+        vm: &mut dyn Vm<Binary>,
+        key: Vector<U8>,
+        mask: [u8; 64],
+    ) -> Result<Sha256, PrfError> {
+        #[cfg(feature = "experimental-mpc-v3")]
+        if matches!(self.config.network, crate::NetworkMode::FoldedSchedule) {
+            return key_pad::partial(vm, key, mask);
+        }
+        compute_partial(vm, key, mask)
+    }
+
     /// Allocates resources for the PRF, deriving the master secret from a
     /// pre-master secret.
     ///
@@ -88,8 +103,8 @@ impl Prf {
 
         let pms: Vector<U8> = pms.into();
 
-        let outer_partial_pms = compute_partial(vm, pms, OPAD)?;
-        let inner_partial_pms = compute_partial(vm, pms, IPAD)?;
+        let outer_partial_pms = self.key_pad(vm, pms, OPAD)?;
+        let inner_partial_pms = self.key_pad(vm, pms, IPAD)?;
 
         let master_secret =
             InnerPrf::alloc_master_secret(self.config, vm, outer_partial_pms, inner_partial_pms)?;
@@ -134,8 +149,8 @@ impl Prf {
         ms: Vector<U8>,
         master_secret: Option<Box<InnerPrf>>,
     ) -> Result<PrfOutput, PrfError> {
-        let outer_partial_ms = compute_partial(vm, ms, OPAD)?;
-        let inner_partial_ms = compute_partial(vm, ms, IPAD)?;
+        let outer_partial_ms = self.key_pad(vm, ms, OPAD)?;
+        let inner_partial_ms = self.key_pad(vm, ms, IPAD)?;
 
         let key_expansion = InnerPrf::alloc_key_expansion(
             self.config.network,

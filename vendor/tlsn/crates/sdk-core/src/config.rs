@@ -274,6 +274,9 @@ pub enum NetworkSetting {
     BoundedGhash,
     /// Bounded GHASH plus public SHA-256 message expansion in the reduced PRF.
     CompactV2,
+    /// Experimental folded SHA-256 schedule and shared outbound AES gates.
+    #[cfg(feature = "experimental-mpc-v3")]
+    CompactV3,
 }
 
 impl From<NetworkSetting> for tlsn::config::tls_commit::mpc::NetworkSetting {
@@ -283,6 +286,8 @@ impl From<NetworkSetting> for tlsn::config::tls_commit::mpc::NetworkSetting {
             NetworkSetting::Latency => Self::Latency,
             NetworkSetting::BoundedGhash => Self::BoundedGhash,
             NetworkSetting::CompactV2 => Self::CompactV2,
+            #[cfg(feature = "experimental-mpc-v3")]
+            NetworkSetting::CompactV3 => Self::CompactV3,
         }
     }
 }

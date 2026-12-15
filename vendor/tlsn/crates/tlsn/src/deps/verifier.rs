@@ -81,7 +81,16 @@ impl VerifierMpcDeps {
 
         let zk = cfg_select! {
             tlsn_insecure => { mpz_ideal_vm::IdealVm::new() }
-            _ => { VerifierZk::new(Default::default(), delta, rcot_send.clone()) }
+            _ => {{
+                let zk_config = mpz_zk::VerifierConfig::default();
+                #[cfg(feature = "experimental-mpc-v3")]
+                let zk_config = if matches!(config.network(), super::NetworkSetting::CompactV3) {
+                    mpz_zk::VerifierConfig::builder().batch_size(super::V3_CHECK_BATCH).build().unwrap()
+                } else {
+                    zk_config
+                };
+                VerifierZk::new(zk_config, delta, rcot_send.clone())
+            }}
         };
 
         let vm = Arc::new(Mutex::new(Deap::new(tlsn_deap::Role::Follower, mpc, zk)));
