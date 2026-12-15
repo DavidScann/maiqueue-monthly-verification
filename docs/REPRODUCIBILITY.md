@@ -190,13 +190,14 @@ cargo test --offline --locked --manifest-path servers/Cargo.toml \
 for run in 1 2 3
 do
   taskset --cpu-list 2 cargo test --offline --locked --manifest-path servers/Cargo.toml \
-    --bin tlsn-verifier-server tests::mpc_upload:: \
-    -- --ignored --nocapture --test-threads=1 --skip browser_peer
+    --bin tlsn-verifier-server tests::mpc_upload::compare_setup_and_full_upload \
+    -- --ignored --nocapture --test-threads=1
 done
 ```
 
-All 96 proofs and three setup probes passed. Three repeats with nine CPUs
-available also passed. The earlier intermittent stalls remain unexplained.
+In the original December 14 comparison, all 96 proofs passed. Three separate
+setup probes and three repeats with nine CPUs available also passed.
+The earlier intermittent stalls remain unexplained.
 Each row gives the median of three single-CPU synthetic maimai runs in decimal
 MB. The counters measure the TLSNotary session in both directions.
 Setup is sampled when the prover commitment returns. Outgoing
@@ -248,11 +249,11 @@ the target against the TLS identity and Host, disambiguating all response
 boundaries and changing the three-part admission and callback contract.
 
 At 50,000 bits/s even OriginExact takes at least 53.4 minutes to upload.
-A single 600-second window allows 3.75 MB and the entire 30-minute ticket
-allows 11.25 MB. The largest separate V2Short proof needs at least 236 kbps.
-Under the same deadline OriginExact needs 267 kbps, OriginBudget needs
-283 kbps and SharedExact needs 305 kbps. These figures omit overhead and
-processing time.
+The 30-minute ticket allows 11.25 MB. The older snapshot also imposed a
+600-second limit per proof, giving 3.75 MB. That extra cap no longer applies
+to managed compute at `4cbee29`. Each proof can use the remaining ticket
+time, subject to a 300-second inactivity limit. These figures omit protocol
+overhead and processing time.
 
 The separate setup probe negotiates CompactV2 with just one outgoing byte,
 3/2 records, zero online application bytes and a 65,536-byte receive limit.
@@ -299,13 +300,15 @@ Each proof authenticates the ID, uses the same private cookie and blinder, and
 has to finish before the next one starts. The driver checks the returned
 commitments against the browser's independent SHA-256 calculation.
 
-With `--slow` the setup runs over unthrottled loopback. Only after setup, the
-WebSocket bridge shares 50,000 bits/s per direction across game and proof data
-and delays each direction by 400 ms. It pauses transmission at 45, 150 and 265
+In advance mode with `--slow`, setup runs over unthrottled loopback.
+After setup, the WebSocket bridge shares 50,000 bits/s per direction across
+game and proof data and delays each direction by 400 ms. It pauses transmission at 45, 150 and 265
 seconds for 8, 12 and 10 seconds respectively. This models pauses on intact
-connections. The test checks each 600-second proof budget and the 1,800-second
-overall budget. It omits real sign-in, the managed service's single proof slot,
-the 120-second idle policy, real ticket issuance, callback and reconnection.
+connections. These historical runs used the 600-second proof deadline in the
+snapshot and a shared 1,800-second ticket. Pass `--ten-minute` to reproduce
+those limits. The default now uses just the shared ticket. The harness skips
+real sign-in, managed admission and idle enforcement, ticket issuance and
+callback. The separate disconnect experiment is described below.
 
 Both games passed with Wasm `69e55597072780ce`. These timings use the reruns
 where the main browser process and its children all shared the 5% CPU limit.
@@ -326,8 +329,9 @@ The test bridge queues messages after Chromium hands them off. This tests
 latency and throughput without reproducing a radio's socket backpressure.
 Total upload was 52.85 MB for maimai and 57.19 MB for CHUNITHM. At 50 kbps
 setup alone would take 135.1 and 145.7 minutes respectively, before overhead.
-Production requires a signed ticket before setup, admits one
-active proof at a time and cannot hold three idle peers for this duration.
+Managed verification requires a signed ticket before setup. The browser
+submits the three roles in sequence. The managed service has no reservation
+for three idle peers before ticket issuance.
 Using prepared sessions would require a separate resource limit and admission
 policy, a safe way to resume after disconnection and one-time consumption.
 
@@ -395,16 +399,17 @@ with the final package.
 
 ## CompactV3 measurements on December 15, 2026
 
-These are synthetic experiments at commit `117ec3e`. The browser and the
-native test peer must agree on the experimental circuits and check batch
-size. The managed verifier rejects CompactV3. See the
+The first measurements use `117ec3e`. The tighter request and reconnect
+experiments below use the same circuits and Wasm with an updated harness.
+The browser and the native test peer must agree on the experimental circuits
+and check batch size. The managed verifier rejects CompactV3. See the
 [protocol review notes](../vendor/TLSN-PATCHES.md) before considering any
 rollout. No game accounts, production tickets or live callbacks are needed.
 
 ### Reproduce the experiments
 
 Use the pinned toolchains and the dependencies from the build steps above.
-The native benchmark below runs 20 full proofs and two setup probes per
+The native benchmark below runs 28 full proofs and three setup probes per
 iteration. Choose available CPUs on Linux. The browser runs need a locally
 installed Chromium and the Playwright and ws packages used by the fixture.
 
@@ -416,9 +421,9 @@ for run in 1 2 3
 do
   taskset --cpu-list 2-6 cargo test --offline --locked --manifest-path servers/Cargo.toml \
     --bin tlsn-verifier-server -- --ignored compare_combined_chunithm compare_compact_v3 \
-    setup_only --nocapture --test-threads=1
+    compare_combined_tight setup_only --nocapture --test-threads=1
 done
-node --test scripts/setup-stream-sizes.test.mjs
+node --test scripts/setup-stream-sizes.test.mjs scripts/fixture-*.test.mjs
 EXPERIMENTAL_MPC_V3=1 bash scripts/reproduce-web.sh
 node scripts/check-browser-size.mjs
 export CHROMIUM_PATH=/usr/bin/chromium
@@ -427,6 +432,10 @@ do
   for profile in --original '' --v3
   do
     taskset --cpu-list 2,3 node scripts/test-prepared-proof.mjs --serial --sizes --zstd $game $profile
+  done
+  for option in '' --no-user-agent
+  do
+    taskset --cpu-list 2,3 node scripts/test-prepared-proof.mjs --serial --sizes --zstd --v3 --tight $game $option
   done
 done
 # Restore the default build and check its size and constructor guards.
@@ -500,13 +509,10 @@ admission and callback contract. They cannot be selected by the app.
 
 A one-byte allowance with no game traffic produced median setup uploads of
 12,739,284 bytes for V2 and 11,761,992 for V3. Even this V3 probe exceeds the
-11,250,000 bytes available in a perfect 30-minute window at 50 kbps. The
-actual proof limit is 600 seconds, or at most 3,750,000 bytes per proof.
-With `--serial --slow --v3`, the earlier 32,768-gate build
-`01b7dd7962a323c6` stopped in maimai account setup on crossing that queued
-upload limit. This is an early failure based on byte count. The final
-padding optimization saved about 49 KB per proof after setup. It left
-account setup above 15 MB. No end-to-end 2G run passed with setup included.
+11,250,000 bytes available in a perfect 30-minute window at 50 kbps. Earlier
+runs stopped at 3,750,000 queued bytes per proof under the snapshot's
+600-second cap. Managed compute at `4cbee29` allows a proof to use the
+remaining time on the ticket. The new tests below use this shared limit.
 
 ### Browser memory and startup
 
@@ -527,3 +533,157 @@ added 5,030 bytes and 18.449 s. The separate unthrottled manual retry passed.
 | --- | ---: | ---: | ---: | ---: |
 | Default `207c44ea8cb404c5` | 12 | 1,267,645 | 1,450,659 | 128,252 |
 | Experimental `d9665397c533f580` | 12 | 1,271,620 | 1,458,984 | 126,823 |
+
+### Tighter request budgets and the cost of one setup
+
+The `--v3 --tight` fixture reserves three outbound TLS records for Finished,
+one GET and close_notify. Only the server Finished is processed online.
+Application decryption remains deferred, with the full 65,536-byte receive
+limit and all tag checks. Both peers independently check an allowance of
+32 extra bytes rounded up to a 16-byte block. Extra record fragmentation
+or different headers can exhaust the allowance. Finer buckets also reveal
+more about request length during negotiation.
+
+Each row is one local Chromium run with three independent proofs. The last
+column is the time to send all upload bytes continuously at 50,000 bits/s.
+
+| Game | User-Agent | Account / rating / play allowances | Setup up | Later up | Total up | Total down | Ideal upload |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| maimai | Mobile | 320 / 304 / 336 | 43,020,250 | 1,950,841 | 44,971,091 | 6,216,316 | 119.9 min |
+| maimai | Omitted | 288 / 272 / 304 | 42,151,648 | 1,893,901 | 44,045,549 | 6,209,730 | 117.5 min |
+| CHUNITHM | Mobile | 512 / 496 / 512 | 48,087,464 | 2,270,051 | 50,357,515 | 5,613,581 | 134.3 min |
+| CHUNITHM | Omitted | 480 / 464 / 480 | 47,218,584 | 2,213,057 | 49,431,641 | 5,543,457 | 131.8 min |
+
+Removing the optional 43-byte header on each request saves two AES blocks
+per proof. The six fewer 143,500-byte streams explain 861,000 bytes of
+savings. The remaining reduction comes from the other setup and later
+traffic. Total estimated AES traffic without the header was 12,681,300 and
+17,703,800 bytes. Key derivation still used an estimated 27,269,100 bytes
+in each game. Streaming Zstd on the proof channel reduced 44,043,849 to
+43,543,843 bytes and 49,429,380 to 48,854,797 bytes, respectively.
+The synthetic server accepts the omitted header. Real game behavior is
+unknown. The browser app and managed admission remain unchanged.
+
+The `setup_only` control with one byte and 3/1 records sent a median of
+11,589,430 bytes over three V3 runs. This exceeds 11,250,000 bytes before
+any game exchange. The control measures this implementation only.
+
+The native `compare_combined_tight` control completed 24 additional proofs
+over three runs. Each pair compares identical requests with fresh commitments.
+The tighter versions use 3/1 records. OriginTight adds the 32-byte margin
+only once. OriginTightExact has no margin. These medians exclude the relay.
+The constraints on HTTP framing, pipelining, admission and callbacks from the
+combined experiment above still apply.
+
+| Game | Allowance | Setup up | Total up | Total down | Ideal upload at 50 kbps |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| maimai | 656 | 17,381,278 | 18,264,236 | 1,764,581 | 48.7 min |
+| maimai | 624 exact | 17,091,698 | 17,974,556 | 1,762,559 | 47.9 min |
+| CHUNITHM | 1,232 | 22,592,920 | 23,803,124 | 2,349,671 | 63.5 min |
+| CHUNITHM | 1,185 exact | 22,303,480 | 23,513,612 | 2,347,369 | 62.7 min |
+
+### The 30-minute ticket on a slow link
+
+Run these commands while the experimental browser build is present, before
+restoring the default package. The wrapper requires a Linux user systemd
+session. Append `--chunithm` to each test command for the second game.
+The two runs with `--serial` begin the timer before the first setup. The last
+three complete setup on unrestricted loopback first and issue a new synthetic
+session ID at the start of throttling.
+
+```sh
+(
+  set -eu
+  wrapper=$(mktemp)
+  trap 'rm -f "$wrapper"' EXIT
+  cat > "$wrapper" <<'SH'
+#!/bin/sh
+exec systemd-run --user --scope --quiet -p CPUQuota=5% -p CPUQuotaPeriodSec=50ms env DBUS_SESSION_BUS_ADDRESS=unix:path=/dev/null /usr/bin/chromium "$@"
+SH
+  chmod +x "$wrapper"
+  export CARGO_PROFILE_TEST_OPT_LEVEL=2 CARGO_PROFILE_TEST_DEBUG=0
+  export CHROMIUM_PATH="$wrapper"
+  # Confirm that the expected failure is the account setup byte limit.
+  mkdir -p artifacts
+  if node scripts/test-prepared-proof.mjs --v3 --tight --sizes --serial --slow > artifacts/ticket-limit.log; then
+    echo 'Unexpectedly completed within the byte budget' >&2
+    exit 1
+  fi
+  grep -F '"event":"budgetExceeded","reason":"ticketBytes","role":"account"' artifacts/ticket-limit.log
+  # Fast link, with two real WebSocket disconnections per setup.
+  node scripts/test-prepared-proof.mjs --v3 --tight --sizes --serial --disconnect
+  # Prepared sessions, with pauses and optionally two disconnections per online proof.
+  node scripts/test-prepared-proof.mjs --v3 --tight --sizes --slow
+  node scripts/test-prepared-proof.mjs --v3 --tight --sizes --slow --disconnect
+  node scripts/test-prepared-proof.mjs --v3 --tight --sizes --slow --disconnect --no-user-agent
+)
+```
+
+At 50 kbps from the start, both games crossed the shared ticket's theoretical
+byte budget during account setup. No role finished. The fixture stops when
+the traffic queued by Chromium exceeds what could possibly fit, even if all
+remaining processing were free. The managed service enforces a deadline.
+It does not itself impose the fixture's byte cutoff. Forwarded bytes reached
+the relay's TCP write call and may still have been buffered.
+
+| Game | Elapsed until cutoff | Queued up | Forwarded up |
+| --- | ---: | ---: | ---: |
+| maimai | 1,333.348 s | 11,250,205 | 8,114,303 |
+| CHUNITHM | 1,334.499 s | 11,250,235 | 8,118,391 |
+
+The slow link shares 50 kbps per direction across proof and game sockets,
+with 400 ms propagation each way and three transmission pauses totaling
+30 seconds. It excludes IP, TCP and WebSocket headers, connection handshakes
+for the outer transport, session issuance and the fixture's result checks
+from bandwidth accounting. It includes the inner TLS traffic. Loopback
+buffering differs from a real radio.
+
+### Disconnect and recovery experiment
+
+The fixture terminates the browser's proof WebSocket twice per role. It drops
+one payload and later accepts another payload but drops its acknowledgement.
+In the fast serial test those cuts cross 4 and 8 MB of setup. With
+`--slow --disconnect`, cuts cross 128 and 256 KB of proof upload after preparation.
+Each direction retains up to 64 KiB of unacknowledged payload. Peers exchange
+byte offsets and resume on the same native TCP stream. A reconnect has 60 s
+to synchronize. Tests cover offsets, duplicate delivery, byte accounting,
+expiry, retry bounds and draining the final blocked write before close.
+
+On fast loopback with the 5% CPU quota, the serial runs survived all six
+setup disconnects per game. The columns count application bytes. Control
+traffic includes framing on the original connection as well as reconnects.
+
+| Game | Resent up | Control up | Total attempted up | Elapsed | Largest sampled Wasm memory |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| maimai | 246,406 | 58,628 | 45,275,761 | 301.251 s | 144,703,488 B |
+| CHUNITHM | 271,062 | 65,824 | 50,694,303 | 357.901 s | 176,816,128 B |
+
+With advance preparation, all three proofs could finish within the simulated
+ticket. The first upload column uses the fast link. The second and the elapsed
+column cover only the throttled phase. Both upload columns include all measured
+attempts, including offsets and retries where enabled. Memory is sampled Wasm
+linear memory, excluding other browser and system allocations.
+
+| Game | User-Agent | Online disconnects | Fast upload | Timed upload | Timed elapsed | Largest sample |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| maimai | Mobile | 0 | 43,020,696 | 1,953,363 | 950.251 s | 193,003,520 B |
+| maimai | Mobile | 6 | 43,064,930 | 2,057,084 | 1,009.850 s | 193,069,056 B |
+| maimai | Omitted | 6 | 42,195,284 | 1,999,690 | 995.748 s | 191,102,976 B |
+| CHUNITHM | Mobile | 0 | 48,088,192 | 2,272,389 | 876.299 s | 233,504,768 B |
+| CHUNITHM | Mobile | 6 | 48,137,446 | 2,378,152 | 919.436 s | 249,888,768 B |
+| CHUNITHM | Omitted | 6 | 47,267,746 | 2,320,730 | 890.441 s | 227,344,384 B |
+
+In the two runs without User-Agent, fast setup took 153.399 and 192.300 s.
+The timed downloads were 3,051,757 and 2,159,876 bytes. Across both phases,
+maimai uploaded 44,194,974 bytes including 87,189 resent. CHUNITHM uploaded
+49,588,476 bytes including 87,147 resent. The `transport` event separates
+`timedUpload` and `timedDownload` from totals for the whole run. The `passed`
+event reports logical payload, excluding recovery control bytes and retries.
+
+This local test requires three waiting, single-use peers. It omits managed
+admission, idle enforcement, game sign-in, real ticket issuance and callback.
+It keeps the tab, both processes and the game connection alive. The replacement
+socket has no production authentication. No state persists across process loss.
+A deployment would need a way to reserve and expire resources, authenticate a
+reconnect and redeem prepared state exactly once against a fresh ticket. Setup
+still has to cross the network. No full run starting on 2G met the target.
