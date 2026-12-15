@@ -358,6 +358,8 @@ enum Profile {
     SharedExact,
     OriginBudget,
     OriginExact,
+    OriginTight,
+    OriginTightExact,
 }
 
 async fn measure(roles: Range<usize>, profile: Profile, blinder: [u8; 16]) -> Transfer {
@@ -373,7 +375,10 @@ async fn measure_version(
 ) -> Transfer {
     use std::future::IntoFuture;
     let shape = match profile {
-        Profile::OriginBudget | Profile::OriginExact => {
+        Profile::OriginBudget
+        | Profile::OriginExact
+        | Profile::OriginTight
+        | Profile::OriginTightExact => {
             assert_eq!(roles, 0..3);
             RequestShape::OriginForm
         }
@@ -396,7 +401,12 @@ async fn measure_version(
     };
     // Exact discloses request length and leaves zero slack. Test only.
     let allowance = match profile {
-        Profile::Exact | Profile::SharedExact | Profile::OriginExact => f.sent.len(),
+        Profile::Exact
+        | Profile::SharedExact
+        | Profile::OriginExact
+        | Profile::OriginTightExact => f.sent.len(),
+        // Reserve two extra AES blocks once for the single combined write.
+        Profile::OriginTight => (f.sent.len() + 32).next_multiple_of(16),
         // The three pipelined GETs use one write. Apply the same 64-byte
         // margin once, then round the combined length to a 64-byte bucket.
         Profile::SharedBudget | Profile::OriginBudget => (f.sent.len() + 64).next_multiple_of(64),
@@ -408,10 +418,9 @@ async fn measure_version(
         .max_sent_data(allowance)
         .max_recv_data(LIMIT);
     let cfg = if v3 {
-        assert!(matches!(
-            profile,
-            Profile::V2 | Profile::V2Short | Profile::OriginBudget | Profile::OriginExact
-        ));
+        assert!(
+            matches!(profile, Profile::V2 | Profile::V2Short) || shape == RequestShape::OriginForm
+        );
         cfg.network(NetworkSetting::CompactV3)
     } else if matches!(profile, Profile::Bounded | Profile::BoundedShort) {
         cfg.network(NetworkSetting::BoundedGhash)
@@ -445,6 +454,14 @@ async fn measure_version(
             .max_recv_data_online(0)
             .max_sent_records(3)
             .max_recv_records_online(2),
+        // Finished, one application write and close_notify. Only the server's
+        // Finished needs an online tag before the deferred application data.
+        Profile::OriginTight | Profile::OriginTightExact => {
+            assert!(v3);
+            cfg.max_recv_data_online(0)
+                .max_sent_records(3)
+                .max_recv_records_online(1)
+        }
     }
     .build()
     .unwrap();
@@ -536,16 +553,17 @@ async fn measure_version(
         };
         assert_eq!(v.config().max_sent_data(), allowance);
         assert_eq!(v.config().max_recv_data(), LIMIT);
-        if matches!(profile, Profile::OriginBudget | Profile::OriginExact) {
+        if shape == RequestShape::OriginForm {
             let config = v.config();
             assert!(matches!(
                 (v3, config.network()),
                 (false, NetworkSetting::CompactV2) | (true, NetworkSetting::CompactV3)
             ));
-            let (sent, received) = if profile == Profile::OriginBudget {
-                (4, 3)
-            } else {
-                (3, 2)
+            let (sent, received) = match profile {
+                Profile::OriginBudget => (4, 3),
+                Profile::OriginExact => (3, 2),
+                Profile::OriginTight | Profile::OriginTightExact => (3, 1),
+                _ => unreachable!(),
             };
             assert_eq!(config.max_sent_records(), Some(sent));
             assert_eq!(config.max_recv_records_online(), Some(received));
@@ -708,6 +726,27 @@ async fn compare_compact_v3() {
 #[ignore = "runs paired combined CHUNITHM proofs against a local TLS fixture"]
 async fn compare_combined_chunithm() {
     compare_profiles("chunithm", &[Profile::OriginBudget, Profile::OriginExact]).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "compares combined CompactV3 record and request limits on both local fixtures"]
+async fn compare_combined_tight() {
+    use Profile::*;
+    tokio::time::timeout(Duration::from_secs(240), async {
+        for game in ["maimai", "chunithm"] {
+            for (baseline, tight) in [(OriginBudget, OriginTight), (OriginExact, OriginTightExact)]
+            {
+                let run = |profile| {
+                    measure_version(0..3, profile, *uuid::Uuid::new_v4().as_bytes(), true, game)
+                };
+                let before = run(baseline).await;
+                let after = run(tight).await;
+                assert!(after.setup < before.setup && after.total < before.total);
+            }
+        }
+    })
+    .await
+    .unwrap();
 }
 
 // Compare identical HTTP and disclosure plans with fresh, independent sessions.

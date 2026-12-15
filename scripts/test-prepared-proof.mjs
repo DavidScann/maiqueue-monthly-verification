@@ -8,20 +8,26 @@ import { createServer } from 'node:http';
 import { connect } from 'node:net';
 import { resolve } from 'node:path';
 import { createInterface } from 'node:readline';
-import { setTimeout as delay } from 'node:timers/promises';
 import { constants, createZstdCompress, zstdCompressSync, zstdDecompressSync } from 'node:zlib';
 import { build } from 'esbuild';
 import { chromium } from 'playwright';
 import { WebSocketServer } from 'ws';
+import { fixtureBridge } from './fixture-bridge.mjs';
+import { fixtureBudget } from './fixture-budget.mjs';
 import { setupStreamSizes } from './setup-stream-sizes.mjs';
 
 const slow = process.argv.includes('--slow');
+const legacyDeadline = process.argv.includes('--ten-minute');
+const disconnect = process.argv.includes('--disconnect');
 const serial = process.argv.includes('--serial');
+if (disconnect && slow && serial) throw Error('Slow disconnect trials require advance preparation');
 const sizes = process.argv.includes('--sizes');
 const zstd = process.argv.includes('--zstd');
 const singleCore = process.argv.includes('--single-core');
 const original = process.argv.includes('--original');
 const v3 = process.argv.includes('--v3');
+const tight = process.argv.includes('--tight');
+if (tight && !v3) throw Error('--tight requires --v3');
 if (original && v3) throw Error('--original and --v3 are mutually exclusive');
 const profile = original ? 'Latency' : v3 ? 'CompactV3' : 'CompactV2';
 const game = process.argv.includes('--chunithm') ? 'chunithm' : 'maimai';
@@ -35,6 +41,8 @@ const worker = await build({
   bundle: true,
   define: {
     __FIXTURE_PROFILE__: JSON.stringify(profile),
+    __FIXTURE_DISCONNECT__: JSON.stringify(disconnect),
+    __FIXTURE_TIGHT__: JSON.stringify(tight),
     __FIXTURE_SERIAL__: JSON.stringify(serial),
     __FIXTURE_SINGLE_CORE__: JSON.stringify(singleCore),
   },
@@ -96,7 +104,8 @@ const children = [],
   peers = {},
   results = {},
   routes = new Map();
-const report = (data) => console.log(JSON.stringify({ ...data, profile, serial, singleCore }));
+const report = (data) =>
+  console.log(JSON.stringify({ ...data, profile, serial, singleCore, tight, disconnect }));
 
 const streams = new Map();
 // Compare compression on already verified synthetic payloads. The one-shot
@@ -119,7 +128,12 @@ async function compressionStats(parts) {
   await finished;
   const compressed = Buffer.concat(chunks);
   assert.ok(zstdDecompressSync(compressed).equals(source));
-  return { raw: source.length, writes: parts.length, whole: whole.length, flushed: compressed.length };
+  return {
+    raw: source.length,
+    writes: parts.length,
+    whole: whole.length,
+    flushed: compressed.length,
+  };
 }
 async function startPeer(role, i) {
   const child = spawn(
@@ -132,6 +146,7 @@ async function startPeer(role, i) {
         TLSN_FIXTURE_ROLE: String(i),
         TLSN_FIXTURE_GAME: game,
         TLSN_FIXTURE_PROFILE: profile,
+        TLSN_FIXTURE_TIGHT: tight ? '1' : '0',
       },
       stdio: ['ignore', 'pipe', 'inherit'],
     },
@@ -156,58 +171,23 @@ async function startPeer(role, i) {
   for (const side of ['peer', 'origin']) routes.set('/' + side + '/' + role, peers[role][side]);
 }
 
-// A shared rate per direction plus propagation latency. Gaps block both
-// directions, including queued traffic. This models stalls on an open socket.
-const available = { up: 0, down: 0 };
-const bytes = { setup: { up: 0, down: 0 }, online: { up: 0, down: 0 } };
-let started,
-  session,
-  previous,
+let session,
   binding,
   checked = 0;
-const gaps = [
-  [45, 53],
-  [150, 162],
-  [265, 275],
-];
-const rate = 50_000;
-const proofLimit = 600_000;
-const ticketLimit = 1_800_000;
 const deadline = Promise.withResolvers();
-let proofTimer, timedUpload = 0;
-function startProof() {
-  clearTimeout(proofTimer);
-  timedUpload = 0;
-  if (checked === roles.length) return;
-  proofTimer = setTimeout(() => deadline.reject(Error('Fixture proof deadline exceeded')),
-    Math.min(proofLimit, ticketLimit - (performance.now() - started)));
-}
-function forward(setupBytes, direction, data, before, deliver) {
-  const active = started !== undefined;
-  bytes.setup[direction] += setupBytes;
-  bytes.online[direction] += data.length - setupBytes;
-  if (!active || !slow) {
-    deliver();
-    return Promise.resolve();
-  }
-  // The bridge buffers writes. Fail as soon as the queued payload alone
-  // makes the budget impossible. This is a bound, not an elapsed time.
-  if (direction === 'up' && (timedUpload += data.length) > (proofLimit * rate) / 8000) {
-    deadline.reject(Error('Queued upload exceeds 3.75 MB per proof at 50 kbps'));
-    return before;
-  }
-  const at = Math.max(performance.now(), available[direction]);
-  let end = at + (8000 * data.length) / rate;
-  for (const [a, b] of gaps) {
-    const left = started + a * 1000,
-      right = started + b * 1000;
-    if (end > left && at < right) end += right - Math.max(left, at);
-  }
-  available[direction] = end;
-  // Preserve FIFO order even if adjacent timers expire on the same tick.
-  const wait = delay(Math.ceil(end + 400 - performance.now()), undefined, { ref: false });
-  return Promise.all([before, wait]).then(deliver);
-}
+const budget = fixtureBudget({
+  slow,
+  legacyDeadline,
+  onExceeded(event) {
+    report(event);
+    const message =
+      event.reason === 'deadline'
+        ? 'Fixture proof deadline exceeded'
+        : 'Queued upload exceeds the 50 kbps budget';
+    deadline.reject(Error(message));
+  },
+});
+const { proofLimit, ticketLimit, bytes, forward } = budget;
 const http = createServer(async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   if (req.headers.host !== '127.0.0.1:' + http.address().port) {
@@ -217,9 +197,8 @@ const http = createServer(async (req, res) => {
   if (req.method === 'POST' && req.headers.origin === origin) {
     if (!session && req.url === '/begin') {
       session = randomUUID();
-      started = previous = performance.now();
-      startProof();
-      report({ event: 'begin', game, slow, version, setup: bytes.setup });
+      budget.begin(roles[checked]);
+      report({ event: 'begin', game, slow, version, proofLimit, ticketLimit, setup: bytes.setup });
       res.end(
         JSON.stringify({
           session,
@@ -244,22 +223,13 @@ const http = createServer(async (req, res) => {
         return;
       }
       binding = expected;
-      const now = performance.now();
-      if (now - previous > proofLimit || now - started > ticketLimit) {
+      const timing = budget.accept(roles[checked + 1]);
+      if (!timing) {
         res.writeHead(408).end();
         return;
       }
-      const proofMs = Math.round(now - previous);
-      report({
-        event: 'accepted',
-        role,
-        proofMs,
-        elapsedMs: Math.round(now - started),
-        online: bytes.online,
-      });
-      previous = now;
+      report({ event: 'accepted', role, ...timing, online: bytes.online });
       checked++;
-      startProof();
       res.writeHead(204).end();
       return;
     }
@@ -278,8 +248,10 @@ const http = createServer(async (req, res) => {
 });
 const sockets = new WebSocketServer({ server: http, perMessageDeflate: false });
 const online = new Set();
+const bridges = new Map();
 let origin, browser;
 sockets.on('connection', (ws, req) => {
+  if (req.headers.origin === origin && bridges.has(req.url)) return bridges.get(req.url).attach(ws);
   const port = routes.get(req.url);
   if (!port || req.headers.origin !== origin || (req.url.startsWith('/origin/') && !session))
     return ws.close();
@@ -292,7 +264,7 @@ sockets.on('connection', (ws, req) => {
   if (side === 'origin') online.add(role);
   // For advance preparation keep the historical /begin cutoff. In serial
   // mode each origin opens immediately after the corresponding setup.
-  const inSetup = () => serial ? !online.has(role) : !session;
+  const inSetup = () => (serial ? !online.has(role) : !session);
   const counter = side === 'peer' && setupStreamSizes();
   const sample = zstd && side === 'peer' && [];
   if (sample) samples.set(role, sample);
@@ -301,11 +273,28 @@ sockets.on('connection', (ws, req) => {
   tcp.setNoDelay(true);
   let upload = Promise.resolve(),
     download = Promise.resolve();
-  ws.on('message', (data) => {
+  const deliver = (data) => {
     const setupBytes = counter ? counter.add(data, inSetup()) : 0;
     if (sample) sample.push(data);
-    upload = forward(setupBytes, 'up', data, upload, () => tcp.write(data));
-  });
+    if (disconnect && side === 'peer') {
+      bytes.setup.up += setupBytes;
+      bytes.online.up += data.length - setupBytes;
+      tcp.write(data);
+    } else {
+      upload = forward(setupBytes, 'up', data, upload, () => {
+        tcp.write(data);
+      });
+    }
+  };
+  if (disconnect && side === 'peer') {
+    const bridge = fixtureBridge(tcp, deliver, inSetup, deadline.reject, budget, slow);
+    tcp.on('data', (data) => {
+      bytes[inSetup() ? 'setup' : 'online'].down += data.length;
+    });
+    bridges.set(req.url, bridge);
+    return bridge.attach(ws);
+  }
+  ws.on('message', deliver);
   tcp.on('data', (data) => {
     download = forward(inSetup() ? data.length : 0, 'down', data, download, () => ws.send(data));
   });
@@ -335,19 +324,34 @@ try {
         const timeout = setTimeout(() => reject(Error('Fixture stalled')), 2400000);
         worker.onerror = (e) => reject(Error(e.message));
         worker.onmessage = ({ data }) => {
-          console.log(JSON.stringify(data));
+          const { transport, ...details } = data;
+          console.log(JSON.stringify(details));
           if (data.event === 'done') {
             clearTimeout(timeout);
-            resolve();
+            resolve(transport);
           }
           if (data.event === 'error') reject(Error(data.message));
         };
       }),
     game,
   );
-  await Promise.race([run, deadline.promise]);
+  const transport = await Promise.race([run, deadline.promise]);
   assert.equal(checked, 3);
-  const elapsedMs = Math.round(performance.now() - started);
+  const { elapsedMs } = budget;
+  if (disconnect) {
+    const extra = { up: 0, down: 0 };
+    for (const role of roles) {
+      const result = bridges.get('/peer/' + role).check(transport[role]);
+      report({ event: 'reconnected', role, ...result });
+      for (const side of ['up', 'down']) extra[side] += result[side].control + result[side].resent;
+    }
+    report({
+      event: 'transport',
+      extra,
+      timedUpload: budget.ticketUpload,
+      attemptedUpload: bytes.setup.up + bytes.online.up + extra.up,
+    });
+  }
   if (sizes) {
     assert.equal(streams.size, roles.length);
     let total = 0;
@@ -375,7 +379,8 @@ try {
     elapsedMs,
   });
 } finally {
-  clearTimeout(proofTimer);
+  budget.close();
+  for (const bridge of bridges.values()) bridge.close();
   for (const child of children) child.kill();
   await browser?.close();
   for (const ws of sockets.clients) ws.terminate();

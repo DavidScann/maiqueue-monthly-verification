@@ -1,5 +1,6 @@
 // Loopback only. Keep the prepared proofs in separate, single-use sessions.
 import init, { initialize, Prover, supports_compact_mpc_v2 } from '/tlsn_wasm.js';
+import { fixtureSocket } from './fixture-socket.mjs';
 import { socket, proofTlsRelay } from '../packages/browser/src/transport';
 import { bindingPlan, canonicalCookies } from '../packages/browser/src/policy';
 import { proofFields } from '../packages/browser/src/proof-fields';
@@ -15,7 +16,8 @@ const connect = (path) => socket('ws://' + location.host + path);
 const get = (path) => fetch(path).then((r) => r.arrayBuffer());
 async function run() {
   // Restrict both the MPZ executor and Rayon in this synthetic worker only.
-  if (__FIXTURE_SINGLE_CORE__) Object.defineProperty(self.navigator, 'hardwareConcurrency', { value: 1 });
+  if (__FIXTURE_SINGLE_CORE__)
+    Object.defineProperty(self.navigator, 'hardwareConcurrency', { value: 1 });
   const cores = self.navigator.hardwareConcurrency;
   const rayon = __FIXTURE_SINGLE_CORE__ ? 1 : 2;
   report('workers', { cores, rayon });
@@ -28,25 +30,39 @@ async function run() {
   const game = self.name;
   if (!['maimai', 'chunithm'].includes(game)) throw Error('Unknown game');
   // The original profile lets TLSNotary derive both record limits.
-  const limits = profile === 'Latency'
-    ? { max_sent_data: 512, max_recv_data_online: 32 }
-    : {
-        max_sent_data: game === 'chunithm' ? 512 : 384,
-        max_sent_records: 4,
-        max_recv_records_online: 3,
-        max_recv_data_online: 0,
-      };
+  const limits =
+    profile === 'Latency'
+      ? { max_sent_data: 512, max_recv_data_online: 32 }
+      : {
+          max_sent_data: game === 'chunithm' ? 512 : 384,
+          max_sent_records: 4,
+          max_recv_records_online: 3,
+          max_recv_data_online: 0,
+        };
+  // The native fixture recomputes these budgets from its independent HTTP
+  // images. One GET, 32 bytes of headroom, rounded up to a 16-byte AES block.
+  const budgets = game === 'chunithm' ? [512, 496, 512] : [320, 304, 336];
+  const transport = {};
   async function prepare(role) {
     const prover = new Prover({
       mode: 'Mpc',
       server_name: 'test-server.io',
       root_certs: [ca],
       ...limits,
+      ...(__FIXTURE_TIGHT__ && {
+        max_sent_data: budgets[roles.indexOf(role)],
+        max_sent_records: 3,
+        max_recv_records_online: 1,
+      }),
       max_recv_data: 65536,
       network: profile,
       defer_decryption_from_start: true,
     });
-    const io = await connect('/peer/' + role);
+    const path = '/peer/' + role;
+    const io = __FIXTURE_DISCONNECT__
+      ? fixtureSocket(path, (error) => report('error', { message: String(error) }))
+      : await connect(path);
+    if (__FIXTURE_DISCONNECT__) transport[role] = io.stats;
     await prover.setup(io);
     report('prepared', { role, sent: io.sentBytes, memory: instance.memory.buffer.byteLength });
     return { prover, io };
@@ -54,7 +70,9 @@ async function run() {
   // Serial runs include all setup inside the timer and only hold one prover.
   const sessions = new Map();
   if (!serial) for (const role of roles) sessions.set(role, await prepare(role));
-  const { session, cookie, paths } = await fetch('/begin', { method: 'POST' }).then((r) => r.json());
+  const { session, cookie, paths } = await fetch('/begin', { method: 'POST' }).then((r) =>
+    r.json(),
+  );
   if (canonicalCookies(cookie, game) !== cookie) throw Error('Unexpected proof cookie');
   const blinder = crypto.getRandomValues(new Uint8Array(16));
   const bytes = (input) => new TextEncoder().encode(input);
@@ -96,6 +114,6 @@ async function run() {
     prover.free();
     report('verified', { role, memory: instance.memory.buffer.byteLength });
   }
-  report('done');
+  report('done', __FIXTURE_DISCONNECT__ ? { transport } : {});
 }
 run().catch((error) => report('error', { message: String(error) }));

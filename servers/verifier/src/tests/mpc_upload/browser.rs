@@ -52,6 +52,10 @@ async fn browser_peer() {
     let i: usize = index.parse().unwrap();
     let game = std::env::var("TLSN_FIXTURE_GAME").unwrap_or_else(|_| "maimai".to_owned());
     let profile = std::env::var("TLSN_FIXTURE_PROFILE").unwrap_or_else(|_| "CompactV2".to_owned());
+    let tight = std::env::var("TLSN_FIXTURE_TIGHT").as_deref() == Ok("1");
+    if tight {
+        assert_eq!(profile, "CompactV3", "tight limits require CompactV3");
+    }
     let (path, cookie, compact_budget, f) = match game.as_str() {
         "maimai" => (
             PATHS[i],
@@ -103,7 +107,12 @@ async fn browser_peer() {
         "CompactV3" => {
             assert!(matches!(config.network(), NetworkSetting::CompactV3));
             assert!(!supported_managed_mpc(config));
-            (compact_budget, Some(4), Some(3), 0)
+            if tight {
+                let budget = (f.sent.len() + 32).next_multiple_of(16);
+                (budget, Some(3), Some(1), 0)
+            } else {
+                (compact_budget, Some(4), Some(3), 0)
+            }
         }
         _ => panic!("unknown fixture profile"),
     };
