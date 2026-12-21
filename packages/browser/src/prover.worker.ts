@@ -19,6 +19,7 @@ import {
 } from './policy';
 import { socket, websocketUrl } from './transport';
 import { PrivateSession } from './private-session';
+import { authorizeUrl, callbackUrl, isProvider, signinUrl, type Provider } from './social';
 import { loadWasm, type WasmAssets, type LoadProgress } from './wasm-loader';
 declare const __TLSN_WASM__: WasmAssets;
 // TLS, credentials, plaintext game cookies and equality blinder stay in the worker.
@@ -141,33 +142,38 @@ async function request(url: string, method = 'GET', body?: string) {
     lastGamePage = Date.now();
   return page;
 }
+// One HTTP exchange with the session's cookies. Redirects are left to the caller.
+async function exchange(url: string, method: string, body?: string) {
+  // A reused relay skips registration, so check the ticket on every hop.
+  if (Date.now() >= expiresAt) throw relayFailure({ code: 'expired' });
+  const parsed = allowedUrl(url, game);
+  const cookie = await jar.getCookieString(url);
+  const headers: Record<string, string> = { 'User-Agent': UA, Accept: 'text/html' };
+  if (cookie) headers.Cookie = cookie;
+  if (method === 'POST') {
+    headers['Content-Type'] = 'application/x-www-form-urlencoded';
+    headers.Origin = new URL(current || url).origin;
+    headers.Referer = current || url;
+  }
+  let response;
+  // Keep transport failures distinct from invalid credentials, rating and plays.
+  try {
+    response = await privateSession.request(parsed, { method, headers, body });
+  } catch (error) {
+    throw relayFailure(error);
+  }
+  for (const [name, value] of response.headers)
+    if (name === 'set-cookie') await jar.setCookie(value, url);
+  return { response, location: response.headers.find(([k]) => k === 'location')?.[1] };
+}
 async function requestOnce(
   url: string,
   method = 'GET',
   body?: string,
 ): Promise<{ url: string; status: number; html: string }> {
   for (let redirects = 0; redirects < 12; redirects++) {
-    // A reused relay skips registration, so check the ticket on every hop.
-    if (Date.now() >= expiresAt) throw relayFailure({ code: 'expired' });
     const parsed = allowedUrl(url, game);
-    const cookie = await jar.getCookieString(url);
-    const headers: Record<string, string> = { 'User-Agent': UA, Accept: 'text/html' };
-    if (cookie) headers.Cookie = cookie;
-    if (method === 'POST') {
-      headers['Content-Type'] = 'application/x-www-form-urlencoded';
-      headers.Origin = new URL(current || url).origin;
-      headers.Referer = current || url;
-    }
-    let response;
-    // Keep transport failures distinct from invalid credentials, rating and plays.
-    try {
-      response = await privateSession.request(parsed, { method, headers, body });
-    } catch (error) {
-      throw relayFailure(error);
-    }
-    for (const [name, value] of response.headers)
-      if (name === 'set-cookie') await jar.setCookie(value, url);
-    const location = response.headers.find(([k]) => k === 'location')?.[1];
+    const { response, location } = await exchange(url, method, body);
     if ([301, 302, 303, 307, 308].includes(response.status) && location) {
       const next = allowedUrl(new URL(location, url).href, game);
       if (method === 'POST' && [307, 308].includes(response.status)) {
@@ -245,7 +251,9 @@ async function submit(url: string, fields: Record<string, string>) {
   )
     throw Error('Unsupported login form');
   // Never replay credentials. A displaced session is handled after sign-in.
-  const result = await requestOnce(url, 'POST', new URLSearchParams(fields).toString());
+  return signedIn(await requestOnce(url, 'POST', new URLSearchParams(fields).toString()));
+}
+function signedIn(result: { url: string; status: number; html: string }) {
   const cfg = GAMES[game];
   playerRating = '';
   if (result.url === 'https://' + cfg.host + cfg.home + 'home/' && result.status === 200) {
@@ -253,6 +261,40 @@ async function submit(url: string, fields: Record<string, string>) {
     catch { /* Let eligibility read the canonical page once if needed. */ }
   }
   return result;
+}
+let social: { provider: Provider; authorize: string } | undefined;
+async function startSocial(provider: Provider) {
+  if (!isProvider(provider)) throw Error('Unsupported login form');
+  // SEGA allows one callback per session, so every attempt starts a new one.
+  await resetSession();
+  const page = await openLogin();
+  if (new URL(page.url).hostname !== AUTH_HOST) throw Error('SEGA did not open its sign-in page. Try again. (code SNS-START)');
+  const { response, location } = await exchange(signinUrl(provider), 'POST',
+    new URLSearchParams({ retention: '1', sns: provider }).toString());
+  if (![302, 303].includes(response.status) || !location) {
+    requireAvailable({ url: signinUrl(provider), status: response.status, html: response.body });
+    throw Error('SEGA did not start this sign-in. Try again. (code SNS-START)');
+  }
+  social = { provider, authorize: authorizeUrl(provider, location) };
+  return { page, authorize: social.authorize };
+}
+async function finishSocial(pasted: string) {
+  if (!social) throw Error('Open the sign-in page first. (code SNS-START)');
+  const url = callbackUrl(social.provider, pasted, social.authorize);
+  social = undefined;
+  // The code works once. A fresh connection avoids the idle-reuse GET retry.
+  await privateSession.close();
+  let result;
+  try { result = await requestOnce(url); }
+  catch (error) {
+    // SEGA answers 500 when the callback no longer matches a sign-in session.
+    if (isUnavailable(error) && /\(HTTP 500\)/.test((error as Error).message))
+      throw Error('SEGA did not accept this sign-in. The code may have expired or been used already. Try again. (code SNS-REFUSED)');
+    throw error;
+  }
+  if (new URL(result.url).hostname !== GAMES[game].host)
+    throw Error('SEGA did not accept this sign-in. The code may have expired or been used already, or the account may need an extra step on SEGA’s site. Try again. (code SNS-REFUSED)');
+  return signedIn(result);
 }
 async function records() {
   return request(`https://${GAMES[game].host}${GAMES[game].records}`);
@@ -543,6 +585,7 @@ async function eligibility() {
 }
 async function clear() {
   await privateSession.close();
+  social = undefined;
   reportDiagnostic = undefined;
   selectedError = undefined;
   lastSelection = null;
@@ -569,6 +612,7 @@ async function snapshot(summary: string) {
 }
 async function resetSession() {
   await privateSession.close();
+  social = undefined;
   jar = new CookieJar();
   current = '';
   lastSelection = null;
@@ -625,7 +669,8 @@ function serial<A extends unknown[], T>(operation: (...args: A) => Promise<T>) {
   };
 }
 Comlink.expose({
-  init: serial(init), openLogin: serial(openLogin), submit: serial(submit), records: serial(records),
+  init: serial(init), openLogin: serial(openLogin), submit: serial(submit),
+  startSocial: serial(startSocial), finishSocial: serial(finishSocial), records: serial(records),
   snapshot: serial(snapshot), resume: serial(resume),
   select: serial(select), eligibility: serial(eligibility), prove: serial(prove), clear: serial(clear),
 });

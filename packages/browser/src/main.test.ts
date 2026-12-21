@@ -6,6 +6,8 @@ const { api, terminate } = vi.hoisted(() => ({
     init: vi.fn(),
     openLogin: vi.fn(),
     submit: vi.fn(),
+    startSocial: vi.fn(),
+    finishSocial: vi.fn(),
     records: vi.fn(),
     eligibility: vi.fn(),
     select: vi.fn(),
@@ -100,7 +102,7 @@ describe("simplified verification page", () => {
       document.querySelector(".challenge-heading .eyebrow")?.textContent,
     ).toBe("play verification");
     expect(document.querySelector('#companion, a[href*="/companion"]')).toBeNull();
-    expect($("login").textContent).toContain("social login and interactive");
+    expect($("login").textContent).toContain("extra sign-in checks on");
     await signIn();
     expect(($("password") as HTMLInputElement).value).toBe("");
     expect($("scan-log").textContent).toContain("99.7376%");
@@ -441,5 +443,50 @@ describe('managed verification reloads', () => {
     expect(api.resume).not.toHaveBeenCalled();
     expect($('approval').hidden).toBe(true);
     expect(sessionStorage.getItem(slot)).toBe('sealed');
+  });
+});
+
+describe("social sign-in", () => {
+  const address = "https://lng-tgk-aime-gw.am-all.net/common_auth/line/success?code=one-time-code&state=st";
+  const loginHtml = '<form id="sidForm" action="https://lng-tgk-aime-gw.am-all.net/common_auth/login/sid"></form>';
+  const paste = (value: string) => {
+    ($("social-address") as HTMLInputElement).value = value;
+    $("social-return").dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+  };
+  beforeEach(async () => {
+    api.startSocial.mockResolvedValue({
+      page: { status: 200, url: "https://lng-tgk-aime-gw.am-all.net/common_auth/login", html: loginHtml },
+      authorize: "https://access.line.me/dialog/oauth/weblogin?state=st",
+    });
+    api.finishSocial.mockResolvedValue({ status: 200, url: "https://maimaidx-eng.com/maimai-mobile/home/", html: "" });
+    document.querySelector<HTMLButtonElement>('[data-social="line"]')!.click();
+    await vi.waitFor(() => expect($("social-return").hidden).toBe(false));
+  });
+  it("links to the provider, then scans after the address is pasted", async () => {
+    const link = $("social-open") as HTMLAnchorElement;
+    expect(link.href).toBe("https://access.line.me/dialog/oauth/weblogin?state=st");
+    expect(link.rel).toContain("noopener");
+    expect(link.textContent).toContain("LINE");
+    paste(address);
+    await vi.waitFor(() => expect($("approval").hidden).toBe(false));
+    expect(api.finishSocial).toHaveBeenCalledWith(address);
+    expect(($("social-address") as HTMLInputElement).value).toBe("");
+    expect($("scan-log").textContent + $("report-text").textContent!).not.toContain("one-time-code");
+  });
+  it("keeps the step open after a wrong address", async () => {
+    paste("https://access.line.me/");
+    await vi.waitFor(() => expect($("error").textContent).toContain("SNS-PASTE"));
+    expect(api.finishSocial).not.toHaveBeenCalled();
+    expect($("social-return").hidden).toBe(false);
+    expect($("login").hidden).toBe(false);
+  });
+  it("returns to a fresh sign-in form when SEGA refuses the code", async () => {
+    api.finishSocial.mockRejectedValueOnce(Error("SEGA did not accept this sign-in. (code SNS-REFUSED)"));
+    paste(address);
+    await vi.waitFor(() => expect($("error").textContent).toContain("SNS-REFUSED"));
+    expect($("login").hidden).toBe(false);
+    expect($("social-return").hidden).toBe(true);
+    expect(api.openLogin).toHaveBeenCalledTimes(2);
+    expect($("report-text").textContent).not.toContain("one-time-code");
   });
 });

@@ -6,6 +6,7 @@ import * as Comlink from "comlink";
 import "./style.css";
 import { proofRoles, proofLabels, proofMessages, type ProofProgress } from "./proof-progress";
 import { allowedUrl, type Game } from "./policy";
+import { PROVIDERS, callbackUrl, isProvider, type Provider } from "./social";
 import {
   findBestPlay,
   eligiblePlay,
@@ -234,7 +235,7 @@ function loginPage(page: { url: string; status: number; html: string }) {
   if (!element) {
     if (page.url.includes("common_auth"))
       throw Error(
-        "This sign-in needs an interactive challenge that is not supported yet. Only SEGA ID and password sign-in is currently supported.",
+        "This sign-in needs an interactive challenge that is not supported yet.",
       );
     return false;
   }
@@ -306,8 +307,68 @@ $("credentials").onsubmit = (event) => {
     const page = await api.submit(form.url, { ...form.fields, sid, password });
     if (loginPage(page))
       throw Error(
-        "SEGA did not accept this sign-in. Check your SEGA ID and password. Social login is not supported yet.",
+        "SEGA did not accept this sign-in. Check your SEGA ID and password.",
       );
+    await list();
+  });
+};
+let social: { provider: Provider; authorize: string } | undefined;
+function resetSocial() {
+  social = undefined;
+  $<HTMLInputElement>("social-address").value = "";
+  $("social-open").removeAttribute("href");
+  $("social-return").hidden = true;
+}
+// Return to a usable sign-in form. A used-up SEGA session needs a new one.
+async function reopenLogin() {
+  resetSocial();
+  try { loginPage(await api.openLogin()); } catch { /* Keep the original error. */ }
+  if (!stopped) show("login");
+}
+document.querySelectorAll<HTMLButtonElement>("[data-social]").forEach((button) => {
+  button.onclick = () => void run(async () => {
+    const provider = button.dataset.social;
+    if (!isProvider(provider)) return;
+    const { label } = PROVIDERS[provider];
+    resetSocial();
+    at("signin");
+    activity(`preparing ${label} sign-in`);
+    try {
+      const started = await api.startSocial(provider);
+      if (stopped) return;
+      loginPage(started.page);
+      social = { provider, authorize: started.authorize };
+    } catch (error) {
+      if (!stopped) await reopenLogin();
+      throw error;
+    }
+    document.querySelectorAll("[data-social-name]").forEach((node) => { node.textContent = label; });
+    $<HTMLAnchorElement>("social-open").href = social.authorize;
+    $("social-return").hidden = false;
+    show("login");
+    $("social-open").focus();
+  });
+});
+$("social-return").onsubmit = (event) => {
+  event.preventDefault();
+  void run(async () => {
+    if (!social) throw Error("Open the sign-in page first. (code SNS-START)");
+    const input = $<HTMLInputElement>("social-address");
+    const pasted = input.value;
+    input.value = "";
+    at("signin");
+    // A wrong paste keeps the sign-in open: nothing has been sent to SEGA yet.
+    callbackUrl(social.provider, pasted, social.authorize);
+    activity("signing in");
+    notice("connecting to SEGA over encrypted TLS…");
+    claimSession();
+    try {
+      await api.finishSocial(pasted);
+    } catch (error) {
+      if (!stopped) await reopenLogin();
+      throw error;
+    }
+    resetSocial();
     await list();
   });
 };
@@ -431,6 +492,7 @@ $("cancel").onclick = () => {
   stopActivity();
   stopWorker();
   $<HTMLInputElement>("password").value = "";
+  $<HTMLInputElement>("social-address").value = "";
   location.href = $<HTMLAnchorElement>("return").href;
 };
 async function prepare() {

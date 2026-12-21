@@ -23,6 +23,21 @@
 - **Native companion** uses a WebView and OS cookie storage for game sign-in.
   The WebView and platform control native cookie retention. Native login can load the game/provider's own resources.
 
+## Social sign-in
+
+The browser worker starts the X, Facebook or LINE sign-in in its own SEGA session
+and shows the provider's link. The player signs in on the provider's site in a
+separate tab, so the verifier never receives the provider password or cookies.
+SEGA's callback page opens in that tab without the worker's session. The player
+copies its address back. The page passes it to the worker, which sends the
+one-time code to SEGA over the same private TLS as a password. The address is
+cleared from the field and is not stored, logged or included in failure reports.
+
+Anyone holding an unused callback address could sign in to that player's game
+account. SEGA sends no per-attempt `state` for LINE or Facebook, so the verifier
+cannot tell whose sign-in an address came from. Players should only paste an
+address they opened themselves and never share one.
+
 ## Managed verification
 
 ### Same-tab recovery
