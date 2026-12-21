@@ -343,3 +343,5 @@ footer {
 #social-return li strong { color: var(--foreground); }
 #social-open b { font-weight: inherit; }
 #social-finish { margin-top: 24px; }
+#login button, #login .button { display: flex; width: min(100%, 240px); margin-inline: auto; text-align: center; }
+#login button span, #login .button span { margin-left: 0; }
