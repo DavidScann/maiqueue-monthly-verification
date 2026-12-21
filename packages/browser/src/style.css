@@ -336,12 +336,37 @@ footer {
 .social h3, .sega-id h3 { font-size: 13px; line-height: 1.6; margin: 0 0 12px; }
 .sega-id { margin-top: 28px; padding-top: 22px; border-top: 1px solid color-mix(in srgb, var(--border) 30%, transparent); }
 .sega-id label:first-child { margin-top: 0; }
-.social-options button[aria-pressed="true"] { border-color: var(--foreground); font-weight: 700; }
-#social-return { margin-top: 24px; }
-#social-return ol { margin: 0 0 16px; padding-left: 20px; font-size: 12px; line-height: 1.8; }
-#social-return li + li { margin-top: 6px; }
-#social-return li strong { color: var(--foreground); }
-#social-open b { font-weight: inherit; }
-#social-finish { margin-top: 24px; }
-#login button, #login .button { display: flex; width: min(100%, 240px); margin-inline: auto; text-align: center; }
-#login button span, #login .button span { margin-left: 0; }
+#login button, #login .button, #social button, #social .button { display: flex; width: min(100%, 240px); margin-inline: auto; text-align: center; }
+#login button span, #login .button span, #social button span, #social .button span { margin-left: 0; }
+#social .text-button { width: auto; margin: -8px 0 12px; padding: 0; border: 0; background: none; color: var(--muted-foreground); font-weight: 400; }
+#social h2:focus { outline: none; }
+#social h3 { font-size: 13px; line-height: 1.6; margin: 0 0 12px; text-align: center; }
+#social-ready > * + * { margin-top: 10px; }
+#social-wait { text-align: center; margin: 0; min-height: 44px; }
+#social-return { margin-top: 24px; padding-top: 22px; border-top: 1px solid color-mix(in srgb, var(--border) 30%, transparent); }
+.guide { list-style: none; counter-reset: step; margin: 0 0 24px; padding: 0; }
+.guide li { counter-increment: step; display: grid; grid-template-columns: 120px 1fr; gap: 16px; align-items: center; }
+.guide li + li { margin-top: 18px; }
+.guide svg { display: block; width: 120px; height: 80px; border-radius: 8px; background: var(--secondary); }
+.guide strong { display: block; font-size: 13px; line-height: 1.5; }
+.guide strong::before { content: counter(step) ". "; }
+.guide p { margin: 4px 0 0; font-size: 12px; line-height: 1.6; color: var(--muted-foreground); }
+.guide [data-art] { display: none; }
+#social[data-provider="twitter"] [data-art="twitter"],
+#social[data-provider="facebook"] [data-art="facebook"],
+#social[data-provider="line"] [data-art="line"] { display: inline; }
+.guide .shell { fill: var(--card); stroke: var(--primary); stroke-width: 1.5; }
+.guide .faint { fill: var(--muted-foreground); opacity: 0.35; }
+.guide .action { fill: var(--primary); }
+.guide .code { stroke: var(--muted-foreground); stroke-width: 3; stroke-linecap: round; opacity: 0.6; }
+.guide .pick { fill: var(--primary); }
+.guide .pick-text { stroke: var(--primary-foreground); stroke-width: 3; stroke-linecap: round; }
+.guide .brand-x { fill: #000; }
+.guide .brand-f { fill: #1877f2; }
+.guide .brand-l { fill: #06c755; }
+.guide .mark { fill: none; stroke: #fff; stroke-width: 3; }
+.guide .mark-fill { fill: #fff; }
+@media (max-width: 380px) {
+  .guide li { grid-template-columns: 90px 1fr; gap: 12px; }
+  .guide svg { width: 90px; height: 60px; }
+}

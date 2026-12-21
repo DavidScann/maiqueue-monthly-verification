@@ -19,6 +19,7 @@ beforeEach(async () => {
     if (u.href === HOME) return page('', [['location', AUTH + 'login?site_id=maimaidxex']], 302);
     if (u.pathname === '/common_auth/login') return page('<form id="sidForm"></form>', [['set-cookie', `JSESSIONID=s${++session}; Path=/common_auth; Secure; HttpOnly`]]);
     if (u.pathname === '/common_auth/facebook/signin') return page('', [['location', 'https://facebook.com/dialog/oauth?client_id=1']], 302);
+    if (u.pathname === '/common_auth/login/sid') return page('<form id="sidForm"></form>');
     if (u.pathname === '/common_auth/facebook/success') return finish();
     if (u.href === HOME + '?ssid=1') return page('<p>home</p>', [['set-cookie', 'userId=player; Path=/; Secure']]);
     throw Error('unexpected ' + u.href);
@@ -32,8 +33,7 @@ beforeEach(async () => {
 describe('social sign-in worker', () => {
   it('redeems the pasted code once, in the session that started the sign-in', async () => {
     const started = await h.api.startSocial('facebook');
-    expect(started.authorize).toBe('https://facebook.com/dialog/oauth?client_id=1');
-    expect(started.page.html).toContain('sidForm');
+    expect(started).toBe('https://facebook.com/dialog/oauth?client_id=1');
     expect(sent.at(-1)).toMatchObject({ method: 'POST', body: 'retention=1&sns=facebook', cookie: 'JSESSIONID=s1' });
     const result = await h.api.finishSocial(AUTH + 'facebook/success?code=one-time#_=_');
     expect(result.url).toBe(HOME + '?ssid=1');
@@ -57,6 +57,15 @@ describe('social sign-in worker', () => {
       await h.api.startSocial('facebook');
       await expect(h.api.finishSocial(AUTH + 'facebook/success?code=used')).rejects.toThrow('SNS-REFUSED');
     });
+  it('gives the SEGA ID form a new session after an abandoned attempt', async () => {
+    await h.api.openLogin();
+    await h.api.startSocial('facebook');
+    await h.api.submit(AUTH + 'login/sid', { sid: 'a', password: 'b' });
+    expect(sent.at(-1)).toMatchObject({ method: 'POST', cookie: 'JSESSIONID=s3' });
+    const before = sent.length;
+    await h.api.submit(AUTH + 'login/sid', { sid: 'a', password: 'b' });
+    expect(sent.length).toBe(before + 1);
+  });
   it('starts every attempt in a new SEGA session', async () => {
     await h.api.startSocial('facebook');
     await h.api.startSocial('facebook');

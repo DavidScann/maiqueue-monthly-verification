@@ -59,39 +59,6 @@
             <button type="button" class="secondary" data-social="facebook">Facebook</button>
             <button type="button" class="secondary" data-social="line">LINE</button>
           </div>
-          <form id="social-return" autocomplete="off" hidden>
-            <h3>before you go</h3>
-            <ol>
-              <li>sign in with <b data-social-name></b> in the new tab.</li>
-              <li>you’ll end on a SEGA page that looks broken. that’s expected.</li>
-              <li><strong>copy that page’s address</strong>, then come back to this tab.</li>
-            </ol>
-            <a id="social-open" class="button" target="_blank" rel="noopener noreferrer"
-              ><span>got it, open <b data-social-name></b></span> <span aria-hidden="true">↗</span></a
-            >
-            <div id="social-finish" hidden>
-              <h3>back with the address?</h3>
-              <button id="social-paste" type="button">paste and continue</button>
-              <div id="social-manual" hidden>
-                <label
-                  >address of the SEGA page<input
-                    id="social-address"
-                    inputmode="url"
-                    autocapitalize="none"
-                    autocorrect="off"
-                    spellcheck="false"
-                    placeholder="https://lng-tgk-aime-gw.am-all.net/…"
-                    required
-                /></label>
-                <button type="submit">continue <span aria-hidden="true">↗</span></button>
-              </div>
-              <p class="subtle">
-                that address can sign in to your game account until it’s used. never
-                send it to anyone. if the game’s site opened instead, try again in a
-                private window.
-              </p>
-            </div>
-          </form>
         </div>
         <div class="sega-id">
           <h3>login with SEGA ID</h3>
@@ -129,6 +96,65 @@
           encrypted until the link expires. use “clear login and leave” to remove
           them on a shared device. your password is never saved by the verifier.
         </p>
+      </section>
+      <section id="social" aria-labelledby="social-title" hidden>
+        <button id="social-back" type="button" class="text-button">← back to sign-in</button>
+        <h2 id="social-title" tabindex="-1">sign in with <span data-social-name></span></h2>
+        <ol class="guide">
+          <li>
+            <svg viewBox="0 0 120 80" aria-hidden="true" focusable="false"><rect class="shell" x="32" y="4" width="56" height="72" rx="8"/><g data-art="twitter"><rect class="brand-x" x="47" y="14" width="26" height="26" rx="6"/><path class="mark" d="M54 21l12 12M66 21L54 33"/></g><g data-art="facebook"><circle class="brand-f" cx="60" cy="27" r="13"/><path class="mark" d="M64 20h-1.500q-3 0-3 3.500V40M55.500 28.500h8"/></g><g data-art="line"><rect class="brand-l" x="47" y="14" width="26" height="26" rx="7"/><path class="mark-fill" d="M60 19c-5.500 0-9.500 3.200-9.500 7.200 0 3.700 3.300 6.500 7.800 7.100.9.200.8 1 .5 2.700 4.500-2.200 10.700-5.600 10.700-9.800 0-4-4-7.200-9.500-7.200z"/></g><rect class="faint" x="42" y="47" width="36" height="4" rx="2"/><rect class="action" x="42" y="57" width="36" height="10" rx="5"/></svg>
+            <div>
+              <strong>sign in</strong>
+              <p id="social-step-open"></p>
+            </div>
+          </li>
+          <li>
+            <svg viewBox="0 0 120 80" aria-hidden="true" focusable="false"><rect class="shell" x="12" y="8" width="96" height="64" rx="7"/><rect class="faint" x="20" y="15" width="80" height="9" rx="4.500"/><path class="code" d="M22 36h6M32 36h30M22 45h6M32 45h44M22 54h6M32 54h22"/></svg>
+            <div>
+              <strong>stop at the page that looks broken</strong>
+              <p>SEGA shows a line of code or an error. that’s expected.</p>
+            </div>
+          </li>
+          <li>
+            <svg viewBox="0 0 120 80" aria-hidden="true" focusable="false"><rect class="shell" x="12" y="8" width="96" height="64" rx="7"/><rect class="pick" x="18" y="13" width="84" height="14" rx="7"/><path class="pick-text" d="M26 20h56"/><rect class="shell" x="51" y="39" width="17" height="21" rx="3"/><rect class="action" x="57" y="45" width="17" height="21" rx="3"/></svg>
+            <div>
+              <strong>copy its address and come back</strong>
+              <p id="social-step-copy"></p>
+            </div>
+          </li>
+        </ol>
+        <p id="social-wait" class="subtle" role="status">getting your sign-in link…</p>
+        <div id="social-ready" hidden>
+          <a id="social-open" class="button" target="_blank" rel="noopener noreferrer"
+            ><span>open <span data-social-name></span></span> <span aria-hidden="true">↗</span></a
+          >
+          <button id="social-copy" type="button" class="secondary">copy sign-in link</button>
+          <label id="social-link-field" hidden
+            >sign-in link<input id="social-link" readonly
+          /></label>
+        </div>
+        <form id="social-return" autocomplete="off" hidden>
+          <h3>copied SEGA’s address?</h3>
+          <button id="social-paste" type="button">paste and continue</button>
+          <div id="social-manual" hidden>
+            <label
+              >address of the SEGA page<input
+                id="social-address"
+                inputmode="url"
+                autocapitalize="none"
+                autocorrect="off"
+                spellcheck="false"
+                placeholder="https://lng-tgk-aime-gw.am-all.net/…"
+                required
+            /></label>
+            <button type="submit">continue <span aria-hidden="true">↗</span></button>
+          </div>
+          <p class="subtle">
+            that address can sign in to your game account until it’s used. never
+            send it to anyone. if the game’s site opened instead, go back and try
+            again in a private window.
+          </p>
+        </form>
       </section>
       <section id="approval" hidden>
         <h2>your highest available play</h2>

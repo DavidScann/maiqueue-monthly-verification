@@ -448,65 +448,95 @@ describe('managed verification reloads', () => {
 
 describe("social sign-in", () => {
   const address = "https://lng-tgk-aime-gw.am-all.net/common_auth/line/success?code=one-time-code&state=st";
-  const loginHtml = '<form id="sidForm" action="https://lng-tgk-aime-gw.am-all.net/common_auth/login/sid"></form>';
+  const link = "https://access.line.me/dialog/oauth/weblogin?state=st";
+  const pick = (name = "line") => document.querySelector<HTMLButtonElement>(`[data-social="${name}"]`)!.click();
+  const ready = () => vi.waitFor(() => expect($("social-ready").hidden).toBe(false));
+  const browser = (extra: object = {}) => vi.stubGlobal("navigator", { onLine: true, userAgent: "", ...extra });
   const paste = (value: string) => {
     ($("social-address") as HTMLInputElement).value = value;
     $("social-return").dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
   };
-  beforeEach(async () => {
-    api.startSocial.mockResolvedValue({
-      page: { status: 200, url: "https://lng-tgk-aime-gw.am-all.net/common_auth/login", html: loginHtml },
-      authorize: "https://access.line.me/dialog/oauth/weblogin?state=st",
-    });
-    api.finishSocial.mockResolvedValue({ status: 200, url: "https://maimaidx-eng.com/maimai-mobile/home/", html: "" });
-    document.querySelector<HTMLButtonElement>('[data-social="line"]')!.click();
-    await vi.waitFor(() => expect($("social-return").hidden).toBe(false));
+  beforeEach(() => {
+    browser();
+    api.startSocial.mockReset().mockResolvedValue(link);
+    api.finishSocial.mockReset().mockResolvedValue({ status: 200, url: "https://maimaidx-eng.com/maimai-mobile/home/", html: "" });
   });
-  it("links to the provider, then scans after the address is pasted", async () => {
-    const link = $("social-open") as HTMLAnchorElement;
-    expect(link.href).toBe("https://access.line.me/dialog/oauth/weblogin?state=st");
-    expect(link.rel).toContain("noopener");
-    expect(link.textContent).toContain("LINE");
-    paste(address);
-    await vi.waitFor(() => expect($("approval").hidden).toBe(false));
-    expect(api.finishSocial).toHaveBeenCalledWith(address);
-    expect(($("social-address") as HTMLInputElement).value).toBe("");
-    expect($("scan-log").textContent + $("report-text").textContent!).not.toContain("one-time-code");
-  });
-  it("reminds first, offers the way back after leaving, and pastes with one tap", async () => {
-    expect($("social-return").textContent).toContain("copy that page’s address");
-    expect($("social-finish").hidden).toBe(true);
+  it("shows a guide for the chosen site, then scans after one tap to paste", async () => {
+    pick();
+    expect($("login").hidden).toBe(true);
+    expect($("social").dataset.provider).toBe("line");
+    expect($("social-title").textContent).toBe("sign in with LINE");
+    await ready();
+    expect(($("social-open") as HTMLAnchorElement).href).toBe(link);
+    expect(($("social-open") as HTMLAnchorElement).rel).toContain("noopener");
+    expect($("social-return").hidden).toBe(true);
     $("social-open").dispatchEvent(new Event("click", { cancelable: true }));
-    expect($("social-finish").hidden).toBe(false);
-    expect($("social-manual").hidden).toBe(true);
-    const readText = vi.fn().mockResolvedValue(address);
-    vi.stubGlobal("navigator", { clipboard: { readText }, onLine: true, userAgent: "" });
+    expect($("social-return").hidden).toBe(false);
+    browser({ clipboard: { readText: vi.fn().mockResolvedValue(address) } });
     $("social-paste").click();
     await vi.waitFor(() => expect($("approval").hidden).toBe(false));
-    expect(readText).toHaveBeenCalledTimes(1);
     expect(api.finishSocial).toHaveBeenCalledWith(address);
+    expect($("scan-log").textContent + $("report-text").textContent!).not.toContain("one-time-code");
   });
-  it("falls back to a field when the clipboard can't be read", async () => {
-    vi.stubGlobal("navigator", { clipboard: { readText: vi.fn().mockRejectedValue(Error("denied")) }, onLine: true, userAgent: "" });
+  it("goes back at once and ignores the abandoned link", async () => {
+    let answer: (value: string) => void = () => {};
+    api.startSocial.mockImplementationOnce(() => new Promise(resolve => { answer = resolve; }));
+    pick("facebook");
+    $("social-back").click();
+    expect($("login").hidden).toBe(false);
+    expect($("social").hidden).toBe(true);
+    pick();
+    await ready();
+    answer("https://www.facebook.com/dialog/oauth");
+    await Promise.resolve();
+    expect(($("social-open") as HTMLAnchorElement).href).toBe(link);
+    $("social-back").click();
+    expect($("social-open").hasAttribute("href")).toBe(false);
+    await signIn();
+  });
+  it("copies the link instead of opening it in the installed app", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    browser({ standalone: true, clipboard: { writeText } });
+    pick();
+    await ready();
+    expect($("social-open").hidden).toBe(true);
+    expect($("social-step-open").textContent).toContain("paste it into your browser");
+    $("social-copy").click();
+    await vi.waitFor(() => expect($("social-return").hidden).toBe(false));
+    expect(writeText).toHaveBeenCalledWith(link);
+  });
+  it("falls back to visible fields without clipboard access", async () => {
+    pick();
+    await ready();
+    $("social-copy").click();
+    await vi.waitFor(() => expect($("social-link-field").hidden).toBe(false));
+    expect(($("social-link") as HTMLInputElement).value).toBe(link);
     $("social-paste").click();
     await vi.waitFor(() => expect($("social-manual").hidden).toBe(false));
     expect(api.finishSocial).not.toHaveBeenCalled();
   });
-  it("keeps the step open after a wrong address", async () => {
+  it("keeps the guide open after a wrong address", async () => {
+    pick();
+    await ready();
     paste("https://access.line.me/");
     await vi.waitFor(() => expect($("error").textContent).toContain("SNS-PASTE"));
     expect(api.finishSocial).not.toHaveBeenCalled();
-    expect($("social-return").hidden).toBe(false);
+    expect($("social").hidden).toBe(false);
     expect($("social-manual").hidden).toBe(false);
-    expect($("login").hidden).toBe(false);
   });
-  it("returns to a fresh sign-in form when SEGA refuses the code", async () => {
+  it("returns to sign-in when SEGA refuses the start or the code", async () => {
+    api.startSocial.mockRejectedValueOnce(Error("SEGA did not start this sign-in. Try again. (code SNS-START)"));
+    pick();
+    await vi.waitFor(() => expect($("error").textContent).toContain("SNS-START"));
+    expect($("login").hidden).toBe(false);
+    pick();
+    expect($("error").textContent).toBe("");
+    await ready();
     api.finishSocial.mockRejectedValueOnce(Error("SEGA did not accept this sign-in. (code SNS-REFUSED)"));
     paste(address);
     await vi.waitFor(() => expect($("error").textContent).toContain("SNS-REFUSED"));
     expect($("login").hidden).toBe(false);
-    expect($("social-return").hidden).toBe(true);
-    expect(api.openLogin).toHaveBeenCalledTimes(2);
+    expect($("social").hidden).toBe(true);
     expect($("report-text").textContent).not.toContain("one-time-code");
   });
 });

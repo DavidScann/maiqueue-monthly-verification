@@ -26,6 +26,11 @@ describe('SEGA ID browser launcher',()=>{
   expect($('error').textContent).toBe('');
   expect($('chart').textContent).toBe('Test song · MASTER');
  });
+ it('tells the verifier when the installed app opened it',async()=>{
+  vi.stubGlobal('location',new URL('http://127.0.0.1:7048/challenge#ticket=synthetic-ticket&app=1'));
+  await launch({challenge:{game:'maimai',song:'Test song',difficulty:'MASTER',chartType:'DX'},browserAvailable:true});
+  expect(($('browser') as HTMLAnchorElement).getAttribute('href')).toBe('/browser/#ticket=synthetic-ticket&app=1');
+ });
  it('shows an unavailable message without offering an unsupported fallback',async()=>{
   await launch({challenge:{game:'maimai',song:'Test song',difficulty:'MASTER',chartType:'DX'},browserAvailable:false});
   expect($('browser').hidden).toBe(true);

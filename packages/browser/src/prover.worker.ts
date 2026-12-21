@@ -209,6 +209,8 @@ async function init(token: string, verifier: string, progress: LoadProgress, dia
       'Browser isolation is unavailable. Open the verification link in a current browser.',
     );
   current = '';
+  social = undefined;
+  loginStale = false;
   playerRating = '';
   ticket = token;
   origin = verifier;
@@ -250,6 +252,12 @@ async function submit(url: string, fields: Record<string, string>) {
     new URL(url).pathname !== '/common_auth/login/sid'
   )
     throw Error('Unsupported login form');
+  // A social attempt replaced or used up the session this form belongs to.
+  if (loginStale) {
+    await resetSession();
+    await openLogin();
+    loginStale = false;
+  }
   // Never replay credentials. A displaced session is handled after sign-in.
   return signedIn(await requestOnce(url, 'POST', new URLSearchParams(fields).toString()));
 }
@@ -263,9 +271,11 @@ function signedIn(result: { url: string; status: number; html: string }) {
   return result;
 }
 let social: { provider: Provider; authorize: string } | undefined;
+let loginStale = false;
 async function startSocial(provider: Provider) {
   if (!isProvider(provider)) throw Error('Unsupported login form');
   // SEGA allows one callback per session, so every attempt starts a new one.
+  loginStale = true;
   await resetSession();
   const page = await openLogin();
   if (new URL(page.url).hostname !== AUTH_HOST) throw Error('SEGA did not open its sign-in page. Try again. (code SNS-START)');
@@ -276,7 +286,7 @@ async function startSocial(provider: Provider) {
     throw Error('SEGA did not start this sign-in. Try again. (code SNS-START)');
   }
   social = { provider, authorize: authorizeUrl(provider, location) };
-  return { page, authorize: social.authorize };
+  return social.authorize;
 }
 async function finishSocial(pasted: string) {
   if (!social) throw Error('Open the sign-in page first. (code SNS-START)');

@@ -27,7 +27,8 @@ let readiness: AbortController | undefined;
 window.addEventListener("pagehide", () => { stopped = true; readiness?.abort(); stopActivity(); stopWorker(); }, { once: true });
 const $ = <T extends HTMLElement = HTMLElement>(id: string) =>
   document.getElementById(id) as T;
-const ticket = new URLSearchParams(location.hash.slice(1)).get("ticket") || "";
+const launch = new URLSearchParams(location.hash.slice(1));
+const ticket = launch.get("ticket") || "";
 watchLifecycle();
 // Where the run is, so a failure report can name the exact step.
 let context: FailureContext = { step: "load", role: "", phase: "" };
@@ -52,7 +53,7 @@ if (sessions) sessions.onmessage = (event) => {
   stopProof?.("A newer verification signed in to SEGA in another tab. Continue there. Only one verification can use your SEGA account at a time.");
   stopWorker();
   fail(Error("A newer verification signed in to SEGA in another tab. Continue there. Only one verification can use your SEGA account at a time."));
-  for (const id of ["login", "approval"]) $(id).hidden = true;
+  for (const id of ["login", "social", "approval"]) $(id).hidden = true;
 };
 const reportDiagnostic = reporter(ticket);
 let game: Game;
@@ -121,9 +122,9 @@ function proofProgress(event: ProofProgress) {
   status(`${index + 1}/4 · ${proofLabels[event.role]}: ${proofMessages[event.phase]}`);
   notice($("activity-status").textContent!);
 }
-function show(panel: "login" | "activity" | "approval" | "done") {
+function show(panel: "login" | "social" | "activity" | "approval" | "done") {
   if (panel !== "activity") stopActivity();
-  for (const id of ["login", "activity", "approval", "done"])
+  for (const id of ["login", "social", "activity", "approval", "done"])
     $(id).hidden = id !== panel;
 }
 function notice(text: string) {
@@ -313,52 +314,99 @@ $("credentials").onsubmit = (event) => {
   });
 };
 let social: { provider: Provider; authorize: string } | undefined;
-function resetSocial() {
-  social = undefined;
-  $<HTMLInputElement>("social-address").value = "";
-  $("social-open").removeAttribute("href");
-  document.querySelectorAll("[data-social]").forEach((node) => node.setAttribute("aria-pressed", "false"));
-  for (const id of ["social-return", "social-finish", "social-manual"]) $(id).hidden = true;
+let attempt = 0;
+// maiqueue's installed app and chat apps open this page in a view without tabs.
+// A new page there can replace this one and end the sign-in, so those players
+// copy the link into a browser instead. maiqueue marks its app launches.
+const tabless = () => launch.get("app") === "1" ||
+  /FBAN|FBAV|Instagram|Discord|\bLine\//i.test(navigator.userAgent) ||
+  (navigator as Navigator & { standalone?: boolean }).standalone === true ||
+  !!window.matchMedia?.("(display-mode: standalone)").matches;
+function copyHint() {
+  return /Android/i.test(navigator.userAgent) ? "tap the address at the top, then the copy icon."
+    : /iPhone|iPad/i.test(navigator.userAgent) ? "tap the address at the top, select all of it, then tap copy."
+    : "click the address at the top and copy all of it.";
 }
-// Return to a usable sign-in form. A used-up SEGA session needs a new one.
-async function reopenLogin() {
+function resetSocial() {
+  attempt++;
+  social = undefined;
+  for (const id of ["social-address", "social-link"]) $<HTMLInputElement>(id).value = "";
+  $("social-open").removeAttribute("href");
+  $("social-copy").textContent = "copy sign-in link";
+  $("social-wait").hidden = false;
+  for (const id of ["social-ready", "social-link-field", "social-return", "social-manual"]) $(id).hidden = true;
+}
+$("social-back").onclick = () => {
   resetSocial();
-  try { loginPage(await api.openLogin()); } catch { /* Keep the original error. */ }
-  if (!stopped) show("login");
+  $("error").textContent = "";
+  $("report").hidden = true;
+  show("login");
+};
+// The guide opens at once and the link loads behind it, so a mistap can be
+// undone immediately. A late answer to an abandoned attempt is ignored.
+async function startSocial(provider: Provider) {
+  if (busy) return;
+  const { label } = PROVIDERS[provider];
+  resetSocial();
+  const mine = attempt;
+  at("signin");
+  $("error").textContent = "";
+  $("report").hidden = true;
+  const separate = tabless();
+  $("social").dataset.provider = provider;
+  document.querySelectorAll("[data-social-name]").forEach((node) => { node.textContent = label; });
+  $("social-step-open").textContent = separate
+    ? `copy the link below, paste it into your browser and sign in with ${label}.`
+    : `${label} opens on its own page. sign in there as usual.`;
+  $("social-step-copy").textContent = copyHint();
+  $("social-open").hidden = separate;
+  $("social-copy").classList.toggle("secondary", !separate);
+  show("social");
+  $("social-title").focus();
+  try {
+    const authorize = await api.startSocial(provider);
+    if (mine !== attempt || stopped) return;
+    social = { provider, authorize };
+    $<HTMLAnchorElement>("social-open").href = authorize;
+    $("social-wait").hidden = true;
+    $("social-ready").hidden = false;
+  } catch (error) {
+    if (mine !== attempt || stopped) return;
+    resetSocial();
+    show("login");
+    fail(error);
+  }
 }
 document.querySelectorAll<HTMLButtonElement>("[data-social]").forEach((button) => {
-  button.onclick = () => void run(async () => {
+  button.onclick = () => {
     const provider = button.dataset.social;
-    if (!isProvider(provider)) return;
-    const { label } = PROVIDERS[provider];
-    resetSocial();
-    at("signin");
-    activity(`preparing ${label} sign-in`);
-    try {
-      const started = await api.startSocial(provider);
-      if (stopped) return;
-      loginPage(started.page);
-      social = { provider, authorize: started.authorize };
-    } catch (error) {
-      if (!stopped) await reopenLogin();
-      throw error;
-    }
-    document.querySelectorAll("[data-social-name]").forEach((node) => { node.textContent = label; });
-    $<HTMLAnchorElement>("social-open").href = social.authorize;
-    button.setAttribute("aria-pressed", "true");
-    $("social-return").hidden = false;
-    show("login");
-    $("social-open").focus();
-  });
+    if (isProvider(provider)) void startSocial(provider);
+  };
 });
-// Show the way back only after the player has left for the provider.
-$("social-open").onclick = () => { $("social-finish").hidden = false; };
+// Offer the way back only after the player has the provider's link.
+$("social-open").onclick = () => { $("social-return").hidden = false; };
+$("social-copy").onclick = async () => {
+  if (!social) return;
+  const { authorize } = social;
+  const mine = attempt;
+  let copied = false;
+  try { await navigator.clipboard.writeText(authorize); copied = true; } catch { /* Show the link. */ }
+  if (mine !== attempt) return;
+  if (copied) $("social-copy").textContent = "copied, now paste it in your browser";
+  else {
+    $("social-link-field").hidden = false;
+    $<HTMLInputElement>("social-link").value = authorize;
+    $<HTMLInputElement>("social-link").select();
+  }
+  $("social-return").hidden = false;
+};
 $("social-paste").onclick = async () => {
   if (busy) return;
+  const mine = attempt;
   let pasted = "";
   // The clipboard is read only on this tap. Without permission, ask by hand.
   try { pasted = await navigator.clipboard.readText(); } catch { /* Use the field. */ }
-  if (stopped) return;
+  if (stopped || mine !== attempt) return;
   if (pasted.trim()) return finishSocial(pasted);
   $("social-manual").hidden = false;
   $("social-address").focus();
@@ -383,7 +431,8 @@ function finishSocial(pasted: string) {
     try {
       await api.finishSocial(pasted);
     } catch (error) {
-      if (!stopped) await reopenLogin();
+      resetSocial();
+      if (!stopped) show("login");
       throw error;
     }
     resetSocial();
