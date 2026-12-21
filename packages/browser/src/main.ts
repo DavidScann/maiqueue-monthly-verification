@@ -358,6 +358,7 @@ async function startSocial(provider: Provider) {
   $("social-step-open").textContent = separate
     ? `copy the link below, paste it into your browser and sign in with ${label}.`
     : `${label} opens on its own page. sign in there as usual.`;
+  if (provider === "twitter") $("social-step-open").textContent += " if X asks, tick “I trust this app”.";
   $("social-step-copy").textContent = copyHint();
   $("social-open").hidden = separate;
   $("social-copy").classList.toggle("secondary", !separate);

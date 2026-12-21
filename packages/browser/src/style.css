@@ -344,29 +344,14 @@ footer {
 #social-ready > * + * { margin-top: 10px; }
 #social-wait { text-align: center; margin: 0; min-height: 44px; }
 #social-return { margin-top: 24px; padding-top: 22px; border-top: 1px solid color-mix(in srgb, var(--border) 30%, transparent); }
-.guide { list-style: none; counter-reset: step; margin: 0 0 24px; padding: 0; }
-.guide li { counter-increment: step; display: grid; grid-template-columns: 120px 1fr; gap: 16px; align-items: center; }
-.guide li + li { margin-top: 18px; }
-.guide svg { display: block; width: 120px; height: 80px; border-radius: 8px; background: var(--secondary); }
-.guide strong { display: block; font-size: 13px; line-height: 1.5; }
-.guide strong::before { content: counter(step) ". "; }
-.guide p { margin: 4px 0 0; font-size: 12px; line-height: 1.6; color: var(--muted-foreground); }
+.guide { list-style: none; counter-reset: step; margin: 0 0 28px; padding: 0; }
+.guide li { counter-increment: step; }
+.guide li + li { margin-top: 28px; }
+.guide svg { display: block; width: 100%; max-width: 420px; height: auto; margin: 12px auto 0; border: 2px solid var(--primary); border-radius: 10px; font-family: Arial, Helvetica, sans-serif; }
+.guide strong { display: flex; gap: 10px; align-items: center; font-size: 14px; line-height: 1.5; }
+.guide strong::before { content: counter(step); flex: 0 0 26px; height: 26px; border-radius: 50%; background: var(--primary); color: var(--primary-foreground); text-align: center; line-height: 26px; }
+.guide p { margin: 6px 0 0; font-size: 12px; line-height: 1.7; color: var(--muted-foreground); }
 .guide [data-art] { display: none; }
 #social[data-provider="twitter"] [data-art="twitter"],
 #social[data-provider="facebook"] [data-art="facebook"],
-#social[data-provider="line"] [data-art="line"] { display: inline; }
-.guide .shell { fill: var(--card); stroke: var(--primary); stroke-width: 1.5; }
-.guide .faint { fill: var(--muted-foreground); opacity: 0.35; }
-.guide .action { fill: var(--primary); }
-.guide .code { stroke: var(--muted-foreground); stroke-width: 3; stroke-linecap: round; opacity: 0.6; }
-.guide .pick { fill: var(--primary); }
-.guide .pick-text { stroke: var(--primary-foreground); stroke-width: 3; stroke-linecap: round; }
-.guide .brand-x { fill: #000; }
-.guide .brand-f { fill: #1877f2; }
-.guide .brand-l { fill: #06c755; }
-.guide .mark { fill: none; stroke: #fff; stroke-width: 3; }
-.guide .mark-fill { fill: #fff; }
-@media (max-width: 380px) {
-  .guide li { grid-template-columns: 90px 1fr; gap: 12px; }
-  .guide svg { width: 90px; height: 60px; }
-}
+#social[data-provider="line"] [data-art="line"] { display: block; }

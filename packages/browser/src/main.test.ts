@@ -466,6 +466,7 @@ describe("social sign-in", () => {
     expect($("login").hidden).toBe(true);
     expect($("social").dataset.provider).toBe("line");
     expect($("social-title").textContent).toBe("sign in with LINE");
+    expect($("social").textContent).toContain("stop at SEGA’s “Error” page");
     await ready();
     expect(($("social-open") as HTMLAnchorElement).href).toBe(link);
     expect(($("social-open") as HTMLAnchorElement).rel).toContain("noopener");
