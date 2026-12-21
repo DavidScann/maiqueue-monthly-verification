@@ -29,7 +29,8 @@ The browser worker starts the X, Facebook or LINE sign-in in its own SEGA sessio
 and shows the provider's link. The player signs in on the provider's site in a
 separate tab, so the verifier never receives the provider password or cookies.
 SEGA's callback page opens in that tab without the worker's session. The player
-copies its address back. The page passes it to the worker, which sends the
+copies its address back. The page reads the clipboard only when the player taps
+**paste and continue**. The page passes it to the worker, which sends the
 one-time code to SEGA over the same private TLS as a password. The address is
 cleared from the field and is not stored, logged or included in failure reports.
 

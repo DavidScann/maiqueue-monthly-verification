@@ -473,11 +473,31 @@ describe("social sign-in", () => {
     expect(($("social-address") as HTMLInputElement).value).toBe("");
     expect($("scan-log").textContent + $("report-text").textContent!).not.toContain("one-time-code");
   });
+  it("reminds first, offers the way back after leaving, and pastes with one tap", async () => {
+    expect($("social-return").textContent).toContain("copy that page’s address");
+    expect($("social-finish").hidden).toBe(true);
+    $("social-open").dispatchEvent(new Event("click", { cancelable: true }));
+    expect($("social-finish").hidden).toBe(false);
+    expect($("social-manual").hidden).toBe(true);
+    const readText = vi.fn().mockResolvedValue(address);
+    vi.stubGlobal("navigator", { clipboard: { readText }, onLine: true, userAgent: "" });
+    $("social-paste").click();
+    await vi.waitFor(() => expect($("approval").hidden).toBe(false));
+    expect(readText).toHaveBeenCalledTimes(1);
+    expect(api.finishSocial).toHaveBeenCalledWith(address);
+  });
+  it("falls back to a field when the clipboard can't be read", async () => {
+    vi.stubGlobal("navigator", { clipboard: { readText: vi.fn().mockRejectedValue(Error("denied")) }, onLine: true, userAgent: "" });
+    $("social-paste").click();
+    await vi.waitFor(() => expect($("social-manual").hidden).toBe(false));
+    expect(api.finishSocial).not.toHaveBeenCalled();
+  });
   it("keeps the step open after a wrong address", async () => {
     paste("https://access.line.me/");
     await vi.waitFor(() => expect($("error").textContent).toContain("SNS-PASTE"));
     expect(api.finishSocial).not.toHaveBeenCalled();
     expect($("social-return").hidden).toBe(false);
+    expect($("social-manual").hidden).toBe(false);
     expect($("login").hidden).toBe(false);
   });
   it("returns to a fresh sign-in form when SEGA refuses the code", async () => {

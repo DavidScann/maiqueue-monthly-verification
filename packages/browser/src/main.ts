@@ -317,7 +317,7 @@ function resetSocial() {
   social = undefined;
   $<HTMLInputElement>("social-address").value = "";
   $("social-open").removeAttribute("href");
-  $("social-return").hidden = true;
+  for (const id of ["social-return", "social-finish", "social-manual"]) $(id).hidden = true;
 }
 // Return to a usable sign-in form. A used-up SEGA session needs a new one.
 async function reopenLogin() {
@@ -349,16 +349,32 @@ document.querySelectorAll<HTMLButtonElement>("[data-social]").forEach((button) =
     $("social-open").focus();
   });
 });
+// Show the way back only after the player has left for the provider.
+$("social-open").onclick = () => { $("social-finish").hidden = false; };
+$("social-paste").onclick = async () => {
+  if (busy) return;
+  let pasted = "";
+  // The clipboard is read only on this tap. Without permission, ask by hand.
+  try { pasted = await navigator.clipboard.readText(); } catch { /* Use the field. */ }
+  if (stopped) return;
+  if (pasted.trim()) return finishSocial(pasted);
+  $("social-manual").hidden = false;
+  $("social-address").focus();
+};
 $("social-return").onsubmit = (event) => {
   event.preventDefault();
+  const input = $<HTMLInputElement>("social-address");
+  const pasted = input.value;
+  input.value = "";
+  finishSocial(pasted);
+};
+function finishSocial(pasted: string) {
   void run(async () => {
     if (!social) throw Error("Open the sign-in page first. (code SNS-START)");
-    const input = $<HTMLInputElement>("social-address");
-    const pasted = input.value;
-    input.value = "";
     at("signin");
     // A wrong paste keeps the sign-in open: nothing has been sent to SEGA yet.
-    callbackUrl(social.provider, pasted, social.authorize);
+    try { callbackUrl(social.provider, pasted, social.authorize); }
+    catch (error) { $("social-manual").hidden = false; throw error; }
     activity("signing in");
     notice("connecting to SEGA over encrypted TLS…");
     claimSession();
@@ -371,7 +387,7 @@ $("social-return").onsubmit = (event) => {
     resetSocial();
     await list();
   });
-};
+}
 $("choose-again").onclick = () => void run(list);
 async function waitForVerifier(starting = false) {
   status("waiting for the verifier to start…");

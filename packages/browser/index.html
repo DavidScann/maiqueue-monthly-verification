@@ -80,44 +80,47 @@
             sign in securely <span aria-hidden="true">↗</span>
           </button>
         </form>
-        <div class="social">
-          <h3>or use the account linked to your SEGA ID</h3>
+        <details class="social">
+          <summary>only use X, Facebook or LINE?</summary>
           <div class="social-options">
             <button type="button" class="secondary" data-social="twitter">X / Twitter</button>
             <button type="button" class="secondary" data-social="facebook">Facebook</button>
             <button type="button" class="secondary" data-social="line">LINE</button>
           </div>
           <form id="social-return" autocomplete="off" hidden>
+            <h3>before you go</h3>
             <ol>
-              <li>
-                <a id="social-open" class="button" target="_blank" rel="noopener noreferrer"
-                  >open <b data-social-name></b> sign-in <span aria-hidden="true">↗</span></a
-                >
-              </li>
-              <li>
-                sign in there. you’ll end on a SEGA page that looks like an error
-                or a few lines of code. that’s expected.
-              </li>
-              <li>copy that page’s full address, come back to this tab and paste it below.</li>
+              <li>sign in with <b data-social-name></b> in the new tab.</li>
+              <li>you’ll end on a SEGA page that looks broken. that’s expected.</li>
+              <li><strong>copy that page’s address</strong>, then come back to this tab.</li>
             </ol>
-            <label
-              >address of the last page<input
-                id="social-address"
-                inputmode="url"
-                autocapitalize="none"
-                autocorrect="off"
-                spellcheck="false"
-                placeholder="https://lng-tgk-aime-gw.am-all.net/…"
-                required
-            /></label>
-            <button type="submit">continue <span aria-hidden="true">↗</span></button>
-            <p class="subtle">
-              that address holds a one-time sign-in code. paste it only here, and
-              never send it to anyone. if the game’s site opens instead, try again
-              using a private window.
-            </p>
+            <a id="social-open" class="button" target="_blank" rel="noopener noreferrer"
+              >got it, open <b data-social-name></b> <span aria-hidden="true">↗</span></a
+            >
+            <div id="social-finish" hidden>
+              <h3>back with the address?</h3>
+              <button id="social-paste" type="button">paste and continue</button>
+              <div id="social-manual" hidden>
+                <label
+                  >address of the SEGA page<input
+                    id="social-address"
+                    inputmode="url"
+                    autocapitalize="none"
+                    autocorrect="off"
+                    spellcheck="false"
+                    placeholder="https://lng-tgk-aime-gw.am-all.net/…"
+                    required
+                /></label>
+                <button type="submit">continue <span aria-hidden="true">↗</span></button>
+              </div>
+              <p class="subtle">
+                that address can sign in to your game account until it’s used. never
+                send it to anyone. if the game’s site opened instead, try again in a
+                private window.
+              </p>
+            </div>
           </form>
-        </div>
+        </details>
         <p class="subtle">
           we never see your X, Facebook or LINE password. extra sign-in checks on
           SEGA’s own site are not supported yet. no app installation is needed.
