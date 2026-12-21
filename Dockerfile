@@ -1,5 +1,7 @@
 # All images are pinned by digest; lockfiles pin source dependencies.
 FROM rust:bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85 AS wasm-tools
+ARG CARGO_BUILD_JOBS=2
+ENV CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}
 RUN rustup toolchain install nightly-2026-11-26 --profile minimal --component rust-src --target wasm32-unknown-unknown
 RUN cargo install wasm-pack --version 0.15.1 --locked
 RUN apt-get update && apt-get install -y --no-install-recommends clang lld && rm -rf /var/lib/apt/lists/*
@@ -26,6 +28,8 @@ COPY --from=wasm-tools /source/vendor/tlsn/crates/wasm/pkg vendor/tlsn/crates/wa
 RUN node packages/browser/copy-wasm.mjs && cd packages/browser && ../../node_modules/.bin/tsc --noEmit && ../../node_modules/.bin/vite build
 
 FROM rust:bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85 AS verifier
+ARG CARGO_BUILD_JOBS=2
+ENV CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}
 RUN apt-get update && apt-get install -y --no-install-recommends pkg-config libssl-dev git && rm -rf /var/lib/apt/lists/*
 WORKDIR /source
 COPY vendor/tlsn vendor/tlsn
@@ -33,7 +37,7 @@ COPY servers/Cargo.toml servers/Cargo.lock servers/
 COPY servers/verifier/Cargo.toml servers/verifier/Cargo.toml
 COPY servers/verifier/src servers/verifier/src
 COPY packages/browser/src/style.css packages/browser/src/style.css
-RUN CARGO_BUILD_JOBS=4 cargo build --locked --release --manifest-path servers/Cargo.toml --bin tlsn-verifier-server
+RUN cargo build --locked --release --manifest-path servers/Cargo.toml --bin tlsn-verifier-server
 
 FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libssl3 && rm -rf /var/lib/apt/lists/* \

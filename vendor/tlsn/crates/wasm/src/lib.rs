@@ -4,19 +4,27 @@
 #![deny(unreachable_pub, unused_must_use, clippy::all)]
 #![allow(non_snake_case)]
 
+#[cfg(not(feature = "browser-prover"))]
 pub mod handler;
 mod private_http;
-pub use private_http::private_https_request;
+pub use private_http::PrivateHttps;
 pub(crate) mod io;
+#[cfg(not(feature = "browser-prover"))]
 mod log;
 pub mod prover;
 pub mod types;
+#[cfg(not(feature = "browser-prover"))]
 pub mod verifier;
 
+#[cfg(not(feature = "browser-prover"))]
 pub use log::{LoggingConfig, LoggingLevel};
 
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
+
+// Preserve the two-argument initializer without compiling a logging subscriber.
+#[cfg(feature = "browser-prover")]
+pub type LoggingConfig = JsValue;
 
 /// Initializes the module.
 #[wasm_bindgen]
@@ -24,7 +32,10 @@ pub async fn initialize(
     logging_config: Option<LoggingConfig>,
     thread_count: usize,
 ) -> Result<(), JsValue> {
+    #[cfg(not(feature = "browser-prover"))]
     log::init_logging(logging_config);
+    #[cfg(feature = "browser-prover")]
+    let _ = logging_config;
 
     JsFuture::from(web_spawn::start_spawner()).await?;
 

@@ -1,0 +1,30 @@
+[package]
+name = "mpz-circuits"
+version = "0.1.0-alpha.6"
+edition = "2024"
+publish = false
+license = "MIT OR Apache-2.0"
+
+[features]
+default = []
+aes = ["mpz-circuits-data/aes"]
+sha2 = ["mpz-circuits-data/sha2"]
+blake3 = ["mpz-circuits-data/blake3"]
+keccak = ["mpz-circuits-data/keccak"]
+
+[dependencies]
+mpz-circuits-core = { git = "https://github.com/privacy-ethereum/mpz", rev = "v0.1.0-alpha.6" }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+mpz-circuits-data = { workspace = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+bincode = { workspace = true }
+miniz_oxide = "0.8"
+once_cell = { workspace = true }
+
+[build-dependencies]
+mpz-circuits-data = { workspace = true }
+mpz-circuits-core = { git = "https://github.com/privacy-ethereum/mpz", rev = "v0.1.0-alpha.6" }
+bincode = { workspace = true }
+miniz_oxide = "0.8"

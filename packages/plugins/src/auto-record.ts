@@ -1,6 +1,10 @@
+import { diagnostic, type Diagnostic, type DiagnosticField, type DiagnosticIssue, type ReportDiagnostic } from "./diagnostics";
+import { maimaiChart } from "./maimai-chart";
+import { requireAvailable, isUnavailable, unavailable as siteUnavailable } from './game-availability';
 /** Private selection only. The verifier independently authenticates the chosen result. */
 export type Game = "maimai" | "chunithm";
 export interface AutoChallenge {
+  tier?: "MASTER" | "EXPERT";
   game: Game;
   song: string;
   difficulty: string;
@@ -12,6 +16,7 @@ export interface PrivatePage {
   url: string;
   status: number;
   html: string;
+  preflight?: Diagnostic;
 }
 export interface RecordCandidate {
   url: string;
@@ -21,6 +26,7 @@ export interface RecordCandidate {
 export interface BestPlay {
   url: string;
   raw: number;
+  dxScore?: number;
   playedAt: number;
   summary: string;
   checked: number;
@@ -34,6 +40,7 @@ export type ScanReason =
   | "ambiguous_difficulty"
   | "wrong_chart"
   | "invalid_score"
+  | "invalid_play_time"
   | "outside_window";
 export interface ScanEvent {
   kind: "checking" | "skipped" | "eligible" | "restoring" | "selected";
@@ -45,7 +52,8 @@ export interface ScanEvent {
 const hosts = { maimai: "maimaidx-eng.com", chunithm: "chunithm-net-eng.com" };
 export function privateDocument(html: string): DocumentFragment {
   if (html.length > 2 * 1024 * 1024) throw Error("Game page is too large");
-  const template = document.createElement("template");
+  // Parse portal markup in a detached document with no active browsing context.
+  const template = document.implementation.createHTMLDocument("").createElement("template");
   template.innerHTML = html;
   // Never adopt game nodes into the rendered document. Images remain inert metadata.
   template.content
@@ -77,9 +85,39 @@ function allowedRecord(value: string, game: Game, selection = false): URL {
   return url;
 }
 const clean = (text: string) => text.replace(/\s+/g, " ").trim();
+function listShowsIneligible(block: Element, challenge: AutoChallenge): boolean {
+  const mai = challenge.game === "maimai";
+  const sources = [...block.querySelectorAll("img")].map((img) => img.getAttribute("src") ?? "");
+  const one = (pattern: RegExp) => {
+    const found = new Set(sources.map((src) => pattern.exec(src)?.[1]).filter(Boolean));
+    return found.size === 1 ? [...found][0]! : null;
+  };
+  const difficulty = one(mai
+    ? /\/diff_(basic|advanced|expert|master|remaster)\.png$/
+    : /\/musiclevel_(basic|advanced|expert|master|ultima|worldsend)\.png$/);
+  if (difficulty && (difficulty === "remaster" ? "Re:MASTER" : difficulty.toUpperCase()) !== challenge.difficulty)
+    return true;
+  if (mai) {
+    const kind = one(/\/music_(dx|standard)\.png$/);
+    if (kind && (kind === "dx" ? "DX" : "STD") !== challenge.chartType) return true;
+  }
+  // textContent runs adjacent elements together ("Song2026/12/01"), which
+  // would hide the date from the word-bounded time pattern.
+  const words: string[] = [];
+  const walk = (node: Node) => {
+    if (node.nodeType === 3) words.push(node.textContent ?? "");
+    else node.childNodes.forEach(walk);
+  };
+  walk(block);
+  const playedAt = sourceTime(words.join(" "));
+  const starts = Date.parse(challenge.startsAt), ends = Date.parse(challenge.endsAt);
+  return typeof playedAt === "number" && Number.isFinite(starts) && Number.isFinite(ends) &&
+    (playedAt < starts || playedAt >= ends);
+}
 export function recordCandidates(
   page: PrivatePage,
   challenge: AutoChallenge,
+  report?: ReportDiagnostic,
 ): RecordCandidate[] {
   const doc = privateDocument(page.html),
     seen = new Set<string>(),
@@ -104,12 +142,18 @@ export function recordCandidates(
     }
     if (!clean(block.textContent || "").includes(clean(challenge.song)))
       continue;
+    // Each detail costs one or more game requests.
+    // Skip plays the list itself shows as the wrong chart or month. Keep any
+    // entry whose list markup is unclear; the detail check stays authoritative.
+    if (listShowsIneligible(block, challenge)) continue;
     const fields: Record<string, string> = {};
     for (const input of form.querySelectorAll<HTMLInputElement>(
       "input[name]",
     )) {
-      if (Object.hasOwn(fields, input.name))
+      if (Object.hasOwn(fields, input.name)) {
+        report?.("scan", diagnostic("", "record", "multiple"));
         throw Error("Ambiguous play selection");
+      }
       fields[input.name] = input.value;
     }
     if (method === "GET")
@@ -127,15 +171,12 @@ export function recordCandidates(
     );
   return candidates;
 }
-function only(doc: DocumentFragment, selector: string): Element | null {
-  const matches = doc.querySelectorAll(selector);
-  return matches.length === 1 ? matches[0] : null;
-}
-function sourceTime(text: string): number | null {
+function sourceTime(text: string): number | DiagnosticIssue {
   const matches = [
     ...text.matchAll(/\b(\d{4})\/(\d{2})\/(\d{2}) (\d{2}):(\d{2})\b/g),
   ];
-  if (new Set(matches.map((m) => m[0])).size !== 1) return null;
+  if (!matches.length) return "missing";
+  if (new Set(matches.map((m) => m[0])).size !== 1) return "multiple";
   const [, y, m, d, h, min] = matches[0].map(Number);
   const local = Date.UTC(y, m - 1, d, h, min);
   const check = new Date(local);
@@ -146,7 +187,7 @@ function sourceTime(text: string): number | null {
     h > 23 ||
     min > 59
   )
-    return null;
+    return "invalid";
   return local - 9 * 60 * 60 * 1000; // Both game portals display Japan time.
 }
 export function eligiblePlay(
@@ -154,8 +195,10 @@ export function eligiblePlay(
   challenge: AutoChallenge,
   now: number,
   onReject?: (reason: ScanReason) => void,
+  report?: ReportDiagnostic,
 ): Omit<BestPlay, "checked" | "unavailable"> | null {
-  const reject = (reason: ScanReason) => {
+  const reject = (reason: ScanReason, field?: DiagnosticField, issue: DiagnosticIssue = "invalid") => {
+    if (field && report) report("scan", diagnostic(page.html, field, issue));
     onReject?.(reason);
     return null;
   };
@@ -168,13 +211,13 @@ export function eligiblePlay(
   }
   const doc = privateDocument(page.html),
     mai = challenge.game === "maimai";
-  const title = only(
-    doc,
+  const titles = doc.querySelectorAll(
     mai
       ? ".basic_block.m_5.m_t_17.m_r_60.p_5.p_l_10.f_13.break"
       : ".play_musicdata_title",
   );
-  if (!title) return reject("ambiguous_song");
+  if (titles.length !== 1) return reject("ambiguous_song", "song_title", titles.length ? "multiple" : "missing");
+  const title = titles[0];
   const song = mai
     ? clean(
         [...title.childNodes]
@@ -184,73 +227,60 @@ export function eligiblePlay(
       )
     : clean(title.textContent || "");
   if (song !== clean(challenge.song)) return reject("wrong_song");
-  const images = [...doc.querySelectorAll("img")].map(
-    (img) => img.getAttribute("src") || "",
-  );
-  const difficulties = new Set(
-    images
-      .map(
-        (src) =>
-          src.match(
-            mai
-              ? /^https:\/\/maimaidx-eng\.com\/maimai-mobile\/img\/diff_(basic|advanced|expert|master|remaster)\.png$/
-              : /^https:\/\/chunithm-net-eng\.com\/mobile\/images\/musiclevel_(basic|advanced|expert|master|ultima)\.png$/,
-          )?.[1],
-      )
-      .filter(Boolean),
-  );
-  if (difficulties.size !== 1) return reject("ambiguous_difficulty");
-  const value = [...difficulties][0]!;
+  const chart = mai ? maimaiChart(page.html) : undefined;
+  let value = chart?.difficulty?.value;
+  if (!mai) {
+    const difficulties = new Set([...doc.querySelectorAll("img")].map(img => img.getAttribute("src")?.match(
+        /^https:\/\/chunithm-net-eng\.com\/mobile\/images\/musiclevel_(basic|advanced|expert|master|ultima)\.png$/,
+      )?.[1]).filter(Boolean));
+    if (difficulties.size !== 1) return reject("ambiguous_difficulty", "difficulty", difficulties.size ? "multiple" : "missing");
+    value = [...difficulties][0];
+  }
+  if (!value) return reject("ambiguous_difficulty", "difficulty", "missing");
   const difficulty = value === "remaster" ? "Re:MASTER" : value.toUpperCase();
-  const types = mai
-    ? new Set(
-        images
-          .map(
-            (src) =>
-              src.match(
-                /^https:\/\/maimaidx-eng\.com\/maimai-mobile\/img\/music_(dx|standard)\.png$/,
-              )?.[1],
-          )
-          .filter(Boolean),
-      )
-    : new Set(["standard"]);
+  const type = mai ? chart?.kind?.value : "standard";
+  if (!type) return reject("wrong_chart", "chart_type", "missing");
   if (
-    types.size !== 1 ||
     difficulty !== challenge.difficulty ||
-    ([...types][0] === "dx" ? "DX" : "STD") !== challenge.chartType
+    (type === "dx" ? "DX" : "STD") !== challenge.chartType
   )
     return reject("wrong_chart");
-  const score = only(
-    doc,
+  const scoreField = mai ? "achievement" : "score";
+  const scores = doc.querySelectorAll(
     mai ? ".playlog_achievement_txt" : ".play_musicdata_score_text",
   );
-  const text = (score?.textContent || "").replace(/\s/g, "");
+  if (scores.length !== 1) return reject("invalid_score", scoreField, scores.length ? "multiple" : "missing");
+  const text = (scores[0].textContent || "").replace(/\s/g, "");
   if (
     !(mai ? /^\d{1,3}\.\d{4}%$/ : /^\d{1,3}(?:,\d{3}){2}$|^\d{1,7}$/).test(text)
   )
-    return reject("invalid_score");
+    return reject("invalid_score", scoreField);
   const raw = mai
     ? Number(text.slice(0, -1).replace(".", ""))
     : Number(text.replaceAll(",", ""));
   if (!Number.isSafeInteger(raw) || raw < 0 || raw > 1010000)
-    return reject("invalid_score");
-  const sourceText = [...doc.querySelectorAll("*")]
-    .flatMap((element) =>
-      [...element.childNodes]
-        .filter((node) => node.nodeType === 3)
-        .map((node) => node.textContent || ""),
-    )
-    .join(" ");
+    return reject("invalid_score", scoreField);
+  let dxScore: number | undefined;
+  if (mai) {
+    const blocks = [...doc.querySelectorAll(".playlog_score_block")].filter(block =>
+      block.querySelector('img[src="https://maimaidx-eng.com/maimai-mobile/img/playlog/deluxscore.png"]'));
+    if (blocks.length !== 1) return reject("invalid_score", "dx_score", blocks.length ? "multiple" : "missing");
+    const matches = [...(blocks[0].textContent || "").matchAll(/([0-9,]+)\s*\/\s*([0-9,]+)/g)];
+    if (matches.length !== 1) return reject("invalid_score", "dx_score", matches.length ? "multiple" : "missing");
+    dxScore = Number(matches[0][1].replaceAll(",", ""));
+    const maximum = Number(matches[0][2].replaceAll(",", ""));
+    if (!Number.isSafeInteger(dxScore) || !Number.isSafeInteger(maximum) || maximum <= 0 || maximum > 9999999 || dxScore > maximum) return reject("invalid_score", "dx_score");
+  }
+  const times = doc.querySelectorAll(mai ? "span.v_b" : ".box01.w420 > div.box_inner01");
+  if (!mai && times.length !== 1) return reject("invalid_play_time", "play_time", times.length ? "multiple" : "missing");
   const stamp = mai
-    ? [...doc.querySelectorAll("span.v_b")]
-        .map((node) => node.textContent || "")
-        .join(" ")
-    : clean(sourceText);
+    ? [...times].map(node => node.textContent || "").join(" ")
+    : clean(times[0].textContent || "");
   const playedAt = sourceTime(stamp),
     starts = Date.parse(challenge.startsAt),
     ends = Date.parse(challenge.endsAt);
+  if (typeof playedAt !== "number") return reject("invalid_play_time", "play_time", playedAt);
   if (
-    playedAt === null ||
     !Number.isFinite(starts) ||
     !Number.isFinite(ends) ||
     playedAt < starts ||
@@ -261,8 +291,9 @@ export function eligiblePlay(
   return {
     url: url.href,
     raw,
+    ...(dxScore === undefined ? {} : {dxScore}),
     playedAt,
-    summary: `${song} · ${difficulty} · ${challenge.chartType}\n${mai ? (raw / 10000).toFixed(4) + "%" : raw.toLocaleString("en-US")} · ${new Date(playedAt).toISOString()}`,
+    summary: `${song} · ${difficulty}${mai ? " · " + challenge.chartType : ""}\n${mai ? (raw / 10000).toFixed(4) + "% · DX " + dxScore!.toLocaleString("en-US") : raw.toLocaleString("en-US")} · ${new Date(playedAt).toISOString()}`,
   };
 }
 export async function findBestPlay(options: {
@@ -271,11 +302,22 @@ export async function findBestPlay(options: {
   fetchDetail: (candidate: RecordCandidate) => Promise<PrivatePage>;
   progress?: (checked: number, total: number) => void;
   onEvent?: (event: ScanEvent) => void;
+  report?: ReportDiagnostic;
   now?: number;
 }): Promise<BestPlay> {
-  const candidates = recordCandidates(options.page, options.challenge),
+  requireAvailable(options.page);
+  // The same CHUNITHM URL may serve different POST candidates. Only the
+  // winner is inspected twice. Report the first failed stage per candidate.
+  const reported = new Set<RecordCandidate>();
+  const reportFor = (candidate: RecordCandidate): ReportDiagnostic => (stage, detail) => {
+    if (reported.has(candidate)) return;
+    reported.add(candidate);
+    options.report?.(stage, detail);
+  };
+  const candidates = recordCandidates(options.page, options.challenge, options.report),
     now = options.now ?? Date.now();
   let bestCandidate: RecordCandidate | null = null;
+  let lastCandidate: RecordCandidate | null = null, lastPage: PrivatePage | null = null;
   let best: ReturnType<typeof eligiblePlay> = null,
     checked = 0,
     unavailable = 0;
@@ -286,10 +328,15 @@ export async function findBestPlay(options: {
       index: checked + 1,
       total: candidates.length,
     });
+    // A failed selection may have changed the game session even when its
+    // response was lost. Reopen the winner unless the last request succeeded.
+    lastCandidate = null;
+    lastPage = null;
     let page: PrivatePage;
     try {
       page = await options.fetchDetail(candidate);
-    } catch {
+    } catch (error) {
+      if (isUnavailable(error)) throw error;
       unavailable++;
       options.onEvent?.({
         kind: "skipped",
@@ -300,15 +347,18 @@ export async function findBestPlay(options: {
       checked++;
       continue;
     }
-    if (page.status !== 200) unavailable++;
+    requireAvailable(page);
+    lastCandidate = candidate;
+    lastPage = page;
     const play = eligiblePlay(page, options.challenge, now, (reason) =>
       options.onEvent?.({
         kind: "skipped",
         index: checked + 1,
         total: candidates.length,
         reason,
-      }),
+      }), reportFor(candidate),
     );
+    if (play && page.preflight) reportFor(candidate)("preflight", page.preflight);
     if (play)
       options.onEvent?.({
         kind: "eligible",
@@ -320,7 +370,7 @@ export async function findBestPlay(options: {
       play &&
       (!best ||
         play.raw > best.raw ||
-        (play.raw === best.raw && play.playedAt > best.playedAt))
+        (play.raw === best.raw && ((play.dxScore ?? 0) > (best.dxScore ?? 0) || ((play.dxScore ?? 0) === (best.dxScore ?? 0) && play.playedAt > best.playedAt))))
     ) {
       best = play;
       bestCandidate = candidate;
@@ -328,6 +378,7 @@ export async function findBestPlay(options: {
     checked++;
   }
   options.progress?.(checked, candidates.length);
+  if (!best && unavailable > 0) throw siteUnavailable();
   if (!best)
     throw Error(
       "No eligible recent play was available for this month’s exact chart. Play the song, then try again.",
@@ -339,14 +390,24 @@ export async function findBestPlay(options: {
     index: checked,
     total: candidates.length,
   });
+  // If the winner was the last play opened, SEGA's session already shows it.
+  // Reuse that page instead of spending two more requests.
+  const restoredPage = lastCandidate === bestCandidate && lastPage
+    ? lastPage
+    : await options.fetchDetail(bestCandidate!);
+  requireAvailable(restoredPage);
   const restored = eligiblePlay(
-    await options.fetchDetail(bestCandidate!),
+    restoredPage,
     options.challenge,
     now,
+    undefined,
+    reportFor(bestCandidate!),
   );
+  if (restored && restoredPage.preflight) reportFor(bestCandidate!)("preflight", restoredPage.preflight);
   if (
     !restored ||
     restored.raw !== best.raw ||
+    restored.dxScore !== best.dxScore ||
     restored.playedAt !== best.playedAt
   )
     throw Error(

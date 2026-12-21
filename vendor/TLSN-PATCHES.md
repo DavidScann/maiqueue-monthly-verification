@@ -11,6 +11,8 @@ PATCHES.diff contains the exact changes from upstream. Local changes include:
 - Shared private-blinder reveal API for binding both complete hidden Cookie headers.
 - Certificate-validated private HTTPS inside browser WASM for sign-in/browsing.
 - WASM exported API and lockfile dependencies needed by those additions.
+- Lossless compact circuit packing and reusable private HTTPS connections in the browser build.
+- A 300 s MPC-TLS handshake clock-skew limit in the native follower.
 
 Client and verifier build against the same source. Certificate checks, MPC-TLS
 and authenticated transcript policy remain enabled. These patches are this fork's

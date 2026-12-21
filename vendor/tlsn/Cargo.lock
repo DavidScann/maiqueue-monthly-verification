@@ -3679,10 +3679,12 @@ dependencies = [
 [[package]]
 name = "mpz-circuits"
 version = "0.1.0-alpha.6"
-source = "git+https://github.com/privacy-ethereum/mpz?rev=v0.1.0-alpha.6#6ebfe619490c3155a589fc6a3be83b0976de19dc"
 dependencies = [
+ "bincode",
+ "miniz_oxide",
  "mpz-circuits-core",
  "mpz-circuits-data",
+ "once_cell",
 ]
 
 [[package]]
@@ -6478,7 +6480,6 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "tsify-next",
- "url",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "wasm-tracing",

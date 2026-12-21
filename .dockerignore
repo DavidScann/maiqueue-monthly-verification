@@ -22,3 +22,10 @@ artifacts
 **/*.jks
 **/*.keystore
 **/*.mp4
+
+packages/browser/.wasm-manifest.json
+packages/browser/.wasm-*/
+supabase/.temp/
+supabase/.branches/
+gateway/.wrangler/
+**/__pycache__/

@@ -19,6 +19,7 @@ packages/browser/public/tlsn-wasm/
 .env
 .env.*
 !.env.example
+!.env.tunnel.example
 state/
 evidence/
 artifacts/
@@ -32,3 +33,6 @@ artifacts/
 packages/browser/public/THIRD_PARTY_NOTICES.txt
 *.p12
 *.pfx
+
+# Local worktrees
+.worktrees/

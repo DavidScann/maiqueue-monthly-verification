@@ -39,22 +39,21 @@ function scan(){
     'play 3/4: reading details…',
     'play 3/4: record unavailable; skipped',
     'play 4/4: reading details…',
-    'play 4/4: OV3RCLOCK · MASTER · DX\\n99.7376% · 8 Dec 2026, 23:34 JST — eligible',
+    'play 4/4: OV3RCLOCK · MASTER · DX\\n99.7376% · DX 2,458 · 8 Dec 2026, 23:34 JST — eligible',
     'reopening the highest eligible play…',
   ])log(text);
   show('activity');
 }
 $('title').textContent='OV3RCLOCK';
-$('selected').textContent='OV3RCLOCK · MASTER · DX\\n99.7376% · 8 Dec 2026, 23:34 JST';
+$('selected').textContent='OV3RCLOCK · MASTER · DX\\n99.7376% · DX 2,458 · 8 Dec 2026, 23:34 JST';
 $('score').textContent='99.7376%';
 $('return').href='https://maiqueue.saltcute.moe/?challenge=return';
 $('done-return').href=$('return').href;
-$('companion').href='/companion';
 for(const input of document.querySelectorAll('input')){input.required=false;input.readOnly=true;}
 $('sega-id').placeholder='your SEGA ID';$('password').placeholder='••••••••••';
 $('credentials').onsubmit=event=>{event.preventDefault();scan();scanTimer=setTimeout(()=>show('approval'),1500);};
 $('choose-again').onclick=scan;
-$('prove').onclick=()=>{show('activity');$('activity-title').textContent='verifying your play';$('scan-log').replaceChildren();log('proving account identity…');log('proving selected score…');log('checking maiqueue acceptance…');scanTimer=setTimeout(()=>show('done'),1500);};
+$('prove').onclick=()=>{show('activity');$('activity-title').textContent='verifying your play';$('scan-log').replaceChildren();log('allow about 30–60 seconds, depending on your device and connection.');log('proving account identity…');log('proving selected score…');log('checking maiqueue acceptance…');scanTimer=setTimeout(()=>show('done'),1500);};
 $('cancel').onclick=()=>show('login');
 document.querySelectorAll('[data-preview]').forEach(button=>button.onclick=()=>button.dataset.preview==='activity'?scan():show(button.dataset.preview));
 show('login');

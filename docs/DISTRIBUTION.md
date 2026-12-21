@@ -1,5 +1,9 @@
 # Companion distribution
 
+The supported player flow is browser verification with SEGA ID and password.
+Social login and the experimental companion are not offered in the verification
+screens. The native code and distribution route remain available for development.
+
 Android's signed APK can be hosted as a GitHub Release asset. The `/companion`
 page keeps the challenge in the original tab, offers an installed-app launch,
 and displays a configured HTTPS download with a SHA-256 checksum. After installing,
