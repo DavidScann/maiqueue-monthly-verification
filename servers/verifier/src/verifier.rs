@@ -13,6 +13,15 @@ use tokio::sync::oneshot;
 use tokio_util::compat::TokioAsyncReadCompatExt;
 use tracing::{debug, info};
 
+// A dropped JoinHandle normally detaches its task. Ensure timeout or rejection
+// closes the session driver before the server admits a new proof.
+struct StopDriver(tokio::task::AbortHandle);
+impl Drop for StopDriver {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Core verifier logic that validates the TLS proof.
 /// Supports both MPC and Proxy modes — the prover picks via its commit config.
 ///
@@ -26,6 +35,7 @@ pub async fn verifier<T: AsyncWrite + AsyncRead + Send + Unpin + 'static>(
     max_sent_data: usize,
     max_recv_data: usize,
     _proxy_socket_rx: Option<oneshot::Receiver<TungsteniteStream>>,
+    managed: bool,
 ) -> Result<(DnsName, PartialTranscript, Vec<TranscriptCommitment>), eyre::ErrReport> {
     info!(
         "Starting verification with maxSentData={}, maxRecvData={}",
@@ -41,11 +51,12 @@ pub async fn verifier<T: AsyncWrite + AsyncRead + Send + Unpin + 'static>(
         let result = driver.await;
         match &result {
             Ok(_) => tracing::info!("verifier session driver completed normally (mux closed)"),
-            Err(e) => tracing::error!("verifier session driver error: {e}"),
+            Err(_) => tracing::error!("verifier session driver error"),
         }
         result
     });
 
+    let _stop_driver = StopDriver(driver_task.abort_handle());
     let verifier_config = VerifierConfig::builder()
         .root_store(RootCertStore::mozilla())
         .build()
@@ -55,108 +66,140 @@ pub async fn verifier<T: AsyncWrite + AsyncRead + Send + Unpin + 'static>(
         .new_verifier(verifier_config)
         .map_err(|e| eyre!("Failed to create verifier: {}", e))?;
 
-    info!("Starting TLS commitment protocol");
+    // A broken data socket can leave MPC waiting for a message forever. Race
+    // the protocol with driver failure while keeping the proof permit until
+    // both have stopped. A clean mux close may still leave buffered messages.
+    let protocol = async move {
+        info!("Starting TLS commitment protocol");
 
-    // Run the commitment protocol — the prover's config tells us which mode.
-    let verifier = match verifier
-        .commit()
-        .await
-        .map_err(|e| eyre!("Commitment failed: {}", e))?
-    {
-        VerifierCommitStart::Mpc(verifier) => {
-            let cfg = verifier.config();
-            if cfg.max_sent_data() > max_sent_data {
-                return Err(eyre!(
-                    "Prover requested max_sent_data {} exceeds limit {}",
+        // Run the commitment protocol — the prover's config tells us which mode.
+        let verifier = match verifier
+            .commit()
+            .await
+            .map_err(|e| eyre!("Commitment failed: {}", e))?
+        {
+            VerifierCommitStart::Mpc(verifier) => {
+                let cfg = verifier.config();
+                if managed
+                    && (cfg.max_recv_data_online() > 32
+                        || cfg.max_sent_records().is_some()
+                        || cfg.max_recv_records_online().is_some()
+                        || !cfg.defer_decryption_from_start()
+                        || !matches!(
+                            cfg.network(),
+                            tlsn::config::tls_commit::mpc::NetworkSetting::Latency
+                        ))
+                {
+                    return Err(eyre!("Unsupported challenge MPC parameters"));
+                }
+                if cfg.max_sent_data() > max_sent_data {
+                    return Err(eyre!(
+                        "Prover requested max_sent_data {} exceeds limit {}",
+                        cfg.max_sent_data(),
+                        max_sent_data
+                    ));
+                }
+                if cfg.max_recv_data() > max_recv_data {
+                    return Err(eyre!(
+                        "Prover requested max_recv_data {} exceeds limit {}",
+                        cfg.max_recv_data(),
+                        max_recv_data
+                    ));
+                }
+                info!(
+                    "Accepting MPC TLS commitment with max_sent={}, max_recv={}",
                     cfg.max_sent_data(),
-                    max_sent_data
-                ));
+                    cfg.max_recv_data()
+                );
+
+                verifier
+                    .accept()
+                    .await
+                    .map_err(|e| eyre!("Accept failed: {}", e))?
+                    .run()
+                    .await
+                    .map_err(|e| eyre!("Run failed: {}", e))?
             }
-            if cfg.max_recv_data() > max_recv_data {
-                return Err(eyre!(
-                    "Prover requested max_recv_data {} exceeds limit {}",
-                    cfg.max_recv_data(),
-                    max_recv_data
-                ));
+            VerifierCommitStart::Proxy(verifier) => {
+                if managed || std::env::var("TLSN_SHARED_SECRET").is_ok() {
+                    return Err(eyre!("Challenge sessions require MPC-TLS"));
+                }
+                let host = verifier.config().server_name().as_str().to_string();
+                info!("Accepting Proxy TLS commitment for server: {}", host);
+
+                let server_addr = format!("{}:443", host);
+                let server_stream =
+                    tokio::net::TcpStream::connect(&server_addr)
+                        .await
+                        .map_err(|e| {
+                            eyre!("Failed to connect to target server {}: {}", server_addr, e)
+                        })?;
+                info!("Connected to target server {}", server_addr);
+
+                verifier
+                    .accept()
+                    .await
+                    .map_err(|e| eyre!("Accept failed: {}", e))?
+                    .run(server_stream.compat())
+                    .await
+                    .map_err(|e| eyre!("Run failed: {}", e))?
             }
-            info!(
-                "Accepting MPC TLS commitment with max_sent={}, max_recv={}",
-                cfg.max_sent_data(),
-                cfg.max_recv_data()
-            );
+        };
 
-            verifier
-                .accept()
-                .await
-                .map_err(|e| eyre!("Accept failed: {}", e))?
-                .run()
-                .await
-                .map_err(|e| eyre!("Run failed: {}", e))?
-        }
-        VerifierCommitStart::Proxy(verifier) => {
-            if std::env::var("TLSN_SHARED_SECRET").is_ok() { return Err(eyre!("Challenge sessions require MPC-TLS")); }
-            let host = verifier.config().server_name().as_str().to_string();
-            info!("Accepting Proxy TLS commitment for server: {}", host);
+        info!("TLS connection complete, starting verification");
 
-            let server_addr = format!("{}:443", host);
-            let server_stream = tokio::net::TcpStream::connect(&server_addr)
-                .await
-                .map_err(|e| eyre!("Failed to connect to target server {}: {}", server_addr, e))?;
-            info!("Connected to target server {}", server_addr);
+        // Verify the proof
+        let verifier = verifier
+            .verify()
+            .await
+            .map_err(|e| eyre!("Verification failed: {}", e))?;
 
-            verifier
-                .accept()
-                .await
-                .map_err(|e| eyre!("Accept failed: {}", e))?
-                .run(server_stream.compat())
-                .await
-                .map_err(|e| eyre!("Run failed: {}", e))?
-        }
+        let (output, verifier) = verifier
+            .accept()
+            .await
+            .map_err(|e| eyre!("Accept verification failed: {}", e))?;
+
+        // Close the verifier
+        info!("Cryptographic verification accepted; closing verifier");
+        verifier
+            .close()
+            .await
+            .map_err(|e| eyre!("Failed to close verifier: {}", e))?;
+
+        // Close the session handle
+        handle.close();
+
+        Ok::<_, eyre::ErrReport>(output)
     };
-
-    info!("TLS connection complete, starting verification");
-
-    // Verify the proof
-    let verifier = verifier
-        .verify()
-        .await
-        .map_err(|e| eyre!("Verification failed: {}", e))?;
-
-    let (
-        VerifierOutput {
-            server_name,
-            transcript,
-            transcript_commitments,
-            ..
-        },
-        verifier,
-    ) = verifier
-        .accept()
-        .await
-        .map_err(|e| eyre!("Accept verification failed: {}", e))?;
-
-    // Close the verifier
-    info!("Cryptographic verification accepted; closing verifier");
-    verifier
-        .close()
-        .await
-        .map_err(|e| eyre!("Failed to close verifier: {}", e))?;
-
-    // Close the session handle
-    handle.close();
-
-    // Wait for the driver to complete
-    match tokio::time::timeout(std::time::Duration::from_secs(2), &mut driver_task).await {
-        Ok(result) => {
+    tokio::pin!(protocol);
+    let VerifierOutput {
+        server_name,
+        transcript,
+        transcript_commitments,
+        ..
+    } = tokio::select! {
+        result = &mut driver_task => {
             result.map_err(|e| eyre!("Driver task failed: {}", e))?
                 .map_err(|e| eyre!("Session driver error: {}", e))?;
+            protocol.await?
         }
-        Err(_) => {
-            // The proof was accepted above; mux shutdown is transport cleanup.
-            driver_task.abort();
-            info!("Closed verified session after mux shutdown deadline");
+        result = &mut protocol => {
+            let output = result?;
+            match tokio::time::timeout(std::time::Duration::from_secs(2), &mut driver_task).await {
+                Ok(result) => {
+                    result.map_err(|e| eyre!("Driver task failed: {}", e))?
+                        .map_err(|e| eyre!("Session driver error: {}", e))?;
+                }
+                Err(_) => {
+                    // The proof was accepted above. Only mux shutdown remains.
+                    driver_task.abort();
+                    let _ = driver_task.await;
+                    info!("Closed verified session after mux shutdown deadline");
+                }
+            }
+            output
         }
-    }
+    };
 
     info!("verify() returned successfully");
 
@@ -165,6 +208,10 @@ pub async fn verifier<T: AsyncWrite + AsyncRead + Send + Unpin + 'static>(
     let transcript =
         transcript.ok_or_else(|| eyre!("prover should have revealed transcript data"))?;
 
+    if managed {
+        let ServerName::Dns(dns_name) = server_name;
+        return Ok((dns_name, transcript, transcript_commitments));
+    }
     info!("server_name: {:?}", server_name);
     debug!("transcript: {:?}", &transcript);
 
@@ -178,7 +225,10 @@ pub async fn verifier<T: AsyncWrite + AsyncRead + Send + Unpin + 'static>(
     info!("Verification successful!");
     info!("============================================");
 
-    debug!("Sent data: {:?}", bytes_to_redacted_string(&sent, "\u{2588}")?);
+    debug!(
+        "Sent data: {:?}",
+        bytes_to_redacted_string(&sent, "\u{2588}")?
+    );
     debug!(
         "Received data: {:?}",
         bytes_to_redacted_string(&received, "\u{2588}")?
@@ -196,7 +246,8 @@ pub async fn verifier<T: AsyncWrite + AsyncRead + Send + Unpin + 'static>(
 #[allow(unused)]
 fn compress_redacted_sequences(text: String) -> String {
     let re = regex::Regex::new(r"\u{2588}{5,}").unwrap();
-    re.replace_all(&text, "\u{2588}\u{2026}\u{2588}").to_string()
+    re.replace_all(&text, "\u{2588}\u{2026}\u{2588}")
+        .to_string()
 }
 
 /// Render redacted bytes as block characters.

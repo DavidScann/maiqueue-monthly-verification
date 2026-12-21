@@ -30,7 +30,11 @@ use tlsn_core::{
 use tracing::{debug, instrument};
 
 // Maximum handshake time difference in seconds.
-const MAX_TIME_DIFF: u64 = 5;
+// Maiqueue: phone clocks drift, and on slow mobile uplinks the prover's
+// StartHandshake timestamp can queue behind buffered setup data. Five seconds
+// rejected real players. The time only selects the certificate validity
+// instant, so five minutes of tolerance has no practical security cost.
+const MAX_TIME_DIFF: u64 = 300;
 
 /// MPC-TLS follower.
 #[derive(Debug)]

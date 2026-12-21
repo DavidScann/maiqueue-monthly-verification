@@ -1,0 +1,23 @@
+# Native MPC only. The browser bundle and persistent state live elsewhere.
+FROM rust:bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85 AS verifier
+ENV CARGO_BUILD_JOBS=1
+RUN apt-get update && apt-get install -y --no-install-recommends pkg-config libssl-dev git && rm -rf /var/lib/apt/lists/*
+WORKDIR /source
+COPY vendor/tlsn vendor/tlsn
+COPY servers/Cargo.toml servers/Cargo.lock servers/
+COPY servers/verifier/Cargo.toml servers/verifier/Cargo.toml
+COPY servers/verifier/src servers/verifier/src
+COPY packages/browser/src/style.css packages/browser/src/style.css
+RUN cargo build --locked --release --manifest-path servers/Cargo.toml --bin tlsn-verifier-server
+
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libssl3 && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+COPY --from=verifier /source/servers/target/release/tlsn-verifier-server /app/tlsn-verifier-server
+COPY LICENSE NOTICE.md /app/licenses/
+COPY LICENSES /app/licenses/third-party/
+ENV PORT=10000 TLSN_COMPUTE_ONLY=true TLSN_REQUIRE_CHALLENGE=true TLSN_MAX_CONCURRENT_PROOFS=1 \
+    RAYON_NUM_THREADS=1 TOKIO_WORKER_THREADS=2 MALLOC_ARENA_MAX=1 MALLOC_TRIM_THRESHOLD_=65536 MALLOC_MMAP_THRESHOLD_=65536
+USER 10001:10001
+EXPOSE 10000
+CMD ["/app/tlsn-verifier-server"]

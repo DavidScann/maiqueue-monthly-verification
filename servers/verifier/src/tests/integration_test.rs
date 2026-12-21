@@ -24,7 +24,6 @@ use tokio::net::TcpStream;
 use tokio::sync::{oneshot, Mutex};
 use tokio::task::JoinHandle;
 use tokio_util::compat::{FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
-use tower_http::cors::CorsLayer;
 use tracing::info;
 use ws_stream_tungstenite::WsStream;
 
@@ -111,8 +110,7 @@ impl TestWebhookServer {
 
         let app = Router::new()
             .route("/", post(webhook_handler))
-            .layer(CorsLayer::permissive())
-            .with_state(payloads_clone);
+                .with_state(payloads_clone);
 
         let addr = SocketAddr::from(([127, 0, 0, 1], port));
 
@@ -183,6 +181,7 @@ webhooks:
     let app_state = Arc::new(crate::AppState {
         sessions: Arc::new(Mutex::new(HashMap::new())),
         config: Arc::new(config),
+        compute: None,
     });
 
     let app = Router::new()
@@ -191,7 +190,6 @@ webhooks:
         .route("/session", axum::routing::get(crate::session_ws_handler))
         .route("/verifier", axum::routing::get(crate::verifier_ws_handler))
         .route("/proxy", axum::routing::get(crate::proxy_ws_handler))
-        .layer(CorsLayer::permissive())
         .with_state(app_state);
 
     let addr = SocketAddr::from(([127, 0, 0, 1], verifier_port));
