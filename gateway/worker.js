@@ -1,0 +1,236 @@
+const versioned = /^\/browser\/(?:assets\/[\w.-]+\.(?:js|css)|tlsn-wasm\/[a-f0-9]{16}\/(?:tlsn_wasm\.js|\d+\.wasm))$/;
+
+function preferredEncoding(request) {
+  const accept = request.cf?.clientAcceptEncoding ?? request.headers.get('Accept-Encoding') ?? '';
+  const weights = new Map();
+  for (const entry of accept.split(',')) {
+    const match = /^(br|gzip|identity|\*)(?:\s*;\s*q=(0(?:\.\d{0,3})?|1(?:\.0{0,3})?))?$/.exec(entry.trim().toLowerCase());
+    if (match) weights.set(match[1], Number(match[2] ?? 1));
+  }
+  const priority = name => weights.get(name) ?? weights.get('*') ?? 0;
+  const encoding = priority('br') >= priority('gzip') ? 'br' : 'gzip';
+  return priority(encoding) > 0 && priority(encoding) >= (weights.get('identity') ?? 0) ? encoding : null;
+}
+
+function secure(response, url) {
+  const headers = new Headers(response.headers);
+  headers.delete('Access-Control-Allow-Origin');
+  headers.delete('Set-Cookie');
+  headers.set('Cross-Origin-Opener-Policy', 'same-origin');
+  headers.set('Cross-Origin-Embedder-Policy', 'require-corp');
+  headers.set('Cross-Origin-Resource-Policy', 'same-origin');
+  const reusable = response.status === 200 && versioned.test(url.pathname);
+  // Keep both sign-in pages free of scripts injected by the CDN.
+  const html = /^text\/html(?:;|$)/i.test(headers.get('Content-Type') ?? '');
+  headers.set('Cache-Control', reusable ? 'public, max-age=31536000, immutable' :
+    html ? 'no-store, no-transform' : 'no-store');
+  if (reusable) headers.set('Vary', 'Accept-Encoding');
+  headers.set('Referrer-Policy', 'no-referrer');
+  headers.set('X-Content-Type-Options', 'nosniff');
+  const socket = (url.protocol === 'https:' ? 'wss://' : 'ws://') + url.host;
+  headers.set('Content-Security-Policy', "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self' " + socket + "; img-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'");
+  return new Response(response.body, {
+    status: response.status, headers,
+    encodeBody: headers.has('Content-Encoding') ? 'manual' : 'automatic',
+  });
+}
+
+const reject = (status) => new Response(null, { status });
+const validTicket = (ticket) => typeof ticket === 'string' && ticket.length > 0 && ticket.length <= 8192;
+
+async function boundedJson(message, maxBytes) {
+  if (!message.body || Number(message.headers.get('Content-Length')) > maxBytes) throw Error('Invalid size');
+  const reader = message.body.getReader();
+  const bytes = new Uint8Array(maxBytes);
+  let used = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (used + value.byteLength > maxBytes) throw Error('Too large');
+      bytes.set(value, used);
+      used += value.byteLength;
+    }
+  } finally {
+    await reader.cancel().catch(() => {});
+  }
+  return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, used)));
+}
+
+function endpoint(base, path) {
+  const url = new URL(base);
+  if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash) throw Error('Invalid endpoint');
+  return base.replace(/\/$/, '') + path;
+}
+
+function policy(env, path, body) {
+  return fetch(endpoint(env.EDGE_URL, path), {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body), redirect: 'manual', signal: AbortSignal.timeout(10000),
+  });
+}
+
+async function ready(env, timeoutMs) {
+  try {
+    const response = await fetch(endpoint(env.COMPUTE_URL, '/health'), {
+      headers: { Accept: 'application/json' }, redirect: 'manual', signal: AbortSignal.timeout(timeoutMs),
+      cache: 'no-store',
+    });
+    if (response.status !== 200) {
+      await response.body?.cancel();
+      return false;
+    }
+    const data = await boundedJson(response, 1024);
+    return data?.ok === true && data.mode === 'managed-compute';
+  } catch {
+    // Cold hosts can return an HTML waiting page or refuse connections temporarily.
+    return false;
+  }
+}
+
+const diagnosticFields = new Set([
+  'song_title', 'difficulty', 'chart_type', 'chart_metadata', 'achievement',
+  'play_time', 'dx_score', 'score', 'record', 'rating', 'friend_code',
+]);
+const diagnosticShapes = new Set(['none', 'plain', 'nested', 'badge', 'extra_image', 'multiple_blocks', 'other']);
+
+// The Edge function authenticates the ticket and derives the game and chart.
+// Only bounded categories may accompany it. Never proxy arbitrary client data.
+async function diagnostic(env, body) {
+  const { ticket, seq, stage, field, issue, shape } = body;
+  if (!/^[A-Za-z0-9_-]+\.[a-f0-9]{64}$/.test(ticket)) return reject(403);
+  if (Object.keys(body).length !== 6 || !Number.isSafeInteger(seq) || seq < 1 ||
+      !['scan', 'preflight', 'proof'].includes(stage) || !diagnosticFields.has(field) ||
+      !['missing', 'multiple', 'invalid'].includes(issue) || !diagnosticShapes.has(shape) ||
+      (['rating', 'friend_code'].includes(field) && (stage === 'scan' || shape !== 'none'))) return reject(400);
+  if (seq > 192) return reject(429);
+  const response = await policy(env, '/diagnostic', { ticket, seq, stage, field, issue, shape });
+  await response.body?.cancel();
+  const status = [200, 400, 401, 403, 409, 413, 429].includes(response.status) ? response.status : 503;
+  return new Response(null, { status });
+}
+
+// Failure reports carry short codes only: never page text, cookies or the
+// SEGA login. The ticket authorizes one bounded report stream per session.
+const failureSteps = new Set(['load', 'signin', 'scan', 'select', 'proof', 'save', 'other']);
+const failureFields = {
+  seq: v => Number.isSafeInteger(v) && v >= 1 && v <= 20,
+  code: v => typeof v === 'string' && /^[A-Z0-9][A-Z0-9-]{1,47}$/.test(v),
+  step: v => failureSteps.has(v),
+  role: v => v === '' || ['account', 'rating', 'record'].includes(v),
+  phase: v => typeof v === 'string' && /^[a-z]{0,16}$/.test(v),
+  elapsedMs: v => Number.isSafeInteger(v) && v >= 0 && v <= 7200000,
+  relays: v => Number.isSafeInteger(v) && v >= 0 && v <= 4096,
+  online: v => typeof v === 'boolean',
+  net: v => ['', 'slow-2g', '2g', '3g', '4g'].includes(v),
+  browser: v => typeof v === 'string' && /^[\w .()/:;,+-]{0,96}$/.test(v),
+  build: v => typeof v === 'string' && /^[\w-]{0,32}$/.test(v),
+};
+async function failure(env, body) {
+  const { ticket, ...report } = body;
+  if (!/^[A-Za-z0-9_-]+\.[a-f0-9]{64}$/.test(ticket)) return reject(403);
+  const keys = Object.keys(failureFields);
+  if (Object.keys(report).length !== keys.length || !keys.every(k => failureFields[k](report[k]))) return reject(400);
+  const response = await policy(env, '/failure', { ticket, ...report });
+  await response.body?.cancel();
+  const status = [200, 400, 401, 403, 409, 413, 429].includes(response.status) ? response.status : 503;
+  return new Response(null, { status });
+}
+
+async function challenge(request, env, ctx, path) {
+  let body;
+  try { body = await boundedJson(request, 10000); } catch { return reject(400); }
+  if (!validTicket(body?.ticket)) return reject(403);
+  if (path === '/diagnostic') return diagnostic(env, body);
+  if (path === '/failure') return failure(env, body);
+  const response = await policy(env, path === '/status' ? '/status' : '/ticket', { ticket: body.ticket });
+  if (response.status !== 200) {
+    await response.body?.cancel();
+    return reject([400, 401, 403, 409, 429].includes(response.status) ? response.status : 503);
+  }
+  const data = await boundedJson(response, 16384);
+  if (path === '/status') return Response.json(data);
+  if (data?.managedCompute !== true || data.browserAvailable !== true || !data.challenge) return reject(503);
+  if (path === '/ticket') {
+    ctx.waitUntil(ready(env, 25000));
+    return Response.json(data);
+  }
+  // The browser waits before sign-in and again before proving. Only health
+  // checks repeat while compute wakes up. No relay or proof attempt is consumed.
+  const deadline = Date.now() + 90000;
+  while (!request.signal.aborted && Date.now() < deadline) {
+    if (await ready(env, Math.max(1, Math.min(12000, deadline - Date.now())))) return Response.json({ ready: true });
+    await new Promise((resolve) => setTimeout(resolve, 4000));
+  }
+  return reject(503);
+}
+
+async function route(request, env, ctx, url) {
+  const path = url.pathname;
+  const upgrade = request.headers.get('Upgrade')?.toLowerCase() === 'websocket';
+  const origin = request.headers.get('Origin');
+  if ((upgrade || request.method === 'POST') && origin !== null && origin !== url.origin) return reject(403);
+  // Permit the dynamic import's retry counter only on the versioned loader.
+  // The asset lookup below always strips the query string.
+  const retry = !upgrade && (request.method === 'GET' || request.method === 'HEAD') &&
+    /^\/browser\/tlsn-wasm\/[0-9a-f]{16}\/tlsn_wasm\.js$/.test(path) &&
+    /^\?retry=[1-9][0-9]{0,8}$/.test(url.search);
+  if (path !== '/verifier' && url.search && !retry) return reject(400);
+  if (upgrade && request.method === 'GET') {
+    // Compute authorizes each relay once with Edge before connecting to the
+    // ticket's game or sign-in host. The browser owns TLS on every connection.
+    if (path !== '/session' && path !== '/verifier' && path !== '/browser-relay') return reject(404);
+    if (path === '/verifier' && !/^\?sessionId=[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(url.search)) return reject(400);
+    // Pass through the upgrade without copying cookies, authorization or client headers.
+    const upstream = await fetch(endpoint(env.COMPUTE_URL, path + url.search), {
+      headers: { Upgrade: 'websocket' }, redirect: 'manual',
+    });
+    if (upstream.status === 101 && upstream.webSocket) {
+      if (path !== '/browser-relay') return upstream;
+      // Preserve the binary stream and registration reply without copying
+      // upstream cookies or other HTTP headers into the browser response.
+      return new Response(null, { status: 101, webSocket: upstream.webSocket });
+    }
+    await upstream.body?.cancel();
+    return reject(path === '/browser-relay' && upstream.status === 429 ? 429 : 503);
+  }
+  if (request.method === 'POST' && ['/challenge/ticket', '/challenge/ready', '/challenge/status', '/challenge/diagnostic', '/challenge/failure'].includes(path)) {
+    return challenge(request, env, ctx, path.slice('/challenge'.length));
+  }
+  if (request.method !== 'GET' && request.method !== 'HEAD') return reject(404);
+  if (path === '/health') return Response.json({ok:true, mode:'managed-gateway'});
+  let asset = path;
+  if (path === '/challenge') asset = '/challenge.html';
+  else if (path === '/browser/' || path === '/browser') asset = '/browser/index.html';
+  else if (path !== '/challenge/style.css' && path !== '/challenge/launcher.js' && !/^\/browser\/[\w./-]+$/.test(path)) return reject(404);
+  // Compression variants are internal. Serve them at the logical URL with
+  // the original media type, letting the browser verify the decoded bytes.
+  if (/\.(br|gz)$/.test(asset)) return reject(404);
+  const get = suffix => env.ASSETS.fetch(new Request(url.origin + asset + suffix, { method: request.method }));
+  const encoding = versioned.test(asset) && preferredEncoding(request);
+  if (encoding) {
+    const compressed = await get(encoding === 'br' ? '.br' : '.gz');
+    if (compressed.status === 200) {
+      const headers = new Headers(compressed.headers);
+      headers.set('Content-Encoding', encoding);
+      headers.set('Content-Type', asset.endsWith('.wasm') ? 'application/wasm' :
+        asset.endsWith('.js') ? 'text/javascript; charset=utf-8' : 'text/css; charset=utf-8');
+      return new Response(compressed.body, { headers, encodeBody: 'manual' });
+    }
+    await compressed.body?.cancel();
+  }
+  const response = await get('');
+  return response.status === 200 ? response : reject(404);
+}
+
+export default {
+  async fetch(request, env, ctx) {
+    const url = new URL(request.url);
+    try {
+      const response = await route(request, env, ctx, url);
+      return response.webSocket ? response : secure(response, url);
+    } catch {
+      return secure(reject(503), url);
+    }
+  },
+};

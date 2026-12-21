@@ -12,12 +12,12 @@ homepage = "https://tlsnotary.org"
 workspace = true
 
 [features]
-default = []
+default = ["tlsn/hash-blake3"]
 mozilla-certs = ["tlsn/mozilla-certs"]
 wasm = ["wasm-bindgen-futures", "tlsn/web"]
 
 [dependencies]
-tlsn = { workspace = true }
+tlsn = { path = "../tlsn", default-features = false, features = ["rayon"] }
 tlsn-core = { workspace = true }
 tlsn-tls-core = { workspace = true }
 rustls-webpki = { workspace = true, features = ["ring"] }

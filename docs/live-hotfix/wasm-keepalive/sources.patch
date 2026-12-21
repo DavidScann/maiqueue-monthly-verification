@@ -1,0 +1,797 @@
+--- a/vendor/tlsn/Cargo.lock
++++ b/vendor/tlsn/Cargo.lock
+@@ -3679,10 +3679,12 @@
+ [[package]]
+ name = "mpz-circuits"
+ version = "0.1.0-alpha.6"
+-source = "git+https://github.com/privacy-ethereum/mpz?rev=v0.1.0-alpha.6#6ebfe619490c3155a589fc6a3be83b0976de19dc"
+-dependencies = [
++dependencies = [
++ "bincode",
++ "miniz_oxide",
+  "mpz-circuits-core",
+  "mpz-circuits-data",
++ "once_cell",
+ ]
+
+ [[package]]
+@@ -6478,7 +6480,6 @@
+  "tracing",
+  "tracing-subscriber",
+  "tsify-next",
+- "url",
+  "wasm-bindgen",
+  "wasm-bindgen-futures",
+  "wasm-tracing",
+--- a/vendor/tlsn/Cargo.toml
++++ b/vendor/tlsn/Cargo.toml
+@@ -1,5 +1,6 @@
+ [workspace]
+ members = [
++    "crates/compact-circuits",
+     "crates/attestation",
+     "crates/components/deap",
+     "crates/components/cipher",
+@@ -43,6 +44,7 @@
+
+ [profile.wasm]
+ inherits = "release"
++opt-level = "s"
+ lto = true
+ panic = "abort"
+ codegen-units = 1
+@@ -176,3 +178,8 @@
+ webpki-root-certs = { version = "1.0" }
+ ws_stream_wasm = { version = "0.7.5" }
+ zeroize = { version = "1.8" }
++
++# Only this workspace packages a Wasm client. Native consumers have their own
++# workspace roots and continue to use the unmodified MPZ dependency.
++[patch."https://github.com/privacy-ethereum/mpz"]
++mpz-circuits = { path = "crates/compact-circuits" }
+--- /dev/null
++++ b/vendor/tlsn/crates/compact-circuits/Cargo.toml
+@@ -0,0 +1,30 @@
++[package]
++name = "mpz-circuits"
++version = "0.1.0-alpha.6"
++edition = "2024"
++publish = false
++license = "MIT OR Apache-2.0"
++
++[features]
++default = []
++aes = ["mpz-circuits-data/aes"]
++sha2 = ["mpz-circuits-data/sha2"]
++blake3 = ["mpz-circuits-data/blake3"]
++keccak = ["mpz-circuits-data/keccak"]
++
++[dependencies]
++mpz-circuits-core = { git = "https://github.com/privacy-ethereum/mpz", rev = "v0.1.0-alpha.6" }
++
++[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
++mpz-circuits-data = { workspace = true }
++
++[target.'cfg(target_arch = "wasm32")'.dependencies]
++bincode = { workspace = true }
++miniz_oxide = "0.8"
++once_cell = { workspace = true }
++
++[build-dependencies]
++mpz-circuits-data = { workspace = true }
++mpz-circuits-core = { git = "https://github.com/privacy-ethereum/mpz", rev = "v0.1.0-alpha.6" }
++bincode = { workspace = true }
++miniz_oxide = "0.8"
+--- /dev/null
++++ b/vendor/tlsn/crates/compact-circuits/build.rs
+@@ -0,0 +1,67 @@
++//! Pack the pinned upstream circuits on the build host using signed wire deltas.
++use mpz_circuits_core::{Circuit, GateType};
++use std::{env, fs, path::Path};
++#[path = "src/unpack.rs"]
++mod unpack;
++
++fn pack(name: &str, circuit: &Circuit) {
++    let original = bincode::serialize(circuit).unwrap();
++    // MPZ bincode 1 stores two ranges and a vector length before the gates,
++    // then three counts. Verify this layout by round-tripping the whole circuit.
++    let mut metadata = original[..40].to_vec();
++    metadata.extend_from_slice(&original[original.len() - 24..]);
++    let mut tags = Vec::new();
++    let mut columns = [Vec::new(), Vec::new(), Vec::new()];
++    let mut previous = [0i32; 3];
++    for gate in circuit.gates() {
++        tags.push(match gate.gate_type() {
++            GateType::Xor => 0u8,
++            GateType::And => 1,
++            GateType::Inv => 2,
++            GateType::Id => 3,
++        });
++        let ids = [
++            Some(gate.x().id()),
++            gate.y().map(|y| y.id()),
++            Some(gate.z().id()),
++        ];
++        for (i, id) in ids.into_iter().enumerate() {
++            let Some(id) = id else { continue };
++            let id = i32::try_from(id).unwrap();
++            let delta = id - previous[i];
++            previous[i] = id;
++            let mut value = ((delta << 1) ^ (delta >> 31)) as u32;
++            while value >= 128 {
++                columns[i].push(value as u8 | 128);
++                value >>= 7;
++            }
++            columns[i].push(value as u8);
++        }
++    }
++    let data = bincode::serialize(&(metadata, tags, columns)).unwrap();
++    let packed = miniz_oxide::deflate::compress_to_vec(&data, 9);
++    let restored = bincode::serialize(&unpack::circuit(&packed)).unwrap();
++    assert!(
++        restored == original,
++        "MPZ circuit {name} failed byte comparison"
++    );
++    fs::write(
++        Path::new(&env::var_os("OUT_DIR").unwrap()).join(name),
++        packed,
++    )
++    .unwrap();
++}
++include!("src/circuits.rs");
++
++fn main() {
++    if env::var("CARGO_CFG_TARGET_ARCH").unwrap() != "wasm32" {
++        return;
++    }
++    macro_rules! circuit {
++        ($feature:literal, $name:ident) => {
++            #[cfg(feature = $feature)]
++            pack(stringify!($name), &mpz_circuits_data::$name);
++        };
++    }
++    circuits!();
++}
+--- /dev/null
++++ b/vendor/tlsn/crates/compact-circuits/src/circuits.rs
+@@ -0,0 +1,10 @@
++macro_rules! circuits {
++    () => {
++        circuit!("aes", AES128);
++        circuit!("aes", AES128_KS);
++        circuit!("aes", AES128_POST_KS);
++        circuit!("sha2", SHA256_COMPRESS);
++        circuit!("blake3", BLAKE3_COMPRESS);
++        circuit!("keccak", KECCAK_PERMUTE);
++    };
++}
+--- /dev/null
++++ b/vendor/tlsn/crates/compact-circuits/src/lib.rs
+@@ -0,0 +1,24 @@
++//! MPZ's circuit exports with compact, lossless storage on the browser target.
++pub use mpz_circuits_core::*;
++#[cfg(not(target_arch = "wasm32"))]
++pub use mpz_circuits_data::*;
++
++#[cfg(target_arch = "wasm32")]
++mod unpack;
++
++#[cfg(target_arch = "wasm32")]
++macro_rules! circuit {
++    ($feature:literal, $name:ident) => {
++        #[cfg(feature = $feature)]
++        pub static $name: once_cell::sync::Lazy<std::sync::Arc<Circuit>> =
++            once_cell::sync::Lazy::new(|| {
++                let packed = include_bytes!(concat!(env!("OUT_DIR"), "/", stringify!($name)));
++                std::sync::Arc::new(unpack::circuit(packed))
++            });
++    };
++}
++
++#[cfg(target_arch = "wasm32")]
++include!("circuits.rs");
++#[cfg(target_arch = "wasm32")]
++circuits!();
+--- /dev/null
++++ b/vendor/tlsn/crates/compact-circuits/src/unpack.rs
+@@ -0,0 +1,42 @@
++use mpz_circuits_core::Circuit;
++
++fn read(column: &mut std::slice::Iter<'_, u8>) -> u32 {
++    let mut value = 0u32;
++    for shift in (0..32).step_by(7) {
++        let byte = *column.next().unwrap();
++        value |= u32::from(byte & 127) << shift;
++        if byte < 128 {
++            return value;
++        }
++    }
++    unreachable!("invalid packed circuit")
++}
++
++fn delta(value: u32) -> i32 {
++    ((value >> 1) as i32) ^ -((value & 1) as i32)
++}
++
++// Only linked, build-checked constants reach this decoder. The wire protocol
++// and the upstream Circuit implementation never see the storage format.
++pub fn circuit(packed: &[u8]) -> Circuit {
++    let data = miniz_oxide::inflate::decompress_to_vec(packed).unwrap();
++    let (mut original, tags, columns): (Vec<u8>, &[u8], [&[u8]; 3]) =
++        bincode::deserialize(&data).unwrap();
++    let mut columns = columns.map(|column| column.iter());
++    let mut previous = [0i32; 3];
++    // Preserve the original input/output ranges, gate count and trailing counts.
++    let counts = original.split_off(40);
++    original.reserve(tags.len() * 28 + counts.len());
++    for &tag in tags {
++        original.extend_from_slice(&u32::from(tag).to_le_bytes());
++        for i in 0..3 {
++            if i == 1 && tag >= 2 {
++                continue;
++            }
++            previous[i] += delta(read(&mut columns[i]));
++            original.extend_from_slice(&(previous[i] as u64).to_le_bytes());
++        }
++    }
++    original.extend_from_slice(&counts);
++    bincode::deserialize(&original).unwrap()
++}
+--- a/vendor/tlsn/crates/sdk-core/Cargo.toml
++++ b/vendor/tlsn/crates/sdk-core/Cargo.toml
+@@ -12,12 +12,12 @@
+ workspace = true
+
+ [features]
+-default = []
++default = ["tlsn/hash-blake3"]
+ mozilla-certs = ["tlsn/mozilla-certs"]
+ wasm = ["wasm-bindgen-futures", "tlsn/web"]
+
+ [dependencies]
+-tlsn = { workspace = true }
++tlsn = { path = "../tlsn", default-features = false, features = ["rayon"] }
+ tlsn-core = { workspace = true }
+ tlsn-tls-core = { workspace = true }
+ rustls-webpki = { workspace = true, features = ["ring"] }
+--- a/vendor/tlsn/crates/wasm/Cargo.toml
++++ b/vendor/tlsn/crates/wasm/Cargo.toml
+@@ -15,18 +15,18 @@
+ crate-type = ["cdylib", "rlib"]
+
+ [features]
+-default = []
++default = ["tlsn-sdk-core/default"]
++browser-prover = ["tracing/release_max_level_off"]
+ no-bundler = ["web-spawn/no-bundler"]
+
+ [dependencies]
+ futures-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+ rustls = { workspace = true, features = ["ring", "std", "tls12"] }
+ webpki-roots = { workspace = true }
+-url = "2"
+ http-body-util = "0.1"
+ hyper = { workspace = true, features = ["client", "http1"] }
+ bytes = { workspace = true }
+-tlsn-sdk-core = { workspace = true, features = ["wasm", "mozilla-certs"] }
++tlsn-sdk-core = { path = "../sdk-core", default-features = false, features = ["wasm", "mozilla-certs"] }
+
+ console_error_panic_hook = { version = "0.1" }
+ futures = { workspace = true }
+--- a/vendor/tlsn/crates/wasm/src/io.rs
++++ b/vendor/tlsn/crates/wasm/src/io.rs
+@@ -33,9 +33,10 @@
+
+     /// Writes bytes to the stream.
+     ///
+-    /// Returns a Promise that resolves when the write is complete.
++    /// A synchronous channel returns undefined. A Promise signals backpressure
++    /// and must settle before we send more bytes or finish a flush.
+     #[wasm_bindgen(method, catch)]
+-    pub fn write(this: &JsIo, data: &Uint8Array) -> Result<Promise, JsValue>;
++    pub fn write(this: &JsIo, data: &Uint8Array) -> Result<JsValue, JsValue>;
+
+     /// Closes the stream.
+     ///
+@@ -52,6 +53,7 @@
+     eof: bool,
+     /// Pending read future.
+     pending_read: Option<JsFuture>,
++    pending_write: Option<JsFuture>,
+     /// Waker for when data becomes available.
+     read_waker: Option<Waker>,
+     /// Whether the stream is closed.
+@@ -84,6 +86,7 @@
+                 read_buffer: VecDeque::new(),
+                 eof: false,
+                 pending_read: None,
++                pending_write: None,
+                 read_waker: None,
+                 closed: false,
+                 error: None,
+@@ -198,55 +201,48 @@
+
+ impl AsyncWrite for JsIoAdapter {
+     fn poll_write(
+-        self: Pin<&mut Self>,
+-        _cx: &mut Context<'_>,
++        mut self: Pin<&mut Self>,
++        cx: &mut Context<'_>,
+         buf: &[u8],
+     ) -> Poll<std::io::Result<usize>> {
++        std::task::ready!(self.as_mut().poll_flush(cx))?;
+         let this = self.get_mut();
+-        let state = match this.lock_state() {
+-            Ok(guard) => guard,
+-            Err(e) => return Poll::Ready(Err(e)),
+-        };
+-
+-        // Check for errors.
+-        if let Some(ref err) = state.error {
+-            return Poll::Ready(Err(std::io::Error::new(
+-                std::io::ErrorKind::Other,
+-                err.clone(),
+-            )));
+-        }
+-
++        let mut state = this.lock_state()?;
+         if state.closed {
+-            return Poll::Ready(Err(std::io::Error::new(
+-                std::io::ErrorKind::BrokenPipe,
+-                "stream closed",
+-            )));
+-        }
+-
+-        // Create Uint8Array from buffer.
++            return Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()));
++        }
++        // The JS channel has accepted this copy. Never submit it again, even if
++        // a subsequent write gets polled with a different buffer while draining.
+         let array = Uint8Array::from(buf);
+-
+-        // Fire-and-forget write: common pattern for WASM IO.
+-        // We don't wait for the Promise to resolve to avoid backpressure.
+         match this.inner.write(&array) {
+-            Ok(_promise) => {
+-                // Return success immediately without waiting for Promise.
+-                Poll::Ready(Ok(buf.len()))
+-            }
+-            Err(e) => {
+-                let err_msg = format!("write error: {:?}", e);
+-                tracing::error!("JsIo write failed: {}", err_msg);
+-                Poll::Ready(Err(std::io::Error::new(std::io::ErrorKind::Other, err_msg)))
+-            }
+-        }
+-    }
+-
+-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+-        // JS streams typically auto-flush.
++            Ok(result) if result.is_undefined() => {}
++            Ok(result) => state.pending_write = Some(JsFuture::from(Promise::resolve(&result))),
++            Err(_) => {
++                state.closed = true;
++                return Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()));
++            }
++        }
++        Poll::Ready(Ok(buf.len()))
++    }
++
++    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
++        let mut state = self.lock_state()?;
++        if let Some(err) = &state.error {
++            return Poll::Ready(Err(std::io::Error::other(err.clone())));
++        }
++        if let Some(write) = state.pending_write.as_mut() {
++            let result = std::task::ready!(Pin::new(write).poll(cx));
++            state.pending_write = None;
++            if result.is_err() {
++                state.error = Some("channel write failed".into());
++                return Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()));
++            }
++        }
+         Poll::Ready(Ok(()))
+     }
+
+-    fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
++    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
++        std::task::ready!(self.as_mut().poll_flush(cx))?;
+         let this = self.get_mut();
+         let mut state = match this.lock_state() {
+             Ok(guard) => guard,
+--- a/vendor/tlsn/crates/wasm/src/lib.rs
++++ b/vendor/tlsn/crates/wasm/src/lib.rs
+@@ -4,19 +4,27 @@
+ #![deny(unreachable_pub, unused_must_use, clippy::all)]
+ #![allow(non_snake_case)]
+
++#[cfg(not(feature = "browser-prover"))]
+ pub mod handler;
+ mod private_http;
+-pub use private_http::private_https_request;
++pub use private_http::PrivateHttps;
+ pub(crate) mod io;
++#[cfg(not(feature = "browser-prover"))]
+ mod log;
+ pub mod prover;
+ pub mod types;
++#[cfg(not(feature = "browser-prover"))]
+ pub mod verifier;
+
++#[cfg(not(feature = "browser-prover"))]
+ pub use log::{LoggingConfig, LoggingLevel};
+
+ use wasm_bindgen::prelude::*;
+ use wasm_bindgen_futures::JsFuture;
++
++// Preserve the two-argument initializer without compiling a logging subscriber.
++#[cfg(feature = "browser-prover")]
++pub type LoggingConfig = JsValue;
+
+ /// Initializes the module.
+ #[wasm_bindgen]
+@@ -24,7 +32,10 @@
+     logging_config: Option<LoggingConfig>,
+     thread_count: usize,
+ ) -> Result<(), JsValue> {
++    #[cfg(not(feature = "browser-prover"))]
+     log::init_logging(logging_config);
++    #[cfg(feature = "browser-prover")]
++    let _ = logging_config;
+
+     JsFuture::from(web_spawn::start_spawner()).await?;
+
+--- a/vendor/tlsn/crates/wasm/src/private_http.rs
++++ b/vendor/tlsn/crates/wasm/src/private_http.rs
+@@ -1,54 +1,179 @@
+-//! Browser-owned TLS for the SEGA login. The websocket relay sees ciphertext.
++//! Browser-owned TLS for private SEGA pages. The relay sees only ciphertext.
+ use std::{collections::HashMap, sync::Arc};
++
+ use bytes::Bytes;
+-use http_body_util::{BodyExt, Full, Limited};
++use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
++use hyper::{Version, client::conn::http1, header::CONNECTION};
+ use serde::{Deserialize, Serialize};
+ use tlsn_sdk_core::io::HyperIo;
+ use wasm_bindgen::prelude::*;
++
+ use crate::io::{JsIo, JsIoAdapter};
+
+ #[derive(Deserialize)]
+-struct Request { url: String, method: String, headers: HashMap<String,String>, body: Option<String> }
++struct Request {
++    url: String,
++    method: String,
++    headers: HashMap<String, String>,
++    body: Option<String>,
++}
++
+ #[derive(Serialize)]
+-struct Response { status: u16, headers: Vec<(String,String)>, body: String }
++struct Response {
++    status: u16,
++    headers: Vec<(String, String)>,
++    body: String,
++}
+
+-/// Runs certificate-validated HTTPS entirely in the browser WASM worker.
+-/// Login data is not sent to the notary and is never included in a proof.
++/// One authenticated origin, owned by the browser worker and separate from proofs.
+ #[wasm_bindgen]
+-pub async fn private_https_request(server_io: JsIo, request: JsValue) -> Result<JsValue, JsError> {
+-    let input: Request = serde_wasm_bindgen::from_value(request).map_err(|_| JsError::new("Invalid private request"))?;
+-    let url = url::Url::parse(&input.url).map_err(|_| JsError::new("Invalid private origin"))?;
+-    let host = url.host_str().ok_or_else(|| JsError::new("Missing private origin"))?.to_owned();
+-    if url.scheme() != "https" || url.port().is_some() || !url.username().is_empty() || url.password().is_some() ||
+-       !["maimaidx-eng.com", "chunithm-net-eng.com", "lng-tgk-aime-gw.am-all.net"].contains(&host.as_str()) ||
+-       !["GET","POST"].contains(&input.method.as_str()) || input.body.as_ref().is_some_and(|s|s.len()>16384) {
+-        return Err(JsError::new("Private request is not permitted"));
++pub struct PrivateHttps {
++    host: String,
++    sender: Option<http1::SendRequest<Full<Bytes>>>,
++    used: bool,
++}
++
++// Only a transport failure on a previously successful connection is eligible
++// for recovery. The worker decides whether the specific request is safe to retry.
++fn transport_error(reused: bool) -> JsValue {
++    let error = js_sys::Error::new("SEGA private request failed");
++    if reused {
++        error.set_name("PrivateReuseError");
+     }
+-    let mut roots = rustls::RootCertStore::empty();
+-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+-    let config = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
++    error.into()
++}
++
++#[wasm_bindgen]
++impl PrivateHttps {
++    pub async fn open(server_io: JsIo, host: String) -> Result<PrivateHttps, JsError> {
++        if !matches!(
++            host.as_str(),
++            "maimaidx-eng.com" | "chunithm-net-eng.com" | "lng-tgk-aime-gw.am-all.net"
++        ) {
++            return Err(JsError::new("Private origin is not permitted"));
++        }
++        let mut roots = rustls::RootCertStore::empty();
++        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
++        let config = rustls::ClientConfig::builder_with_provider(Arc::new(
++            rustls::crypto::ring::default_provider(),
++        ))
+         .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+         .map_err(|_| JsError::new("TLS configuration failed"))?
+-        .with_root_certificates(roots).with_no_client_auth();
+-    let name = rustls::pki_types::ServerName::try_from(host.clone()).map_err(|_| JsError::new("Invalid TLS name"))?;
+-    let tls = futures_rustls::TlsConnector::from(Arc::new(config)).connect(name, JsIoAdapter::new(server_io)).await
+-        .map_err(|_| JsError::new("Could not establish private TLS to SEGA"))?;
+-    let (mut sender, connection) = hyper::client::conn::http1::handshake(HyperIo::new(tls)).await
+-        .map_err(|_| JsError::new("Private HTTP setup failed"))?;
+-    wasm_bindgen_futures::spawn_local(async move { let _ = connection.await; });
+-    let mut request = hyper::Request::builder().method(input.method.as_str()).uri(input.url);
+-    for (name,value) in input.headers {
+-        if !["cookie","user-agent","accept","content-type","origin","referer"].contains(&name.to_ascii_lowercase().as_str()) {
+-            return Err(JsError::new("Unexpected private header"));
++        .with_root_certificates(roots)
++        .with_no_client_auth();
++        let name = rustls::pki_types::ServerName::try_from(host.clone())
++            .map_err(|_| JsError::new("Invalid TLS name"))?;
++        let tls = futures_rustls::TlsConnector::from(Arc::new(config))
++            .connect(name, JsIoAdapter::new(server_io))
++            .await
++            .map_err(|_| JsError::new("Could not establish private TLS to SEGA"))?;
++        let (sender, connection) = http1::handshake(HyperIo::new(tls))
++            .await
++            .map_err(|_| JsError::new("Private HTTP setup failed"))?;
++        wasm_bindgen_futures::spawn_local(async move {
++            let _ = connection.await;
++        });
++        Ok(Self {
++            host,
++            sender: Some(sender),
++            used: false,
++        })
++    }
++
++    #[wasm_bindgen(getter)]
++    pub fn closed(&self) -> bool {
++        self.sender
++            .as_ref()
++            .is_none_or(http1::SendRequest::is_closed)
++    }
++
++    /// Consume the JS handle and drop Hyper's sender. JS also closes the relay.
++    pub fn close(self) {}
++
++    pub async fn request(&mut self, request: JsValue) -> Result<JsValue, JsValue> {
++        // Return the sender to the session only after draining a complete body.
++        // Any error or non-persistent response permanently retires this sender.
++        let reused = self.used;
++        let mut sender = self.sender.take().ok_or_else(|| transport_error(reused))?;
++        let input: Request = serde_wasm_bindgen::from_value(request)
++            .map_err(|_| JsError::new("Invalid private request"))?;
++        let uri = input
++            .url
++            .parse::<hyper::Uri>()
++            .map_err(|_| JsError::new("Invalid private origin"))?;
++        // Validate the exact authority used by Hyper, including port and userinfo.
++        if uri.scheme_str() != Some("https")
++            || uri.authority().map(|a| a.as_str()) != Some(self.host.as_str())
++            || !matches!(input.method.as_str(), "GET" | "POST")
++            || input.body.as_ref().is_some_and(|s| s.len() > 16384)
++        {
++            return Err(JsError::new("Private request is not permitted").into());
+         }
+-        request = request.header(name,value);
++        let mut request = hyper::Request::builder()
++            .method(input.method.as_str())
++            .uri(uri);
++        for (name, value) in input.headers {
++            if !matches!(
++                name.to_ascii_lowercase().as_str(),
++                "cookie" | "user-agent" | "accept" | "content-type" | "origin" | "referer"
++            ) {
++                return Err(JsError::new("Unexpected private header").into());
++            }
++            request = request.header(name, value);
++        }
++        let request = request
++            .header("Host", &self.host)
++            .header(CONNECTION, "keep-alive")
++            .header("Accept-Encoding", "identity")
++            .body(Full::new(Bytes::from(input.body.unwrap_or_default())))
++            .map_err(|_| JsError::new("Invalid private HTTP headers"))?;
++        sender.ready().await.map_err(|_| transport_error(reused))?;
++        let response = sender
++            .send_request(request)
++            .await
++            .map_err(|err| transport_error(reused && !err.is_parse() && !err.is_user()))?;
++        let (parts, body) = response.into_parts();
++        let body = Limited::new(body, 2 * 1024 * 1024)
++            .collect()
++            .await
++            .map_err(|error| {
++                if error.is::<LengthLimitError>() {
++                    JsValue::from(JsError::new("Private response exceeds limit"))
++                } else {
++                    transport_error(reused)
++                }
++            })?
++            .to_bytes();
++        let closing = parts.headers.get_all(CONNECTION).iter().any(|value| {
++            value
++                .as_bytes()
++                .split(|b| *b == b',')
++                .any(|token| token.trim_ascii().eq_ignore_ascii_case(b"close"))
++        });
++        let output = Response {
++            status: parts.status.as_u16(),
++            headers: parts
++                .headers
++                .iter()
++                .map(|(k, v)| {
++                    (
++                        k.to_string(),
++                        String::from_utf8_lossy(v.as_bytes()).into_owned(),
++                    )
++                })
++                .collect(),
++            body: String::from_utf8_lossy(&body).into_owned(),
++        }
++        .serialize(&serde_wasm_bindgen::Serializer::json_compatible())
++        .map_err(|_| JsError::new("Private response conversion failed"))?;
++        if !closing
++            && parts.version == Version::HTTP_11
++            && !parts.status.is_informational()
++            && !sender.is_closed()
++        {
++            self.sender = Some(sender);
++        }
++        self.used = true;
++        Ok(output)
+     }
+-    let request = request.header("Host",host).header("Connection","close").header("Accept-Encoding","identity")
+-        .body(Full::new(Bytes::from(input.body.unwrap_or_default()))).map_err(|_| JsError::new("Invalid private HTTP headers"))?;
+-    let response = sender.send_request(request).await.map_err(|_| JsError::new("SEGA private request failed"))?;
+-    let (parts,body) = response.into_parts();
+-    let body = Limited::new(body, 2*1024*1024).collect().await.map_err(|_|JsError::new("Private response exceeds limit"))?.to_bytes();
+-    let output=Response { status:parts.status.as_u16(), headers:parts.headers.iter().map(|(k,v)|(k.to_string(),String::from_utf8_lossy(v.as_bytes()).into_owned())).collect(), body:String::from_utf8_lossy(&body).into_owned() };
+-    let serializer=serde_wasm_bindgen::Serializer::json_compatible();
+-    output.serialize(&serializer).map_err(|_|JsError::new("Private response conversion failed"))
+ }
+--- a/packages/browser/copy-wasm.mjs
++++ b/packages/browser/copy-wasm.mjs
+@@ -1,27 +1,99 @@
+-import { cpSync, mkdirSync, readFileSync, writeFileSync, readdirSync, rmSync } from 'node:fs';
+-import { resolve, join } from 'node:path';
++import { execFileSync } from 'node:child_process';
++import { createHash } from 'node:crypto';
++import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
++import { join, resolve } from 'node:path';
++import { pathToFileURL } from 'node:url';
++import { brotliCompressSync, constants, gzipSync } from 'node:zlib';
++import { build } from 'esbuild';
++import { patchWasmSpawn } from './patch-wasm-spawn.mjs';
++
+ const root = resolve(import.meta.dirname, '../..');
+-const source = join(root, 'vendor/tlsn/crates/wasm/pkg');
+-const dest = join(import.meta.dirname, 'public/tlsn-wasm');
+-rmSync(dest, { recursive: true, force: true });
+-mkdirSync(dest, { recursive: true });
+-cpSync(source, dest, { recursive: true });
+-function visit(dir) {
+-  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+-    const file = join(dir, entry.name);
+-    if (entry.isDirectory()) visit(file);
+-    else if (entry.name === 'spawn.js') {
+-      const text = readFileSync(file, 'utf8');
+-      writeFileSync(
+-        file,
+-        text.replace(/import\(['"]\.\.\/\.\.\/\.\.['"]\)/g, "import('../../../tlsn_wasm.js')"),
+-      );
+-    }
++const source = join(root, '.wasm-build/vendor/tlsn/crates/wasm/pkg');
++const publicRoot = join(import.meta.dirname, 'public');
++const dest = join(publicRoot, 'tlsn-wasm');
++const sha = (input) => createHash('sha256').update(input);
++mkdirSync(publicRoot, { recursive: true });
++const stage = mkdtempSync(join(import.meta.dirname, '.wasm-'));
++try {
++  // Optimize in the Node stage so Docker, CI and local builds use the same
++  // lockfile-pinned Binaryen. Leave wasm-pack output untouched between builds.
++  const optimized = join(stage, 'optimized.wasm');
++  execFileSync(process.execPath, [join(root, 'node_modules/binaryen/bin/wasm-opt'),
++    '-O2', '--strip-debug', join(source, 'tlsn_wasm_bg.wasm'), '-o', optimized]);
++  const bytes = readFileSync(optimized);
++  rmSync(optimized);
++  const module = new WebAssembly.Module(bytes);
++  const exports = WebAssembly.Module.exports(module).map(({ name }) => name);
++  if (exports.includes('verifier_new') || exports.includes('compute_reveal') ||
++      !exports.includes('prover_reveal_with_blinder') ||
++      !['open', 'request', 'closed', 'close'].every(name => exports.includes('privatehttps_' + name)))
++    throw Error('Rebuild the browser-only prover with npm run build:browser');
++
++  // The same standalone module handles the main import and all spawned threads.
++  // A failed nested import otherwise stays failed in the browser module map.
++  const result = await build({
++    entryPoints: [join(source, 'tlsn_wasm.js')], bundle: true, minify: true,
++    format: 'esm', target: 'es2022', write: false, metafile: true,
++    plugins: [{ name: 'web-spawn', setup(build) {
++      build.onLoad({ filter: /[/\\]spawn\.js$/ }, ({ path }) => {
++        const text = patchWasmSpawn(readFileSync(path, 'utf8'));
++        if (text.match(/'\.\/spawn\.js'/g)?.length !== 2) throw Error('Review web-spawn worker URLs');
++        return { contents: text.replaceAll("'./spawn.js'", "'./tlsn_wasm.js'"), resolveDir: resolve(path, '..') };
++      });
++    } }],
++  });
++  if (result.outputFiles.length !== 1 || Object.values(result.metafile.outputs).some(o => o.imports.length))
++    throw Error('The WASM loader must be self-contained');
++  const glue = result.outputFiles[0].contents;
++  const script = join(stage, 'tlsn_wasm.js');
++  writeFileSync(script, glue);
++  precompress(script, glue);
++  // Validation alone missed an optimizer that capped wasm-bindgen's externref
++  // table. Exercise the actual generated initializer before publishing anything.
++  globalThis.self = new EventTarget();
++  const pkg = await import(pathToFileURL(script).href);
++  const instance = await pkg.default({ module_or_path: module });
++  if (!(instance.memory.buffer instanceof SharedArrayBuffer)) throw Error('Expected shared Wasm memory');
++  const prover = new pkg.Prover({server_name: 'maimaidx-eng.com', mode: 'Mpc',
++    max_sent_data: 1024, max_recv_data: 65536, network: 'Latency'});
++  prover.free();
++  delete globalThis.self;
++
++  // Cache complete HTTP responses so a retry never needs an uncompressed Range
++  // request. The worker knows each decoded length and verifies each SHA-256.
++  const parts = [];
++  // Keep retry costs predictable on a slow link. Code compresses well, but
++  // dense circuit data near the end can be almost incompressible.
++  const partSize = 256 * 1024;
++  let transfer = 0;
++  for (let at = 0; at < bytes.length;) {
++    let part = bytes.subarray(at, at + partSize);
++    if (part.length > 112 * 1024 && gzipSync(part).length > 128 * 1024)
++      part = part.subarray(0, 112 * 1024);
++    const name = join(stage, parts.length + '.wasm');
++    writeFileSync(name, part);
++    transfer += precompress(name, part);
++    parts.push({ size: part.length, integrity: 'sha256-' + sha(part).digest('base64') });
++    at += part.length;
+   }
++  const version = sha(glue).update(JSON.stringify(parts)).digest('hex').slice(0, 16);
++  rmSync(dest, { recursive: true, force: true });
++  mkdirSync(dest);
++  renameSync(stage, join(dest, version));
++  writeFileSync(join(import.meta.dirname, '.wasm-manifest.json'), JSON.stringify({ version, parts }));
++  console.log('Wasm package', version, bytes.length, 'bytes,', transfer, 'Brotli bytes in', parts.length, 'parts');
++} finally {
++  rmSync(stage, { recursive: true, force: true });
+ }
+-visit(join(dest, 'snippets'));
++
++function precompress(name, data) {
++  const br = brotliCompressSync(data, { params: { [constants.BROTLI_PARAM_QUALITY]: 11 } });
++  writeFileSync(name + '.br', br);
++  writeFileSync(name + '.gz', gzipSync(data, { level: 9 }));
++  return br.length;
++}
++
+ // Keep attribution with every distributable browser build.
+-const publicRoot = join(import.meta.dirname, 'public');
+ const notices = [readFileSync(join(root, 'NOTICE.md'), 'utf8'), readFileSync(join(root, 'LICENSE'), 'utf8'), readFileSync(join(root, 'LICENSES/Apache-2.0.txt'), 'utf8')];
+ for (const [name, filename] of [['comlink', 'LICENSE'], ['tough-cookie', 'LICENSE']])
+   notices.push(name + '\n' + readFileSync(join(root, 'node_modules', name, filename), 'utf8'));
+--- /dev/null
++++ b/packages/browser/patch-wasm-spawn.mjs
+@@ -0,0 +1,11 @@
++/** Adapt web-spawn 0.2.1 to the pinned wasm-bindgen asynchronous init API. */
++export function patchWasmSpawn(source) {
++  // initSync uses `module`; async init uses `module_or_path`. Passing `module`
++  // to async init silently discards the compiled module and fetches the WASM
++  // binary again for every spawned thread.
++  const calls = source.match(/pkg\.default\(\{ module, memory \}\)/g) || [];
++  if (calls.length !== 2) throw Error("Unexpected web-spawn loader: review the WASM initializer before building");
++  return source
++    .replace(/import\(['"]\.\.\/\.\.\/\.\.['"]\)/g, "import('../../../tlsn_wasm.js')")
++    .replaceAll("pkg.default({ module, memory })", "pkg.default({ module_or_path: module, memory })");
++}

@@ -5,27 +5,30 @@ The score verifier for [maiqueue](https://maiqueue.saltcute.moe). It uses
 maimai DX NET and CHUNITHM-NET.
 
 After you sign in to SEGA, it finds your highest eligible score in the available
-recent plays. You approve the result, then your browser proves the account and
+recent plays. You approve the result, then your browser proves the account, current rating, and
 score came from the game site. maiqueue saves the score if it beats your previous
-best. Equal or lower scores return `score_not_improved` and leave your best alone.
+best. For maimai, DX score breaks ties in achievement percentage. A result that
+doesn’t improve either returns `score_not_improved` and leaves your best alone.
 
-The browser version runs in WebAssembly and needs no extension. There is also an
-[Android ARM64 preview](https://github.com/DavidScann/maiqueue-monthly-verification/releases/tag/v0.1.0-android-preview.1).
-The iOS companion and App Clip are not released. The feature is not enabled on
-production maiqueue yet.
+Verification runs in your browser using WebAssembly, with SEGA ID and password
+sign-in. No app or extension is required. Social login is unsupported for now.
+The native companion is experimental. Production verification runs through
+the [managed gateway](docs/PRODUCTION-MANAGED.md), a native proof service
+and a Supabase Edge Function.
 
 ## Privacy
 
 Your browser sends your login to SEGA over TLS. The relay forwards encrypted
 traffic and does not receive your password or session cookies in plaintext.
-The two proofs use a blinded commitment to the same Cookie header to link the
-account and score.
+The three proofs use a blinded commitment to the same Cookie header to link the
+account, rating, and score.
 
-The verifier receives your Friend Code and the approved song, chart, score and
-play time. It keeps those fields and callback records on disk so delivery can
-resume after a restart. maiqueue hashes the Friend Code when it saves the account
-link. The browser keeps its game session in memory; the native app uses the
-platform's WebView cookie store.
+The verifier receives your Friend Code, current rating, and the approved song, chart, score and
+play time. Production keeps proof parts and delivery records in a private Supabase
+schema. A minute job removes them after the 30-minute ticket expires. maiqueue
+uses a keyed HMAC of the Friend Code for the permanent account link. The browser
+keeps the game session in memory. The experimental app uses the platform's
+WebView cookie store.
 
 You still have to trust the page you load with what you type. You can inspect
 this code and host your own build, but a public repository doesn't establish
@@ -108,16 +111,17 @@ The demo listens on loopback. For a Linux container setup, set the variables in
 to reach the demo callback.
 
 For production, the ticket issuer needs user authentication and durable score
-storage. The verifier needs HTTPS/WSS and a private persistent state directory.
-The remaining configuration and limits are in [integration](docs/INTEGRATION.md).
+storage. See the [managed deployment](docs/PRODUCTION-MANAGED.md) for the live
+configuration and [integration](docs/INTEGRATION.md) for standalone hosting.
 Keep the local demo issuer off the public internet.
 
 ## Android companion
 
-You can install the signed APK from the
+The experimental signed APK is available from the
 [preview release](https://github.com/DavidScann/maiqueue-monthly-verification/releases/tag/v0.1.0-android-preview.1).
-The release includes its checksum and signing certificate fingerprint. After
-installing, return to the verification tab and open the companion from there.
+The release includes its checksum and signing certificate fingerprint. The
+verification screens no longer offer it as a fallback. The published APK also
+predates the required maimai DX-score disclosure; rebuild before development use.
 
 To build it yourself, install JDK 17, Android SDK 36 and NDK 27.1.12297006:
 
@@ -141,18 +145,20 @@ source requires macOS and Xcode.
 
 ## Tested so far
 
-The browser flow completed real account and score proofs for both games.
-Automatic selection found OV3RCLOCK MASTER/DX at 99.7376% and Tachy∅n MASTER/STD
+Before the managed rollout, the browser completed real account and score proofs for both games.
+Automatic selection found OV3RCLOCK MASTER/DX at 99.7376% and Tachy∅n MASTER
 at 1,007,428. A repeated maimai submission was rejected without changing the
 saved best. The private account evidence is excluded from this repository.
 
 The Android preview installed and launched on a Xiaomi running Android 16.
 Earlier native builds completed proofs for both games; this preview APK has not
-completed a fresh on-device proof run. Safari and physical iPhones are untested.
+completed a fresh on-device proof run. The managed release still needs a real
+player score check on a physical iPhone.
 
 Browser sign-in currently supports the SEGA ID/password form. Social login and
-interactive CAPTCHA/MFA are not supported there. The companion has a WebView for
-interactive sign-in, but social provider compatibility still needs testing.
+interactive CAPTCHA/MFA are not supported. The experimental companion has a
+WebView, but social provider compatibility still needs testing; it is not a
+supported alternative.
 Keep the browser tab in the foreground while proving.
 
 The scanner checks up to 50 matching entries in the available recent-play list.
@@ -170,7 +176,9 @@ deploying it.
 | --- | --- |
 | `packages/browser` | Verification page and WASM worker |
 | `packages/plugins/src/auto-record.ts` | Best-play selection shared by both clients |
-| `servers/verifier` | Verifier, relay and callback delivery |
+| `servers/verifier` | Native MPC verification and optional standalone hosting |
+| `gateway` | Cloudflare Worker, encrypted relay and browser assets |
+| `supabase` | Edge policy, temporary verification state and callback delivery |
 | `packages/tlsn-mobile` | Rust prover and Swift/Kotlin bindings |
 | `app/mobile` | Expo companion |
 | `vendor/tlsn` | Patched TLSNotary source, upstream hashes and diff |

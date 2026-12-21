@@ -15,18 +15,18 @@ workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [features]
-default = []
+default = ["tlsn-sdk-core/default"]
+browser-prover = ["tracing/release_max_level_off"]
 no-bundler = ["web-spawn/no-bundler"]
 
 [dependencies]
 futures-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 rustls = { workspace = true, features = ["ring", "std", "tls12"] }
 webpki-roots = { workspace = true }
-url = "2"
 http-body-util = "0.1"
 hyper = { workspace = true, features = ["client", "http1"] }
 bytes = { workspace = true }
-tlsn-sdk-core = { workspace = true, features = ["wasm", "mozilla-certs"] }
+tlsn-sdk-core = { path = "../sdk-core", default-features = false, features = ["wasm", "mozilla-certs"] }
 
 console_error_panic_hook = { version = "0.1" }
 futures = { workspace = true }

@@ -34,7 +34,7 @@ export default function ChallengeLaunch() {
     <Stack.Screen options={{ title: 'Monthly challenge' }} />
     {error ? <><Text style={{ color: '#b42318' }} accessibilityRole="alert">{error}</Text><Button title="Retry" onPress={() => setRetry(value => value + 1)} /></> : challenge ? <>
       <Text style={{ fontSize: 24, fontWeight: 'bold', color: '#243f5f' }}>{challenge.song}</Text>
-      <Text style={{ color: '#243f5f' }}>{challenge.game === 'maimai' ? 'maimai DX NET' : 'CHUNITHM-NET'} · {challenge.difficulty} · {challenge.chartType}</Text>
+      <Text style={{ color: '#243f5f' }}>{challenge.game === 'maimai' ? 'maimai DX NET' : 'CHUNITHM-NET'} · {challenge.difficulty}{challenge.game === 'maimai' ? ` · ${challenge.chartType}` : ''}</Text>
       <Text style={{ color: '#243f5f' }}>Sign in to the game. We automatically find your highest eligible recent play. Only this exact monthly chart counts. Your password and session cookie stay on this device.</Text>
       <Text style={{ color: '#243f5f' }}>Verify with: {verifier}</Text>
       <Button title="Find and verify my best play" onPress={() => router.replace({ pathname: '/plugin/[id]', params: { id: challenge.game, ticket, verifier, challengeSong: challenge.song, challengeDifficulty: challenge.difficulty, challengeType: challenge.chartType, challengeStartsAt: challenge.startsAt, challengeEndsAt: challenge.endsAt } })} />

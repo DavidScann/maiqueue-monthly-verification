@@ -6,7 +6,7 @@ Start with the active browser entry, not an upstream demo:
    input clearing, inert HTML parsing, automatic selection, consent, signed-result
    status and worker lifetime. No telemetry or credential storage API.
 2. `packages/browser/src/prover.worker.ts`: allowed login submission, worker-local
-   CookieJar, private TLS relay and two MPC requests. Both proofs use one canonical
+   CookieJar, private TLS relay and three MPC requests. All proofs use one canonical
    private Cookie header and one per-ticket random blinder.
 3. `vendor/tlsn/crates/wasm/src/private_http.rs`: certificate-validated ordinary TLS
    inside WASM; hostname/header checks and bounded response. No trust-root override.

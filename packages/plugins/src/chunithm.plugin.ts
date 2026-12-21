@@ -36,7 +36,7 @@ const difficultyRegex =
   'src="https://chunithm-net-eng\\.com/mobile/images/musiclevel_(?:basic|advanced|expert|master|ultima|worldsend)\\.png"';
 const typeRegex = '<div\\s+class="play_musicdata_score_text">[0-9,]+</div>';
 const achievementRegex = '<div\\s+class="play_track_text">TRACK [0-9]+</div>';
-const playedRegex = '[0-9]{4}/[0-9]{2}/[0-9]{2} [0-9]{2}:[0-9]{2}';
+const playedRegex = '<div\\s+class="box01 w420">\\s*<div\\s+class="box_inner01">\\s*[0-9]{4}/[0-9]{2}/[0-9]{2} [0-9]{2}:[0-9]{2}\\s*</div>';
 
 const reveal = (regex: string): Handler => ({
   type: 'RECV',

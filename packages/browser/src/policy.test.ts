@@ -47,12 +47,24 @@ describe('browser privacy boundary', () => {
       ),
     ).toBeNull();
   });
-  it('canonicalizes all identity cookies and rejects ambiguity', () => {
-    expect(canonicalCookies('userId=privateAccount; _t=privateToken')).toBe(
-      '_t=privateToken; userId=privateAccount',
+  it('retains the friend list only for CHUNITHM proof requests', () => {
+    const cookies = 'userId=account; _t=token; friendCodeList=friends; extra=a=b';
+    expect(canonicalCookies(cookies, 'maimai')).toBe('extra=a=b; userId=account');
+    expect(canonicalCookies(cookies, 'chunithm')).toBe(
+      'extra=a=b; friendCodeList=friends; userId=account',
     );
-    for (const value of ['userId=a; userId=b', 'foo=bar', 'userId=a\r\nInjected: evil'])
-      expect(() => canonicalCookies(value)).toThrow();
+    expect(canonicalCookies('userId=account; friendCodeList=' + 'x'.repeat(1693), 'maimai')).toBe(
+      'userId=account',
+    );
+  });
+  it('rejects ambiguous or incomplete sessions before omitting any cookies', () => {
+    for (const game of ['maimai', 'chunithm'] as const) {
+      for (const value of [
+        'userId=a; userId=b', 'foo=bar', 'userId=a\r\nInjected: evil',
+        'userId=a; _t=x; _t=y', 'userId=a; friendCodeList=x; friendCodeList=y',
+        'userId=a; friendCodeList=x\r\nInjected: evil', 'userId=a; extra=' + 'x'.repeat(4096),
+      ]) expect(() => canonicalCookies(value, game)).toThrow();
+    }
   });
   it('commits the complete cookie header while keeping response Set-Cookie private', () => {
     const sent = request(),

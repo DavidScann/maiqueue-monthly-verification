@@ -100,6 +100,14 @@ async fn compute_registers_only_through_edge_and_keeps_its_single_slot() {
             axum::Json(json!({"ticket":{"version":"1.1.0","sessionId":id,"issuedAt":now,"expiresAt":now+1800000,"context":"fixture","challenge":{"id":"mock","game":"chunithm","tier":"MASTER","song":"Example","chartType":"STD","difficulty":"MASTER","startsAt":"2026-12-01T00:00:00+07:00","endsAt":"2027-01-01T00:00:00+07:00"},"callbackUrl":format!("https://queue.test/api/challenge/tlsn/callback/{id}")}})).into_response()
         }
     }));
+    let service = service.route("/edge/relay", post(|axum::Json(data): axum::Json<Value>| async move {
+        assert_eq!(data["host"], "chunithm-net-eng.com");
+        match data["ticket"].as_str() {
+            Some("exhausted") => StatusCode::TOO_MANY_REQUESTS,
+            Some("finished") => StatusCode::CONFLICT,
+            _ => StatusCode::FORBIDDEN,
+        }
+    }));
     let task = tokio::spawn(async move { axum::serve(edge, service).await.unwrap() });
     let port = std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
@@ -129,7 +137,6 @@ async fn compute_registers_only_through_edge_and_keeps_its_single_slot() {
     for path in [
         "/info",
         "/challenge",
-        "/browser-relay",
         "/browser/",
         "/proxy",
         "/companion",
@@ -140,6 +147,22 @@ async fn compute_registers_only_through_edge_and_keeps_its_single_slot() {
     ] {
         let response = client.get(format!("{origin}{path}")).send().await.unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND, "exposed {path}");
+    }
+    // The only new endpoint is a WebSocket. A denied registration must never
+    // dial the game or use a proof slot. The mock Edge always denies requests.
+    assert!(!client.get(format!("{origin}/browser-relay")).send().await.unwrap().status().is_success());
+    for (ticket, host, code) in [
+        ("expired", "chunithm-net-eng.com", "expired"),
+        ("finished", "chunithm-net-eng.com", "done"),
+        ("exhausted", "chunithm-net-eng.com", "limit"),
+        ("unused", "fixture.invalid", "invalid"),
+    ] {
+        let (mut ws, _) = connect_async(format!("{socket}/browser-relay")).await.unwrap();
+        let message = json!({"ticket": ticket, "host": host}).to_string();
+        ws.send(Message::Text(message.into())).await.unwrap();
+        let reply = timeout(Duration::from_secs(3), ws.next()).await.unwrap().unwrap().unwrap();
+        let data: Value = serde_json::from_str(reply.to_text().unwrap()).unwrap();
+        assert_eq!(data, json!({"error":"Browser connection rejected", "code":code}));
     }
     let token = "synthetic-sensitive-ticket";
     for (role, sent, recv) in [

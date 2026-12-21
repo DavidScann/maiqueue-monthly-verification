@@ -1,3 +1,4 @@
+import { proofResponse, type ProofResponse } from '../../plugins/src/proof-response';
 export const AUTH_HOST = 'lng-tgk-aime-gw.am-all.net';
 export const GAMES = {
   maimai: {
@@ -26,7 +27,7 @@ export function allowedUrl(value: string, game: Game) {
     throw Error('The game requested an unsupported login destination');
   return u;
 }
-export function canonicalCookies(value: string) {
+export function canonicalCookies(value: string, game: Game) {
   const pairs = new Map<string, string>();
   for (const entry of value.split(';')) {
     const at = entry.indexOf('=');
@@ -38,6 +39,11 @@ export function canonicalCookies(value: string) {
     pairs.set(k, v);
   }
   if (!pairs.has('userId')) throw Error('Game sign-in is incomplete');
+  // Only proof GETs omit optional cookies. Validate all pairs first, then
+  // bind the exact remaining header across all three proofs. Leave the jar intact.
+  // CHUNITHM requires the friend list even on its own account page.
+  if (game === 'maimai') pairs.delete('friendCodeList');
+  pairs.delete('_t');
   const cookie = [...pairs]
     .sort(([a], [b]) => a.localeCompare(b))
     .map(([k, v]) => `${k}=${v}`)
@@ -46,7 +52,7 @@ export function canonicalCookies(value: string) {
   return cookie;
 }
 // Mirrors the native request binding and reveals only HTTP response framing.
-export function bindingPlan(sent: Uint8Array, recv: Uint8Array) {
+export function bindingPlan(sent: Uint8Array, recv: Uint8Array | ProofResponse) {
   const text = new TextDecoder().decode(sent);
   const matches = [...text.matchAll(/\r\ncookie: ([^\r\n]*)(?=\r\n)/gi)];
   if (matches.length !== 1) throw Error('Request cookie binding missing');
@@ -61,42 +67,8 @@ export function bindingPlan(sent: Uint8Array, recv: Uint8Array) {
     recv: [] as { start: number; end: number }[],
     server_identity: true,
   };
-  const boundary = (at: number) => {
-    for (let i = at; i + 1 < recv.length; i++) if (recv[i] === 13 && recv[i + 1] === 10) return i;
-    throw Error('Invalid response framing');
-  };
-  let at = 0,
-    chunked = false;
-  for (;;) {
-    const end = boundary(at);
-    const line = new TextDecoder().decode(recv.slice(at, end));
-    if (/^set-cookie: /i.test(line)) {
-      reveal.recv.push({ start: at, end: at + 12 }, { start: end, end: end + 2 });
-    } else {
-      reveal.recv.push({ start: at, end: end + 2 });
-    }
-    at = end + 2;
-    if (/^transfer-encoding: chunked$/i.test(line)) chunked = true;
-    if (!line) break;
-  }
-  if (chunked)
-    for (;;) {
-      const end = boundary(at),
-        line = new TextDecoder().decode(recv.slice(at, end));
-      if (!/^[0-9a-f]+$/i.test(line)) throw Error('Unsupported chunk size');
-      const size = parseInt(line, 16);
-      reveal.recv.push({ start: at, end: end + 2 });
-      at = end + 2;
-      const stop = at + size;
-      if (stop + 2 > recv.length || recv[stop] !== 13 || recv[stop + 1] !== 10)
-        throw Error('Invalid chunk boundary');
-      reveal.recv.push({ start: stop, end: stop + 2 });
-      at = stop + 2;
-      if (!size) {
-        if (at !== recv.length) throw Error('Multiple responses');
-        break;
-      }
-    }
+  const response = recv instanceof Uint8Array ? proofResponse(recv) : recv;
+  reveal.recv.push(...response.framing);
   return { reveal, commit: { sent: [{ start, end, algorithm: 'SHA256' }], recv: [] } };
 }
 
