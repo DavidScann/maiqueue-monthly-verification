@@ -43,7 +43,8 @@
       <section id="login" hidden>
         <h2>sign in to your game</h2>
         <p>
-          login with SEGA ID. we never see these credentials. feel free to
+          use the same login as on SEGA’s site. we never see your password. feel
+          free to
           <a
             href="https://github.com/DavidScann/maiqueue-monthly-verification"
             target="_blank"
@@ -51,41 +52,12 @@
             >inspect the source code</a
           >.
         </p>
-        <p class="subtle">
-          if a game field can’t be read, we count the error type and page format
-          for 30 days. these counts exclude your identity and score.
-        </p>
-        <p class="subtle">
-          after you pick a play, this tab can keep your game session and play
-          encrypted until the link expires. use “clear login and leave” to remove
-          them on a shared device. your password is never saved by the verifier.
-        </p>
-        <form id="credentials">
-          <label
-            >SEGA ID<input
-              id="sega-id"
-              name="sid"
-              autocomplete="username"
-              required
-          /></label>
-          <label
-            >Password<input
-              id="password"
-              name="password"
-              type="password"
-              autocomplete="current-password"
-              required
-          /></label>
-          <button type="submit">
-            sign in securely <span aria-hidden="true">↗</span>
-          </button>
-        </form>
-        <details class="social">
-          <summary>only use X, Facebook or LINE?</summary>
+        <div class="social">
+          <h3>login with a linked account</h3>
           <div class="social-options">
-            <button type="button" class="secondary" data-social="twitter">X / Twitter</button>
-            <button type="button" class="secondary" data-social="facebook">Facebook</button>
-            <button type="button" class="secondary" data-social="line">LINE</button>
+            <button type="button" class="secondary" data-social="twitter">X / Twitter <span aria-hidden="true">↗</span></button>
+            <button type="button" class="secondary" data-social="facebook">Facebook <span aria-hidden="true">↗</span></button>
+            <button type="button" class="secondary" data-social="line">LINE <span aria-hidden="true">↗</span></button>
           </div>
           <form id="social-return" autocomplete="off" hidden>
             <h3>before you go</h3>
@@ -120,10 +92,42 @@
               </p>
             </div>
           </form>
-        </details>
+        </div>
+        <div class="sega-id">
+          <h3>login with SEGA ID</h3>
+        <form id="credentials">
+          <label
+            >SEGA ID<input
+              id="sega-id"
+              name="sid"
+              autocomplete="username"
+              required
+          /></label>
+          <label
+            >Password<input
+              id="password"
+              name="password"
+              type="password"
+              autocomplete="current-password"
+              required
+          /></label>
+          <button type="submit">
+            sign in securely <span aria-hidden="true">↗</span>
+          </button>
+        </form>
+        </div>
         <p class="subtle">
           we never see your X, Facebook or LINE password. extra sign-in checks on
           SEGA’s own site are not supported yet. no app installation is needed.
+        </p>
+        <p class="subtle">
+          if a game field can’t be read, we count the error type and page format
+          for 30 days. these counts exclude your identity and score.
+        </p>
+        <p class="subtle">
+          after you pick a play, this tab can keep your game session and play
+          encrypted until the link expires. use “clear login and leave” to remove
+          them on a shared device. your password is never saved by the verifier.
         </p>
       </section>
       <section id="approval" hidden>

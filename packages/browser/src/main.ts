@@ -317,6 +317,7 @@ function resetSocial() {
   social = undefined;
   $<HTMLInputElement>("social-address").value = "";
   $("social-open").removeAttribute("href");
+  document.querySelectorAll("[data-social]").forEach((node) => node.setAttribute("aria-pressed", "false"));
   for (const id of ["social-return", "social-finish", "social-manual"]) $(id).hidden = true;
 }
 // Return to a usable sign-in form. A used-up SEGA session needs a new one.
@@ -344,6 +345,7 @@ document.querySelectorAll<HTMLButtonElement>("[data-social]").forEach((button) =
     }
     document.querySelectorAll("[data-social-name]").forEach((node) => { node.textContent = label; });
     $<HTMLAnchorElement>("social-open").href = social.authorize;
+    button.setAttribute("aria-pressed", "true");
     $("social-return").hidden = false;
     show("login");
     $("social-open").focus();

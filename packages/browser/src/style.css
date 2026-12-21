@@ -333,11 +333,10 @@ footer {
   border-radius: 4px;
 }
 
-.social { margin-top: 24px; padding-top: 16px; border-top: 1px solid color-mix(in srgb, var(--border) 30%, transparent); }
-.social summary { cursor: pointer; padding: 8px 0; font-size: 12px; line-height: 1.6; color: var(--muted-foreground); }
-.social h3 { font-size: 13px; line-height: 1.6; margin: 0 0 8px; }
-.social-options { display: grid; grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); gap: 10px; margin-top: 10px; }
-.social-options button + button { margin-top: 0; }
+.social h3, .sega-id h3 { font-size: 13px; line-height: 1.6; margin: 0 0 12px; }
+.sega-id { margin-top: 28px; padding-top: 22px; border-top: 1px solid color-mix(in srgb, var(--border) 30%, transparent); }
+.sega-id label:first-child { margin-top: 0; }
+.social-options button[aria-pressed="true"] { border-color: var(--foreground); font-weight: 700; }
 #social-return { margin-top: 24px; }
 #social-return ol { margin: 0 0 16px; padding-left: 20px; font-size: 12px; line-height: 1.8; }
 #social-return li + li { margin-top: 6px; }
