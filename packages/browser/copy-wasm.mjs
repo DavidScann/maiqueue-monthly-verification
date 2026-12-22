@@ -80,7 +80,7 @@ try {
   rmSync(dest, { recursive: true, force: true });
   mkdirSync(dest);
   renameSync(stage, join(dest, version));
-  writeFileSync(join(import.meta.dirname, '.wasm-manifest.json'), JSON.stringify({ version, parts }));
+  writeFileSync(join(import.meta.dirname, '.wasm-manifest.json'), JSON.stringify({ version, parts, initialPages: instance.memory.buffer.byteLength / 65536 }));
   console.log('Wasm package', version, bytes.length, 'bytes,', transfer, 'Brotli bytes in', parts.length, 'parts');
 } finally {
   rmSync(stage, { recursive: true, force: true });
