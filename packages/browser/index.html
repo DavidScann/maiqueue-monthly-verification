@@ -43,7 +43,8 @@
       <section id="login" hidden>
         <h2>sign in to your game</h2>
         <p>
-          login with SEGA ID. we never see these credentials. feel free to
+          use the same login as on SEGA’s site. we never see your password. feel
+          free to
           <a
             href="https://github.com/DavidScann/maiqueue-monthly-verification"
             target="_blank"
@@ -51,15 +52,16 @@
             >inspect the source code</a
           >.
         </p>
-        <p class="subtle">
-          if a game field can’t be read, we count the error type and page format
-          for 30 days. these counts exclude your identity and score.
-        </p>
-        <p class="subtle">
-          after you pick a play, this tab can keep your game session and play
-          encrypted until the link expires. use “clear login and leave” to remove
-          them on a shared device. your password is never saved by the verifier.
-        </p>
+        <div class="social">
+          <h3>login with a linked account <span class="beta">beta</span></h3>
+          <div class="social-options">
+            <button type="button" class="secondary" data-social="twitter">X / Twitter</button>
+            <button type="button" class="secondary" data-social="facebook">Facebook</button>
+            <button type="button" class="secondary" data-social="line">LINE</button>
+          </div>
+        </div>
+        <div class="sega-id">
+          <h3>login with SEGA ID</h3>
         <form id="credentials">
           <label
             >SEGA ID<input
@@ -80,10 +82,77 @@
             sign in securely <span aria-hidden="true">↗</span>
           </button>
         </form>
+        </div>
         <p class="subtle">
-          SEGA ID and password only for now. social login and interactive
-          sign-in challenges are not supported yet. no app installation is needed.
+          we never see your X, Facebook or LINE password. extra sign-in checks on
+          SEGA’s own site are not supported yet. no app installation is needed.
         </p>
+        <p class="subtle">
+          if a game field can’t be read, we count the error type and page format
+          for 30 days. these counts exclude your identity and score.
+        </p>
+        <p class="subtle">
+          after you pick a play, this tab can keep your game session and play
+          encrypted until the link expires. use “clear login and leave” to remove
+          them on a shared device. your password is never saved by the verifier.
+        </p>
+      </section>
+      <section id="social" aria-labelledby="social-title" hidden>
+        <button id="social-back" type="button" class="text-button">← back to sign-in</button>
+        <h2 id="social-title" tabindex="-1">sign in with <span data-social-name></span></h2>
+        <ol class="guide">
+          <li>
+            <strong>sign in</strong>
+            <p id="social-step-open"></p>
+            <svg data-art="twitter" viewBox="0 0 320 200" aria-hidden="true" focusable="false"><rect x="0" y="0" width="320" height="200" rx="0" fill="#fff"/><rect x="0" y="0" width="320" height="34" rx="0" fill="#e4e6ea"/><rect x="12" y="7" width="296" height="20" rx="10" fill="#fff"/><text x="24" y="21" font-size="11" fill="#444" font-weight="400" text-anchor="start">x.com</text><rect x="20" y="50" width="150" height="9" rx="4" fill="#14171a"/><rect x="20" y="65" width="110" height="9" rx="4" fill="#14171a"/><circle cx="262" cy="72" r="22" fill="#e8799b"/><rect x="226" y="102" width="72" height="6" rx="3" fill="#aab8c2"/><rect x="238" y="114" width="48" height="6" rx="3" fill="#ccd6dd"/><rect x="20" y="86" width="186" height="44" rx="4" fill="#fffbe5" stroke="#f0d377"/><rect x="30" y="96" width="120" height="5" rx="2" fill="#c9a94a"/><rect x="30" y="110" width="12" height="12" rx="2" fill="#fff" stroke="#8a6d1b"/><path d="M32.500 116l3 3 5-6" fill="none" stroke="#8a5a00" stroke-width="2"/><text x="48" y="120" font-size="11" fill="#8a5a00" font-weight="400" text-anchor="start">I trust this app</text><rect x="20" y="144" width="70" height="28" rx="4" fill="#1d9bf0"/><text x="55" y="162" font-size="12" fill="#fff" font-weight="700" text-anchor="middle">Sign In</text><rect x="98" y="144" width="64" height="28" rx="4" fill="#f5f8fa" stroke="#d5dde2"/><text x="130" y="162" font-size="12" fill="#66757f" font-weight="700" text-anchor="middle">Cancel</text></svg><svg data-art="facebook" viewBox="0 0 320 200" aria-hidden="true" focusable="false"><rect x="0" y="0" width="320" height="200" rx="0" fill="#fff"/><rect x="0" y="0" width="320" height="34" rx="0" fill="#e4e6ea"/><rect x="12" y="7" width="296" height="20" rx="10" fill="#fff"/><text x="24" y="21" font-size="11" fill="#444" font-weight="400" text-anchor="start">facebook.com</text><circle cx="160" cy="66" r="20" fill="#0866ff"/><path d="M168 57h-3q-5 0-5 5v24M153 69h14" fill="none" stroke="#fff" stroke-width="5"/><rect x="40" y="96" width="240" height="24" rx="10" fill="#fff" stroke="#ccd0d5"/><text x="52" y="112" font-size="10" fill="#65676b" font-weight="400" text-anchor="start">Mobile number or email</text><rect x="40" y="126" width="240" height="24" rx="10" fill="#fff" stroke="#ccd0d5"/><text x="52" y="142" font-size="10" fill="#65676b" font-weight="400" text-anchor="start">Password</text><rect x="40" y="157" width="240" height="25" rx="12" fill="#0064e0"/><text x="160" y="174" font-size="12" fill="#fff" font-weight="700" text-anchor="middle">Log in</text></svg><svg data-art="line" viewBox="0 0 320 200" aria-hidden="true" focusable="false"><rect x="0" y="0" width="320" height="200" rx="0" fill="#fff"/><rect x="0" y="0" width="320" height="34" rx="0" fill="#e4e6ea"/><rect x="12" y="7" width="296" height="20" rx="10" fill="#fff"/><text x="24" y="21" font-size="11" fill="#444" font-weight="400" text-anchor="start">line.me</text><text x="160" y="76" font-size="28" fill="#00b900" font-weight="900" text-anchor="middle">LINE</text><text x="72" y="102" font-size="11" fill="#9a9a9a" font-weight="400" text-anchor="start">Email address</text><rect x="70" y="109" width="180" height="1" rx="0" fill="#ccc"/><text x="72" y="129" font-size="11" fill="#9a9a9a" font-weight="400" text-anchor="start">Password</text><rect x="70" y="136" width="180" height="1" rx="0" fill="#ccc"/><rect x="70" y="150" width="180" height="28" rx="0" fill="#00b900"/><text x="160" y="168" font-size="12" fill="#fff" font-weight="700" text-anchor="middle">Log in</text></svg>
+          </li>
+          <li>
+            <strong>stop at SEGA’s “Error” page</strong>
+            <p>it looks like this, and it’s expected. don’t tap “Back” on it.</p>
+            <svg viewBox="0 0 320 200" aria-hidden="true" focusable="false"><rect x="0" y="0" width="320" height="200" rx="0" fill="#fff"/><rect x="0" y="0" width="320" height="34" rx="0" fill="#e4e6ea"/><rect x="12" y="7" width="296" height="20" rx="10" fill="#fff"/><text x="24" y="21" font-size="11" fill="#444" font-weight="400" text-anchor="start">lng-tgk-aime-gw.am-all.net/…</text><text x="160" y="60" font-size="22" fill="#d8006c" font-weight="700" text-anchor="middle">aime</text><rect x="16" y="74" width="288" height="28" rx="6" fill="#ffefef"/><text x="28" y="92" font-size="12" fill="#111" font-weight="700" text-anchor="start">Error</text><rect x="90" y="114" width="140" height="26" rx="13" fill="#888"/><text x="160" y="131" font-size="11" fill="#fff" font-weight="400" text-anchor="middle">Back</text><rect x="0" y="152" width="320" height="48" rx="0" fill="#0082ff"/><rect x="16" y="162" width="86" height="28" rx="4" fill="#fff"/><rect x="117" y="162" width="86" height="28" rx="4" fill="#fff"/><rect x="218" y="162" width="86" height="28" rx="4" fill="#fff"/><text x="59" y="180" font-size="11" fill="#f08300" font-weight="900" text-anchor="middle">BANA</text><text x="160" y="180" font-size="10" fill="#222" font-weight="700" text-anchor="middle">amusement</text><text x="261" y="181" font-size="14" fill="#0082d6" font-weight="900" text-anchor="middle">SEGA</text></svg>
+          </li>
+          <li>
+            <strong>copy its address and come back</strong>
+            <p id="social-step-copy"></p>
+            <svg viewBox="0 0 320 200" aria-hidden="true" focusable="false"><rect x="0" y="0" width="320" height="200" rx="0" fill="#fff"/><g opacity=".3"><text x="160" y="60" font-size="22" fill="#d8006c" font-weight="700" text-anchor="middle">aime</text><rect x="16" y="74" width="288" height="28" rx="6" fill="#ffefef"/><text x="28" y="92" font-size="12" fill="#111" font-weight="700" text-anchor="start">Error</text><rect x="90" y="114" width="140" height="26" rx="13" fill="#888"/><text x="160" y="131" font-size="11" fill="#fff" font-weight="400" text-anchor="middle">Back</text><rect x="0" y="152" width="320" height="48" rx="0" fill="#0082ff"/><rect x="16" y="162" width="86" height="28" rx="4" fill="#fff"/><rect x="117" y="162" width="86" height="28" rx="4" fill="#fff"/><rect x="218" y="162" width="86" height="28" rx="4" fill="#fff"/><text x="59" y="180" font-size="11" fill="#f08300" font-weight="900" text-anchor="middle">BANA</text><text x="160" y="180" font-size="10" fill="#222" font-weight="700" text-anchor="middle">amusement</text><text x="261" y="181" font-size="14" fill="#0082d6" font-weight="900" text-anchor="middle">SEGA</text></g><rect x="0" y="0" width="320" height="34" rx="0" fill="#e4e6ea"/><rect x="8" y="4" width="304" height="26" rx="13" fill="#fff"/><rect x="20" y="9" width="200" height="16" rx="2" fill="#b3d4ff"/><text x="24" y="21" font-size="11" fill="#111" font-weight="400" text-anchor="start">lng-tgk-aime-gw.am-all.net/…</text><rect x="8" y="4" width="304" height="26" rx="13" fill="none" stroke="#7c3aed" stroke-width="4"/><path d="M160 60V40M152 48l8-9 8 9" fill="none" stroke="#7c3aed" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/><rect x="112" y="64" width="96" height="34" rx="8" fill="#7c3aed"/><text x="160" y="86" font-size="15" fill="#fff" font-weight="700" text-anchor="middle">Copy</text></svg>
+          </li>
+        </ol>
+        <p id="social-wait" class="subtle" role="status">getting your sign-in link…</p>
+        <div id="social-ready" hidden>
+          <a id="social-open" class="button" target="_blank" rel="noopener noreferrer"
+            ><span>open <span data-social-name></span></span> <span aria-hidden="true">↗</span></a
+          >
+          <button id="social-copy" type="button" class="secondary">copy sign-in link</button>
+          <label id="social-link-field" hidden
+            >sign-in link<input id="social-link" readonly
+          /></label>
+        </div>
+        <p class="subtle">
+          this is in beta. if SEGA’s login page or the game’s site opens instead of
+          the “Error” page, go back, pick <span data-social-name></span> again and
+          open the copied link in a private window.
+        </p>
+        <form id="social-return" autocomplete="off" hidden>
+          <h3>copied SEGA’s address?</h3>
+          <button id="social-paste" type="button">paste and continue</button>
+          <div id="social-manual" hidden>
+            <label
+              >address of the SEGA page<input
+                id="social-address"
+                inputmode="url"
+                autocapitalize="none"
+                autocorrect="off"
+                spellcheck="false"
+                placeholder="https://lng-tgk-aime-gw.am-all.net/…"
+                required
+            /></label>
+            <button type="submit">continue <span aria-hidden="true">↗</span></button>
+          </div>
+          <p class="subtle">
+            that address can sign in to your game account until it’s used. never
+            send it to anyone.
+          </p>
+        </form>
       </section>
       <section id="approval" hidden>
         <h2>your highest available play</h2>

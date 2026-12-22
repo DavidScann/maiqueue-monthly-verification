@@ -16,5 +16,5 @@ URLs, complete-cookie hiding, framing, mismatched chart/month, unavailable plays
 stateful detail selection and tied-score ordering. It requires no real credentials.
 
 See ../../docs/PRIVACY.md for the website-publisher trust boundary and the separate
-native WebView cookie-retention behaviour. Browser sign-in supports SEGA ID/password;
-interactive social login/CAPTCHA/MFA need the companion. Safari/iPhone is untested.
+native WebView cookie-retention behaviour. Browser sign-in supports SEGA ID/password
+and X, Facebook or LINE (see `src/social.ts`); SEGA CAPTCHA/MFA need the companion. Safari/iPhone is untested.
