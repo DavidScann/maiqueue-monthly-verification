@@ -436,7 +436,7 @@ $("cancel").onclick = () => {
 async function prepare() {
   $("retry-load").hidden = true;
   at("load");
-  if (!ticket) throw Error("Open this page from a Saltqueue challenge link.");
+  if (!ticket) throw Error("This page has no challenge link. Go back to the challenge and select verify again. (code LOAD-TICKET)");
   activity("preparing verification");
   status("loading the private verifier…");
   notice("checking the challenge link and loading the private verifier…");
@@ -446,7 +446,7 @@ async function prepare() {
     const current = worker;
     api = Comlink.wrap(current);
     const interrupted = new Promise<never>((_, reject) => {
-      const failed = () => reject(Error("The private verifier stopped loading. Please retry."));
+      const failed = () => reject(Error("The private verifier stopped loading. Please retry. (code LOAD-WORKER)"));
       current.onerror = failed;
       current.onmessageerror = failed;
       stall = failed;
@@ -462,6 +462,7 @@ async function prepare() {
     if (error instanceof Error && /expired/i.test(error.message)) discardCheckpoint();
     if (!(error instanceof Error && /expired|isolation|Unsupported game|updated browser/i.test(error.message))) {
       $("retry-load").hidden = false;
+      if (error instanceof Error && /\(code LOAD-(IMPORT|FETCH|MEMORY|INSTANCE|THREADS|WORKER)\)$/.test(error.message)) throw error;
       throw Error("The private verifier couldn’t finish loading. Check your connection and retry. Downloaded parts can be reused.");
     }
     throw error;

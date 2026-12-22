@@ -1,5 +1,6 @@
 export interface WasmAssets {
   version: string;
+  initialPages?: number;
   parts: { size: number; integrity: string }[];
 }
 export type LoadProgress = (message: string) => void;
@@ -87,19 +88,52 @@ export async function loadWasm(assets: WasmAssets, progress: LoadProgress) {
       break;
     } catch { /* retry the self-contained loader only */ }
   }
-  if (!pkg) throw Error(loadError);
+  if (!pkg) throw Error(loadError + ' (code LOAD-IMPORT)');
+  const response = wasmResponse(base, assets.parts, progress);
+  let module;
   try {
-    const response = wasmResponse(base, assets.parts, progress);
-    const module = typeof WebAssembly.compileStreaming === 'function'
+    module = typeof WebAssembly.compileStreaming === 'function'
       ? await WebAssembly.compileStreaming(response)
       : await WebAssembly.compile(await response.arrayBuffer());
-    progress('starting the private verifier…');
-    await pkg.default({ module_or_path: module });
-    await pkg.initialize({ level: 'Off' }, Math.min(4, navigator.hardwareConcurrency || 2));
-    return pkg;
   } catch (error) {
-    if (error instanceof WebAssembly.CompileError)
-      throw Error('This device could not compile the private verifier. Try an updated browser.');
-    throw Error(loadError);
+    if (error instanceof Error && error.message === loadError)
+      throw Error(loadError + ' (code LOAD-FETCH)');
+    throw Error('This device could not compile the private verifier. Try an updated browser. (code LOAD-COMPILE)');
+  }
+  // The deployed cb7b69087a5bce56 manifest predates initialPages.
+  await startVerifier(pkg, module, assets.initialPages ?? 31, progress);
+  return pkg;
+}
+
+interface VerifierPackage {
+  default(options: { module_or_path: WebAssembly.Module; memory: WebAssembly.Memory }): Promise<unknown>;
+  initialize(config: { level: 'Off' }, threads: number): Promise<unknown>;
+}
+
+export async function startVerifier(pkg: VerifierPackage, module: WebAssembly.Module,
+  initial: number, progress: LoadProgress) {
+  progress('starting the private verifier…');
+  let memory;
+  try {
+    // Match build-wasm.sh. Some WebKit versions reject large shared memory
+    // reservations even when the initial allocation is small (WebKit 255103).
+    memory = new WebAssembly.Memory({ initial, maximum: 65536, shared: true });
+  } catch {
+    try {
+      // Reduce only the growth ceiling to 1 GiB, before any Wasm runs.
+      memory = new WebAssembly.Memory({ initial, maximum: 16384, shared: true });
+    } catch {
+      throw Error('Could not allocate shared memory. Close other tabs or try another device. (code LOAD-MEMORY)');
+    }
+  }
+  try {
+    await pkg.default({ module_or_path: module, memory });
+  } catch {
+    throw Error('Could not start the private verifier. Try another browser or device. (code LOAD-INSTANCE)');
+  }
+  try {
+    await pkg.initialize({ level: 'Off' }, Math.min(4, navigator.hardwareConcurrency || 2));
+  } catch {
+    throw Error('Could not start the verifier workers. Try another browser or device. (code LOAD-THREADS)');
   }
 }
