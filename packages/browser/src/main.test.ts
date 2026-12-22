@@ -81,6 +81,28 @@ afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllGlobals();
 });
+it("preserves startup diagnostics and lets the player retry in a new worker", async () => {
+  api.init.mockRejectedValueOnce(Error("Could not start workers. (code LOAD-THREADS)"));
+  $("retry-load").click();
+  await vi.waitFor(() => expect($("error").textContent).toContain("LOAD-THREADS"));
+  expect($("retry-load").hidden).toBe(false);
+  expect(sendFailure.mock.calls.at(-1)?.[1].code).toBe("LOAD-THREADS");
+  $("retry-load").click();
+  await vi.waitFor(() => expect(api.openLogin).toHaveBeenCalledTimes(2));
+});
+
+it("directs a missing-ticket launch back to the challenge", async () => {
+  window.dispatchEvent(new Event("pagehide"));
+  vi.resetModules();
+  document.documentElement.innerHTML = pageHtml;
+  vi.stubGlobal("location", new URL("https://example.org/browser/"));
+  api.init.mockClear();
+  await import("./main");
+  await vi.waitFor(() => expect($("error").textContent).toContain("LOAD-TICKET"));
+  expect(api.init).not.toHaveBeenCalled();
+  expect($("retry-load").hidden).toBe(true);
+});
+
 async function signIn() {
   ($("sega-id") as HTMLInputElement).value = "synthetic-login";
   ($("password") as HTMLInputElement).value = "synthetic-password";
@@ -442,26 +464,4 @@ describe('managed verification reloads', () => {
     expect($('approval').hidden).toBe(true);
     expect(sessionStorage.getItem(slot)).toBe('sealed');
   });
-});
-
-it("preserves startup diagnostics and lets the player retry in a new worker", async () => {
-  api.init.mockRejectedValueOnce(Error("Could not start workers. (code LOAD-THREADS)"));
-  $("retry-load").click();
-  await vi.waitFor(() => expect($("error").textContent).toContain("LOAD-THREADS"));
-  expect($("retry-load").hidden).toBe(false);
-  expect(sendFailure.mock.calls.at(-1)?.[1].code).toBe("LOAD-THREADS");
-  $("retry-load").click();
-  await vi.waitFor(() => expect(api.openLogin).toHaveBeenCalledTimes(2));
-});
-
-it("directs a missing-ticket launch back to the challenge", async () => {
-  window.dispatchEvent(new Event("pagehide"));
-  vi.resetModules();
-  document.documentElement.innerHTML = pageHtml;
-  vi.stubGlobal("location", new URL("https://example.org/browser/"));
-  api.init.mockClear();
-  await import("./main");
-  await vi.waitFor(() => expect($("error").textContent).toContain("LOAD-TICKET"));
-  expect(api.init).not.toHaveBeenCalled();
-  expect($("retry-load").hidden).toBe(true);
 });
