@@ -11,7 +11,7 @@ best. For maimai, DX score breaks ties in achievement percentage. A result that
 doesn’t improve either returns `score_not_improved` and leaves your best alone.
 
 Verification runs in your browser using WebAssembly, with SEGA ID and password
-sign-in. No app or extension is required. Social login is unsupported for now.
+or a linked X, Facebook or LINE account. No app or extension is required.
 The native companion is experimental. Production verification runs through
 the [managed gateway](docs/PRODUCTION-MANAGED.md), a native proof service
 and a Supabase Edge Function.
@@ -155,8 +155,9 @@ Earlier native builds completed proofs for both games; this preview APK has not
 completed a fresh on-device proof run. The managed release still needs a real
 player score check on a physical iPhone.
 
-Browser sign-in currently supports the SEGA ID/password form. Social login and
-interactive CAPTCHA/MFA are not supported. The experimental companion has a
+Browser sign-in supports the SEGA ID/password form, and X, Facebook or LINE by
+pasting back the address of SEGA's last sign-in page. The social flow has not yet
+been tested with a real account. SEGA's own CAPTCHA/MFA is not supported. The experimental companion has a
 WebView, but social provider compatibility still needs testing; it is not a
 supported alternative.
 Keep the browser tab in the foreground while proving.

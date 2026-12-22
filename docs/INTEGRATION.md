@@ -67,8 +67,8 @@ disclose that field.
 
 ## Companion installation
 
-The supported player flow uses browser verification with SEGA ID and password.
-Social login is unsupported for now. The verification screens do not offer a
+The supported player flow uses browser verification with SEGA ID and password
+or a linked X, Facebook or LINE account. The verification screens do not offer a
 companion link or QR code.
 
 For native development, `/companion#ticket=…` remains available. This page preserves the

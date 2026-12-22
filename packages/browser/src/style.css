@@ -332,3 +332,27 @@ footer {
   border: 1px solid currentColor;
   border-radius: 4px;
 }
+
+.social h3, .sega-id h3 { font-size: 13px; line-height: 1.6; margin: 0 0 12px; }
+.sega-id { margin-top: 28px; padding-top: 22px; border-top: 1px solid color-mix(in srgb, var(--border) 30%, transparent); }
+.sega-id label:first-child { margin-top: 0; }
+#login button, #login .button, #social button, #social .button { display: flex; width: min(100%, 240px); margin-inline: auto; text-align: center; }
+#login button span, #login .button span, #social button span, #social .button span { margin-left: 0; }
+#social .text-button { width: auto; margin: -8px 0 12px; padding: 0; border: 0; background: none; color: var(--muted-foreground); font-weight: 400; }
+#social h2:focus { outline: none; }
+#social h3 { font-size: 13px; line-height: 1.6; margin: 0 0 12px; text-align: center; }
+#social-ready > * + * { margin-top: 10px; }
+#social-wait { text-align: center; margin: 0; min-height: 44px; }
+#social-return { margin-top: 24px; padding-top: 22px; border-top: 1px solid color-mix(in srgb, var(--border) 30%, transparent); }
+.guide { list-style: none; counter-reset: step; margin: 0 0 28px; padding: 0; }
+.guide li { counter-increment: step; }
+.guide li + li { margin-top: 28px; }
+.guide svg { display: block; width: 100%; max-width: 420px; height: auto; margin: 12px auto 0; border: 2px solid var(--primary); border-radius: 10px; font-family: Arial, Helvetica, sans-serif; }
+.guide strong { display: flex; gap: 10px; align-items: center; font-size: 14px; line-height: 1.5; }
+.guide strong::before { content: counter(step); flex: 0 0 26px; height: 26px; border-radius: 50%; background: var(--primary); color: var(--primary-foreground); text-align: center; line-height: 26px; }
+.guide p { margin: 6px 0 0; font-size: 12px; line-height: 1.7; color: var(--muted-foreground); }
+.guide [data-art] { display: none; }
+#social[data-provider="twitter"] [data-art="twitter"],
+#social[data-provider="facebook"] [data-art="facebook"],
+#social[data-provider="line"] [data-art="line"] { display: block; }
+.beta { border: 1px solid currentColor; border-radius: 999px; font-size: 11px; margin-left: 4px; padding: 1px 7px; }
