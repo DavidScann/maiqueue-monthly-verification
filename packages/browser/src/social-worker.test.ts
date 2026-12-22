@@ -57,6 +57,12 @@ describe('social sign-in worker', () => {
       await h.api.startSocial('facebook');
       await expect(h.api.finishSocial(AUTH + 'facebook/success?code=used')).rejects.toThrow('SNS-REFUSED');
     });
+  it('says when the account has no Aime card and never submits that form', async () => {
+    finish = () => page('<form name="myRedirectForm" action="https://common-access.am-all.net/access/code/add" method="post"></form>');
+    await h.api.startSocial('facebook');
+    await expect(h.api.finishSocial(AUTH + 'facebook/success?code=unlinked')).rejects.toThrow('SNS-NOCARD');
+    expect(sent.at(-1)!.url).toContain('/facebook/success');
+  });
   it('gives the SEGA ID form a new session after an abandoned attempt', async () => {
     await h.api.openLogin();
     await h.api.startSocial('facebook');

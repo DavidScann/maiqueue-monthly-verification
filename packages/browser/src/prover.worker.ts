@@ -19,7 +19,7 @@ import {
 } from './policy';
 import { socket, websocketUrl } from './transport';
 import { PrivateSession } from './private-session';
-import { authorizeUrl, callbackUrl, isProvider, signinUrl, type Provider } from './social';
+import { authorizeUrl, callbackUrl, isProvider, PROVIDERS, signinUrl, type Provider } from './social';
 import { loadWasm, type WasmAssets, type LoadProgress } from './wasm-loader';
 declare const __TLSN_WASM__: WasmAssets;
 // TLS, credentials, plaintext game cookies and equality blinder stay in the worker.
@@ -290,7 +290,8 @@ async function startSocial(provider: Provider) {
 }
 async function finishSocial(pasted: string) {
   if (!social) throw Error('Open the sign-in page first. (code SNS-START)');
-  const url = callbackUrl(social.provider, pasted, social.authorize);
+  const { provider } = social;
+  const url = callbackUrl(provider, pasted, social.authorize);
   social = undefined;
   // The code works once. A fresh connection avoids the idle-reuse GET retry.
   await privateSession.close();
@@ -302,6 +303,9 @@ async function finishSocial(pasted: string) {
       throw Error('SEGA did not accept this sign-in. The code may have expired or been used already. Try again. (code SNS-REFUSED)');
     throw error;
   }
+  // A valid sign-in with no Aime card gets a form that asks for an access code.
+  if (new URL(result.url).hostname === AUTH_HOST && result.html.includes('https://common-access.am-all.net/access/code/add'))
+    throw Error(`This ${PROVIDERS[provider].label} account has no Aime card. If you play with a SEGA ID, sign in with that instead. (code SNS-NOCARD)`);
   if (new URL(result.url).hostname !== GAMES[game].host)
     throw Error('SEGA did not accept this sign-in. The code may have expired or been used already, or the account may need an extra step on SEGA’s site. Try again. (code SNS-REFUSED)');
   return signedIn(result);
