@@ -53,7 +53,7 @@
           >.
         </p>
         <div class="social">
-          <h3>login with a linked account</h3>
+          <h3>login with a linked account <span class="beta">beta</span></h3>
           <div class="social-options">
             <button type="button" class="secondary" data-social="twitter">X / Twitter</button>
             <button type="button" class="secondary" data-social="facebook">Facebook</button>
@@ -127,6 +127,11 @@
             >sign-in link<input id="social-link" readonly
           /></label>
         </div>
+        <p class="subtle">
+          this is in beta. if SEGA’s login page or the game’s site opens instead of
+          the “Error” page, go back, pick <span data-social-name></span> again and
+          open the copied link in a private window.
+        </p>
         <form id="social-return" autocomplete="off" hidden>
           <h3>copied SEGA’s address?</h3>
           <button id="social-paste" type="button">paste and continue</button>
@@ -145,8 +150,7 @@
           </div>
           <p class="subtle">
             that address can sign in to your game account until it’s used. never
-            send it to anyone. if the game’s site opened instead, go back and try
-            again in a private window.
+            send it to anyone.
           </p>
         </form>
       </section>

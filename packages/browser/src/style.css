@@ -355,3 +355,4 @@ footer {
 #social[data-provider="twitter"] [data-art="twitter"],
 #social[data-provider="facebook"] [data-art="facebook"],
 #social[data-provider="line"] [data-art="line"] { display: block; }
+.beta { border: 1px solid currentColor; border-radius: 999px; font-size: 11px; margin-left: 4px; padding: 1px 7px; }
