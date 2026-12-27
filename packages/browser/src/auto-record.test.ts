@@ -137,6 +137,17 @@ describe("automatic best available play", () => {
     expect(best.summary).toContain("MASTER");
     expect(best.url).toContain("idx=2");
   });
+  it.each([
+    ["978,693", 978693], ["988619", 988619], ["1,000,000", 1000000], ["1,010,000", 1010000], ["12,345", 12345], ["0", 0],
+    ["1,010,001", null], ["97,8693", null], ["978,69", null], [",978,693", null],
+  ])("reads the CHUNITHM score %s as %s", (score, raw) => {
+    const html = `<div class="play_musicdata_title">Test &amp; Song</div><img src="https://chunithm-net-eng.com/mobile/images/musiclevel_master.png"><div class="play_musicdata_score_text">${score}</div><div class="box01 w420"><div class="box_inner01">2026/12/08 23:30</div></div>`;
+    const play = eligiblePlay(
+      { url: "https://chunithm-net-eng.com/mobile/record/playlogDetail/", status: 200, html },
+      { ...challenge, game: "chunithm", chartType: "STD" }, now,
+    );
+    expect(play?.raw ?? null).toBe(raw);
+  });
   it("uses only the CHUNITHM play-date element and ignores unrelated timestamps", () => {
     const chuni = { ...challenge, game: "chunithm" as const, chartType: "STD" };
     const html = `<div class="play_musicdata_title">Test &amp; Song</div><img src="https://chunithm-net-eng.com/mobile/images/musiclevel_master.png"><div class="play_musicdata_score_text">1,007,235</div>`;
