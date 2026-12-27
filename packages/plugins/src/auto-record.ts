@@ -252,7 +252,7 @@ export function eligiblePlay(
   if (scores.length !== 1) return reject("invalid_score", scoreField, scores.length ? "multiple" : "missing");
   const text = (scores[0].textContent || "").replace(/\s/g, "");
   if (
-    !(mai ? /^\d{1,3}\.\d{4}%$/ : /^\d{1,3}(?:,\d{3}){2}$|^\d{1,7}$/).test(text)
+    !(mai ? /^\d{1,3}\.\d{4}%$/ : /^\d{1,3}(?:,\d{3}){0,2}$|^\d{1,7}$/).test(text)
   )
     return reject("invalid_score", scoreField);
   const raw = mai
